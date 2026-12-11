@@ -1,0 +1,15 @@
+{
+  "status": "inactive",
+  "allow_active_testing": false,
+  "program_name": "Unassigned baseline (inactive)",
+  "program_url": "https://hackerone.com/example",
+  "policy_url": "https://hackerone.com/example/policy_scopes",
+  "verified_at": "2026-01-01T00:00:00Z",
+  "in_scope": [],
+  "out_of_scope": [],
+  "rate_limits": {
+    "requests_per_second": 0.2
+  },
+  "notes": "Inactive placeholder baseline scope. Replaced automatically when Scout hands off a verified source-only case.",
+  "source_assets": []
+}

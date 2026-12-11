@@ -1,0 +1,58 @@
+# Coordinator / cron profile for the bug-bounty pipeline.
+# Scheduled jobs run no-agent scripts from this profile's scripts/ directory.
+model:
+  default: deepseek-v4.1-flash
+  provider: opencode-go
+
+fallback_providers:
+  - provider: openai-codex
+    model: gpt-6.2-sol
+  - provider: opencode-go
+    model: deepseek-v4-pro
+
+delegation:
+  provider: opencode-go
+  model: deepseek-v4.1-flash
+  max_concurrent_children: 1
+
+kanban:
+  dispatch_in_gateway: false
+  review_dispatch: false
+  max_in_progress: 3
+
+cron:
+  catch_up_missed: true
+
+terminal:
+  backend: local
+  timeout: 180
+
+tool_loop_guardrails:
+  warnings_enabled: true
+  hard_stop_enabled: true
+  non_interactive_hard_stop_enabled: true
+
+compression:
+  enabled: true
+  threshold: 0.50
+  proactive_prune_tokens: 48000
+
+platform_toolsets:
+  cli:
+    - file
+    - skills
+    - terminal
+    - todo
+  cron:
+    - file
+    - skills
+    - terminal
+    - todo
+
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+
+updates:
+  check: false

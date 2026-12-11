@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenCode Go shim (adds x-opencode-session header for Hermes)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 %h/.local/bin/opencode_go_shim.py
+Environment=OPENCODE_SHIM_PORT=18787
+Environment=OPENCODE_GO_UPSTREAM=https://opencode.ai/zen/go/v1
+Restart=always
+RestartSec=5
+WorkingDirectory=%h
+
+[Install]
+WantedBy=default.target

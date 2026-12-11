@@ -1,0 +1,146 @@
+model:
+  # DeepSeek is the fast looker and do-er; Gemini 4 Neon is the main brain/fixer behind it.
+  # The researcher generates high tool I/O (reading code, running fixtures), which DeepSeek
+  # handles cheaply and quickly, escalating complex reasoning/verification to Neon via delegation
+  # and handing findings to Neon on bounty-reviewer.
+  default: deepseek-v4.1-flash
+  provider: opencode-go
+  fallback_providers:
+    - provider: opencode-go
+      model: deepseek-v4-pro
+  aliases:
+    r-driver: openai-codex/gpt-6.1-terra
+    r-builder: openai-codex/gpt-6.1-sol
+    r-builder-alt: anthropic/claude-sonnet-5-5
+    r-escalate: anthropic/claude-opus-5-5
+    r-escalate-alt: openai-codex/gpt-6-astra
+    r-planner: anthropic/claude-opus-5-5
+    r-planner-alt: openai-codex/gpt-6.1-sol
+    r-reviewer: anthropic/claude-sonnet-5-5
+    r-reviewer-alt: openai-codex/gpt-6.1-sol
+    r-writer: anthropic/claude-sonnet-5-5
+    r-writer-alt: openai-codex/gpt-6.1-terra
+    r-worker: alibaba/deepseek-v4.1-flash-1017
+    r-worker-alt1: opencode-go/glm-5.3
+    r-worker-alt2: anthropic/claude-haiku-5-5
+    r-research-gather: openai-codex/gpt-6.1-terra
+    r-research-synth: anthropic/claude-sonnet-5-5
+    r-bulk: openai-codex/gpt-6-luna
+    r-bulk-alt1: alibaba/deepseek-v4.1-flash-1017
+    r-bulk-alt2: alibaba/qwen3.8-flash
+    r-longctx: anthropic/claude-sonnet-5-5
+    r-longctx-alt: anthropic/claude-opus-5-5
+    r-debug: openai-codex/gpt-6.1-sol
+    r-security: anthropic/claude-opus-5-5
+    r-security-alt: openai-codex/gpt-6.1-sol
+    r-logsum: openai-codex/gpt-6-luna
+    r-logsum-alt: anthropic/claude-haiku-5-5
+    r-glm: opencode-go/glm-5.3
+    r-glm-flash: opencode-go/glm-5.3
+    x-sol: openai-codex/gpt-6.1-sol
+    x-terra: openai-codex/gpt-6.1-terra
+    x-astra: openai-codex/gpt-6-astra
+    x-luna: openai-codex/gpt-6-luna
+    x-opus: anthropic/claude-opus-5-5
+    x-sonnet: anthropic/claude-sonnet-5-5
+    x-haiku: anthropic/claude-haiku-5-5
+    x-deepseek: alibaba/deepseek-v4.1-flash-1017
+    x-glm: opencode-go/glm-5.3
+    x-glm-flash: opencode-go/glm-5.3
+    x-qwen-max: alibaba/qwen3.8-max
+    x-qwen-flash: alibaba/qwen3.8-flash
+_config_version: 57
+plugins:
+  enabled:
+    - bwrap-sandbox
+  disabled: []
+  entries:
+    bwrap-sandbox:
+      settings:
+        workspace_root: __BOUNTY_WORKSPACE__/cases
+        scope_proxy_socket: __BOUNTY_WORKSPACE__/state/researcher-proxy/run/proxy.sock
+platform_toolsets:
+  cli:
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - cronjob
+    - delegation
+    - file
+    - image_gen
+    - kanban
+    - memory
+    - omh
+    - session_search
+    - skills
+    - terminal
+    - todo
+    - tts
+    - vision
+known_plugin_toolsets:
+  cli:
+    - a2a
+known_builtin_toolsets:
+  cli:
+    - browser
+    - clarify
+    - code_execution
+    - computer_use
+    - connections
+    - context_engine
+    - cronjob
+    - delegation
+    - discord
+    - discord_admin
+    - file
+    - image_gen
+    - kanban
+    - memory
+    - session_search
+    - skills
+    - stt
+    - terminal
+    - todo
+    - tts
+    - video
+    - video_gen
+    - vision
+    - web
+    - x_search
+    - yuanbao
+kanban:
+  dispatch_in_gateway: false
+  max_in_progress: 3
+terminal:
+  backend: bwrap_sandbox
+browser:
+  engine: lightpanda
+  inactivity_timeout: 120
+
+delegation:
+  # Escalated sub-tasks reason on Gemini 4 Neon while DeepSeek handles fast bulk tool I/O.
+  provider: opencode-go
+  model: deepseek-v4.1-flash
+  reasoning_effort: high
+
+moa:
+  presets:
+    default:
+      # Gemini 4 Neon is the main brain/aggregator; DeepSeek is the fast workhorse.
+      reference_models:
+        - provider: opencode-go
+          model: deepseek-v4.1-flash
+        - provider: anthropic
+          model: claude-sonnet-5-5
+        - provider: openai-codex
+          model: gpt-6.2-sol
+      aggregator:
+        provider: opencode-go
+        model: deepseek-v4.1-flash
+      enabled: true
+
+# Top-level fallback chain read by the CLI.
+fallback_providers:
+  - provider: opencode-go
+    model: deepseek-v4-pro
