@@ -1,0 +1,12 @@
+name: bwrap-sandbox
+version: 0.1.0
+description: Bubblewrap terminal backend — commands run in a user namespace with no network egress
+author: bounty pipeline owner
+kind: backend
+license: MIT
+tags:
+  - terminal
+  - sandbox
+  - bubblewrap
+  - isolation
+python_dependencies: []
