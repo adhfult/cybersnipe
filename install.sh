@@ -232,8 +232,10 @@ cat <<EOF
      cd "$WS"
      "\$PY" -m unittest discover -s tests -p 'test_*.py'
      "\$PY" scripts/verify_scope_proxy_e2e.py
-4. Install & start the crew gateway, then resume only the cron jobs you want:
-     hermes -p crew gateway install
+4. Install & start the host Hermes gateway (one host gateway serves default, crew, and all
+   bounty profiles via multiplexing), then resume only the cron jobs you want:
+     hermes gateway install
+     hermes gateway status
      hermes -p crew cron list
      hermes -p crew cron resume bounty-scope-provision
      hermes -p crew cron resume bounty-progress-watch

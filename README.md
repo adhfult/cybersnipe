@@ -114,9 +114,11 @@ cd ~/bounty-workspace
 "$PY" scripts/verify_scope_proxy_e2e.py
 ```
 
-### 6. Start the `crew` gateway & resume cron jobs
+### 6. Start the host Hermes gateway & resume cron jobs
+Modern Hermes runs **one multiplexed host gateway** (from the default profile) that serves `crew` and all `bounty*` profiles:
 ```bash
-hermes -p crew gateway install
+hermes gateway install
+hermes gateway status
 hermes -p crew cron list
 
 # Resume the core jobs once tests pass and auth works

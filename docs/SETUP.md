@@ -124,11 +124,12 @@ cd ~/bounty-workspace
 ```
 Expect `OK` from the test suite and `UPSTREAM-OK` (authorized) / `403` (out-of-scope & port 22 denied) / `direct_external: 101` (no direct route) from the e2e verifier.
 
-### Step 9 — Start the `crew` gateway, resume cron jobs & enable dispatch
+### Step 9 — Start the host Hermes gateway, resume cron jobs & enable dispatch
+Modern Hermes runs **one multiplexed host gateway** (from the default profile) that serves `crew` and every `bounty*` profile automatically:
 ```bash
-# Install & start the crew gateway (this is what ticks the cron scheduler)
-hermes -p crew gateway install
-hermes -p crew gateway status
+# Install & start the host gateway (this is what ticks crew's cron scheduler too)
+hermes gateway install
+hermes gateway status
 hermes -p crew cron list
 
 # Resume the core jobs (all deliver to `local` by default)
@@ -284,8 +285,8 @@ python -m unittest discover -s tests -p "test_pipeline_guard.py"
 hermes kanban --board bug-bounty stats
 hermes -p crew cron list
 
-# Start the crew gateway in the foreground (Ctrl+C to stop)
-hermes -p crew gateway run
+# Start the host gateway in the foreground (Ctrl+C to stop)
+hermes gateway run
 ```
 
 ---
@@ -305,8 +306,8 @@ python3 ~/bounty-workspace/scripts/bounty_phone_status.py
 # 1. Disable live dispatch immediately (new cards will be created blocked)
 rm -f ~/bounty-workspace/state/scout_dispatch.enabled
 
-# 2. Stop the crew gateway (halts cron & dispatch)
-hermes -p crew gateway stop
+# 2. Stop the host gateway (halts cron & dispatch)
+hermes gateway stop
 ```
 
 ### Syncing after any code edit
@@ -325,5 +326,5 @@ Otherwise `crew` cron continues executing the stale copy inside `~/.hermes/profi
 | `ModuleNotFoundError` inside cron only | New/edited script not copied into `crew/scripts/` | Run `./sync_profiles.sh` |
 | `PermissionError` or socket error on Windows/WSL | Repo running directly from `/mnt/c/...` | Move/install into Linux ext4 (`~/bounty-workspace`) via `.\windows\Install-Windows.ps1 -Apply` |
 | PowerShell says `running scripts is disabled` | Default Windows ExecutionPolicy | Run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once |
-| Cron jobs show `Overdue — is the scheduler running?` | `crew` gateway isn't running | Run `hermes -p crew gateway install` (or `.\windows\Bounty-WSL.ps1 -Action Start`) |
+| Cron jobs show `Overdue — is the scheduler running?` | Host gateway isn't running | Run `hermes gateway install` (or `.\windows\Bounty-WSL.ps1 -Action Start`) |
 | `bounty-scout` creates only `blocked` cards | Live dispatch flag not enabled yet (safe default) | After tests pass: `printf 'enabled\n' > ~/bounty-workspace/state/scout_dispatch.enabled` |

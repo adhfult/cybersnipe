@@ -183,5 +183,5 @@ Write-Host "Next steps (native Windows PowerShell):" -ForegroundColor Green
 Write-Host "  1. Authenticate your model provider: hermes auth status"
 Write-Host "  2. Pick models per profile:          hermes -p bounty-scout model  (repeat for crew, bounty, bounty-researcher, bounty-reviewer)"
 Write-Host "  3. Run standalone offline tests:     cd `"$Workspace`"; python -m unittest discover -s tests -p `"test_scope_guard.py`""
-Write-Host "  4. Start crew gateway (foreground):  hermes -p crew gateway run"
+Write-Host "  4. Start host gateway (foreground):  hermes gateway run"
 Write-Host "  Reminder: Native Windows runs without Bubblewrap network isolation; use WSL2 for unattended autonomous hunting."

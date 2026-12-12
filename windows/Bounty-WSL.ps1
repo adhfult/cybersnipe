@@ -39,8 +39,10 @@ switch ($Action) {
         Invoke-Wsl @"
 echo '=== Proxies ==='
 systemctl --user is-active hermes-scope-proxy.service hermes-researcher-proxy.service opencode-go-shim.service || true
-echo '=== Crew Gateway ==='
-hermes -p crew gateway status || true
+echo '=== Host Gateway ==='
+hermes gateway status || true
+echo '=== Crew Cron ==='
+hermes -p crew cron status || true
 echo '=== Kanban Board ==='
 hermes kanban --board bug-bounty stats || true
 "@
@@ -51,13 +53,13 @@ hermes kanban --board bug-bounty stats || true
         Invoke-Wsl @"
 systemctl --user daemon-reload
 systemctl --user enable --now $units
-hermes -p crew gateway install
-hermes -p crew gateway status
+hermes gateway install
+hermes gateway status
 "@
     }
     "Stop" {
         Invoke-Wsl @"
-hermes -p crew gateway stop || true
+hermes gateway stop || true
 systemctl --user stop hermes-scope-proxy.service hermes-researcher-proxy.service opencode-go-shim.service || true
 "@
     }
