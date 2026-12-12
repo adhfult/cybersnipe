@@ -4,6 +4,8 @@ A fail-closed, multi-agent bug-bounty research pipeline built on [Hermes Agent](
 
 > **Safety first:** This pipeline is strictly for **authorized, cash-paying bug bounty programs**. By default, it runs **source-only** with live dispatch **off**, all cron jobs **paused**, and zero direct network access inside worker sandboxes. Report submission is **never autonomous** — every public report requires independent review plus explicit per-report owner approval.
 
+> **New here?** Follow the step-by-step **[Complete Setup Guide (docs/SETUP.md)](docs/SETUP.md)** — covers Ubuntu Linux, Windows PowerShell + WSL2, and Native Windows PowerShell from scratch, plus provider setup and troubleshooting.
+
 ---
 
 ## How it works
@@ -205,4 +207,5 @@ This copies the flat `bwrap-sandbox` plugin into all 5 worker profiles and syncs
 | `windows/` | PowerShell installers & controller (`Install-Windows.ps1`, `Bounty-WSL.ps1`, `Install-NativeWindows.ps1`) |
 | `tests/` | Offline unit test suite (`700+` tests, isolated throwaway Kanban homes) |
 | `PIPELINE.md` | Normative Scout → Researcher → Reviewer → Owner-gated Submission contract |
+| `docs/SETUP.md` | Complete zero-to-running setup guide (Ubuntu, Windows PowerShell + WSL2, Native Windows) |
 | `docs/ARCHITECTURE.md` | Component map, threat model, and commissioning checklist |
