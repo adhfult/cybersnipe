@@ -131,13 +131,49 @@ printf 'enabled\n' > ~/bounty-workspace/state/scout_dispatch.enabled
 
 ---
 
-## WSL2 (Ubuntu on Windows) Notes
+## Windows PowerShell (Two Options)
 
-Everything above works on **WSL2 Ubuntu** with four caveats:
-1. **Enable systemd:** Add `[boot]` + `systemd=true` to `/etc/wsl.conf`, then run `wsl --shutdown` in PowerShell and reopen Ubuntu.
-2. **Stay on the Linux filesystem:** Put `bounty-workspace` in `~/bounty-workspace` or `/var/lib/hermes/bounty-workspace` — **never** under `/mnt/c` (Unix domain sockets like `proxy.sock` fail on Windows DrvFs).
-3. **Always-on automation:** WSL2 sleeps when Windows sleeps or when all terminals close (unless you set `vmIdleTimeout=-1` in `%UserProfile%\.wslconfig`). For 24/7 unattended runs, a dedicated Ubuntu box or Raspberry Pi is much more reliable; WSL2 is ideal for development and supervised runs.
-4. **Verify `bwrap`:** WSL2 kernels support network namespaces; run `bwrap --ro-bind / / --unshare-net true` right after installing `bubblewrap`.
+Hermes Agent supports both **WSL2** and **Native Windows PowerShell**, so this repo includes PowerShell installers for both — with an important security distinction:
+
+| Mode | Script | Network & FS Isolation | Best For |
+|---|---|---|---|
+| **Option A: PowerShell → WSL2 (Recommended)** | `.\windows\Install-Windows.ps1` + `.\windows\Bounty-WSL.ps1` | **Full Bubblewrap (`bwrap --unshare-all`) + Unix-socket `scope_proxy`** | Autonomous hunting on Windows with full safety boundaries intact |
+| **Option B: Native Windows PowerShell** | `.\windows\Install-NativeWindows.ps1` | **None (`terminal.backend: local`)** — `bwrap` and Unix-socket bind-mounts are Linux-kernel-only | Source-only review, offline guards/tests, and supervised runs without WSL2 |
+
+### Option A: Windows PowerShell + WSL2 Ubuntu (Recommended)
+1. Install WSL2 Ubuntu (once, in Administrator PowerShell) and reboot if prompted:
+   ```powershell
+   wsl --install -d Ubuntu-24.04
+   ```
+2. Inside WSL Ubuntu, install `bubblewrap` and Hermes Agent (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`) and enable systemd in `/etc/wsl.conf` (`[boot]` + `systemd=true`, then `wsl --shutdown`).
+3. From **Windows PowerShell** inside the unzipped repo folder:
+   ```powershell
+   # Preview first (changes nothing)
+   .\windows\Install-Windows.ps1
+
+   # Copy onto WSL Linux ext4 (never runs from /mnt/c), normalize line endings, and install
+   .\windows\Install-Windows.ps1 -Apply
+   ```
+4. Control everything day-to-day right from **Windows PowerShell**:
+   ```powershell
+   .\windows\Bounty-WSL.ps1 -Action Start     # start scope proxies + crew gateway
+   .\windows\Bounty-WSL.ps1 -Action Test      # run offline test suite inside WSL
+   .\windows\Bounty-WSL.ps1 -Action Status    # check proxies, gateway & board stats
+   .\windows\Bounty-WSL.ps1 -Action Cron      # list crew cron jobs
+   .\windows\Bounty-WSL.ps1 -Action Stop      # stop gateway & proxies
+   ```
+   *(WSL2 note: Windows sleeps pause WSL2; for 24/7 unattended automation, set `vmIdleTimeout=-1` in `%UserProfile%\.wslconfig` or run on an always-on Ubuntu machine / Raspberry Pi.)*
+
+### Option B: Native Windows PowerShell + Native Windows Hermes (Source-Only, Unsandboxed)
+If you want to run directly with native Windows Hermes (installed via `iex (irm https://hermes-agent.nousresearch.com/install.ps1)`) without WSL2:
+```powershell
+# Preview first (changes nothing)
+.\windows\Install-NativeWindows.ps1
+
+# Install profiles (with terminal.backend: local), crew scripts, bug-bounty board, and paused cron jobs
+.\windows\Install-NativeWindows.ps1 -Apply
+```
+> **Warning:** Native Windows cannot enforce Linux Bubblewrap (`bwrap`) network namespaces or Unix-socket scope proxies. Keep native Windows runs strictly **source-only and supervised**, and use Option A (WSL2) or Ubuntu Linux for unattended autonomous runs.
 
 ---
 
@@ -166,6 +202,7 @@ This copies the flat `bwrap-sandbox` plugin into all 5 worker profiles and syncs
 | `scripts/` | Scope guard, scope proxy, handoff guard, pipeline guard, triage & e2e verifiers |
 | `profiles/` | Clean role configs, `SOUL.md`, and custom bug-bounty skills (no secrets) |
 | `ops/` | Systemd user unit templates, proxy launcher scripts, baseline scopes, OpenCode shim |
+| `windows/` | PowerShell installers & controller (`Install-Windows.ps1`, `Bounty-WSL.ps1`, `Install-NativeWindows.ps1`) |
 | `tests/` | Offline unit test suite (`700+` tests, isolated throwaway Kanban homes) |
 | `PIPELINE.md` | Normative Scout → Researcher → Reviewer → Owner-gated Submission contract |
 | `docs/ARCHITECTURE.md` | Component map, threat model, and commissioning checklist |

@@ -1,0 +1,97 @@
+<#
+.SYNOPSIS
+  Install Hermes Bug Bounty Hunter from Windows PowerShell into WSL2 Ubuntu (full Bubblewrap + scope-proxy isolation).
+
+.DESCRIPTION
+  Why WSL2 from PowerShell?
+  This pipeline's network boundary relies on Linux Bubblewrap (`bwrap --unshare-all`) and a Unix-socket
+  egress proxy (`proxy.sock`). Native Windows cannot run `bwrap`. This script lets you stay in Windows
+  PowerShell while installing the pipeline onto WSL2's Linux ext4 filesystem (never `/mnt/c`) with full
+  isolation intact.
+
+  Default is a DRY RUN (changes nothing). Pass -Apply to install.
+  For native Windows Hermes WITHOUT WSL2 (source-only, no Bubblewrap network sandbox), see
+  .\windows\Install-NativeWindows.ps1 instead.
+
+.EXAMPLE
+  .\windows\Install-Windows.ps1
+  .\windows\Install-Windows.ps1 -Apply
+  .\windows\Install-Windows.ps1 -Apply -Distro Ubuntu-24.04 -Deliver local
+#>
+[CmdletBinding()]
+param(
+    [switch]$Apply,
+    [string]$Distro = "",
+    [string]$Workspace = "~/bounty-workspace",
+    [string]$Deliver = "local"
+)
+
+$ErrorActionPreference = "Stop"
+
+function Fail([string]$Message) {
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+    exit 1
+}
+
+if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+    Fail "wsl.exe was not found. Install WSL2 first in an elevated PowerShell: wsl --install -d Ubuntu-24.04"
+}
+
+$distroArgs = @()
+if ($Distro) { $distroArgs = @("-d", $Distro) }
+
+# Verify WSL distro responds
+& wsl.exe @distroArgs -- true 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Fail "Could not start WSL distro. Run 'wsl -l -v' or install Ubuntu: wsl --install -d Ubuntu-24.04"
+}
+
+$repoWin = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoWsl = (& wsl.exe @distroArgs -- wslpath -a $repoWin).Trim()
+if (-not $repoWsl) {
+    Fail "Failed to translate Windows path '$repoWin' into a WSL path."
+}
+
+Write-Host "=== Mode ===" -ForegroundColor Cyan
+if ($Apply) {
+    Write-Host "APPLY: installing from $repoWsl -> WSL:$Workspace (deliver=$Deliver)"
+} else {
+    Write-Host "DRY RUN: previewing WSL install from $repoWsl -> WSL:$Workspace (pass -Apply to install)"
+}
+
+# Check systemd inside WSL
+$pid1 = (& wsl.exe @distroArgs -- bash -lc "ps -p 1 -o comm=").Trim()
+if ($pid1 -ne "systemd") {
+    Write-Host "WARN: WSL PID 1 is '$pid1', not 'systemd'." -ForegroundColor Yellow
+    Write-Host "      Enable systemd by adding [boot] / systemd=true to /etc/wsl.conf, then run 'wsl --shutdown'." -ForegroundColor Yellow
+} else {
+    Write-Host "ok: WSL systemd is active" -ForegroundColor Green
+}
+
+if (-not $Apply) {
+    Write-Host "WOULD: copy repository to WSL Linux ext4 at $Workspace and strip CRLF on .sh files"
+    Write-Host "WOULD: run ./install.sh --dry-run inside WSL"
+    & wsl.exe @distroArgs -- bash -lc "cd '$repoWsl' && sed 's/\r$//' install.sh | bash -s -- --dry-run --deliver '$Deliver'"
+    exit $LASTEXITCODE
+}
+
+# Copy cleanly to Linux ext4 (required for Unix domain sockets + fast I/O) and normalize shell line endings
+$copyCmd = @"
+set -euo pipefail
+WS=$Workspace
+mkdir -p "`$WS"
+cp -a '$repoWsl'/. "`$WS"/
+find "`$WS" -maxdepth 3 -name '*.sh' -exec sed -i 's/\r$//' {} +
+chmod +x "`$WS"/*.sh "`$WS"/ops/*.sh "`$WS"/ops/bin/*.py 2>/dev/null || true
+cd "`$WS"
+./install.sh --apply --deliver '$Deliver'
+"@
+
+& wsl.exe @distroArgs -- bash -lc $copyCmd
+if ($LASTEXITCODE -ne 0) {
+    Fail "WSL install.sh exited with code $LASTEXITCODE. Check prerequisites above (bubblewrap, git, python3, hermes)."
+}
+
+Write-Host ""
+Write-Host "Installed into WSL:$Workspace." -ForegroundColor Green
+Write-Host "Day-to-day PowerShell controls: .\windows\Bounty-WSL.ps1 -Action Status | Start | Test | Stop"

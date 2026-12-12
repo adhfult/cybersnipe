@@ -10,7 +10,27 @@ Durability rules:
   * an exclusive lock stops overlapping ticks;
   * stdout stays empty; problems go to stderr with a nonzero exit.
 """
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows native Python
+    fcntl = None
+    import msvcrt
+
+
+def _try_lock(handle) -> bool:
+    """Acquire a non-blocking exclusive lock (POSIX flock or Windows msvcrt)."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
 import json
 import os
 import re
@@ -1734,10 +1754,8 @@ def tick(when, workspace=WORKSPACE, runner=subprocess.run, dispatchable=None):
         dispatchable = dispatch_enabled()
     state_dir = Path(workspace) / 'state'
     state_dir.mkdir(parents=True, exist_ok=True)
-    with open(state_dir / 'scout_tick.lock', 'w') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with open(state_dir / 'scout_tick.lock', 'a+') as lock:
+        if not _try_lock(lock):
             return 'locked', None
         # Enforce the handoff contract on runs that have already finished, before creating the
         # next card. A run that produced no handoff is blocked, not silently accepted.

@@ -22,7 +22,27 @@ Delivery rules:
   * routine no-findings and heartbeats stay silent;
   * paragraphs are printed in full, never truncated.
 """
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows native Python
+    fcntl = None
+    import msvcrt
+
+
+def _try_lock(handle) -> bool:
+    """Acquire a non-blocking exclusive lock (POSIX flock or Windows msvcrt)."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    try:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
 import hashlib
 import json
 import os
@@ -434,10 +454,8 @@ def run(fetch_tasks, detail, state_path=STATE, now=time.time, out=sys.stdout,
     state_path = Path(state_path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     ledger = LEDGER if ledger is None else ledger
-    with open(state_path.with_suffix('.lock'), 'a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with open(state_path.with_suffix('.lock'), 'a+') as lock:
+        if not _try_lock(lock):
             return 0
         try:
             state = load_state(state_path)
