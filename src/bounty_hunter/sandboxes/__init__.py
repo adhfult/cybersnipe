@@ -1,5 +1,14 @@
-"""Sandbox implementations for bounty-hunter."""
+"""Sandbox implementations and profile/workspace abstractions for bounty-hunter."""
 
+from typing import Optional
+
+from bounty_hunter.sandboxes.base import (
+    CommandResult,
+    ExecutionSandbox,
+    PreflightResult,
+    ResourceLimits,
+    SandboxSpec,
+)
 from bounty_hunter.sandboxes.bwrap import (
     BACKEND_NAME,
     DEFAULT_BWRAP,
@@ -42,9 +51,34 @@ from bounty_hunter.sandboxes.bwrap import (
     env_uses_host_filesystem,
     register,
 )
+from bounty_hunter.sandboxes.container import ContainerSandbox, build_container_argv
+from bounty_hunter.sandboxes.profiles import (
+    BUILTIN_PROFILES,
+    ProfiledBubblewrapSandbox,
+    SandboxProfile,
+    load_profiles,
+    normalize_arch,
+    resolve_profile,
+    resolve_toolchain_mounts,
+    wrap_resource_limits,
+)
+from bounty_hunter.sandboxes.workspace import CaseWorkspace, WorkspaceManager, sha256_file, validate_case_id
+
+
+def create_sandbox(spec: SandboxSpec, *, backend: str = "bwrap") -> ExecutionSandbox:
+    """Factory creating an isolated :class:`ExecutionSandbox` (``bwrap`` default or ``container``)."""
+    kind = backend.strip().lower()
+    if kind in ("bwrap", "bubblewrap"):
+        return ProfiledBubblewrapSandbox(spec)
+    if kind in ("container", "podman", "docker"):
+        runtime = "auto" if kind == "container" else kind
+        return ContainerSandbox(spec, runtime=runtime)
+    raise SandboxPolicyError(f"unsupported sandbox backend: {backend!r}")
+
 
 __all__ = [
     "BACKEND_NAME",
+    "BUILTIN_PROFILES",
     "DEFAULT_BWRAP",
     "DEFAULT_HELPERS_HOST",
     "DEFAULT_TOOLCHAINS_HOST",
@@ -72,16 +106,35 @@ __all__ = [
     "WORKSPACE_SOURCES",
     "BubblewrapEnvironment",
     "BubblewrapProvider",
+    "CaseWorkspace",
+    "CommandResult",
+    "ContainerSandbox",
+    "ExecutionSandbox",
+    "PreflightResult",
+    "ProfiledBubblewrapSandbox",
+    "ResourceLimits",
     "SandboxError",
     "SandboxIsolationError",
     "SandboxPolicyError",
+    "SandboxProfile",
+    "SandboxSpec",
     "SandboxUnavailableError",
     "StandaloneBaseEnvironment",
     "StandaloneTerminalEnvironmentProvider",
+    "WorkspaceManager",
     "build_bwrap_argv",
+    "build_container_argv",
     "check_bind_source",
+    "create_sandbox",
     "default_protected_paths",
     "default_state_root",
     "env_uses_host_filesystem",
+    "load_profiles",
+    "normalize_arch",
     "register",
+    "resolve_profile",
+    "resolve_toolchain_mounts",
+    "sha256_file",
+    "validate_case_id",
+    "wrap_resource_limits",
 ]
