@@ -11,13 +11,33 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional, Sequence
 
 from bounty_hunter.core.budget_scaler import BudgetScaler, BudgetState
 from bounty_hunter.core.models import BudgetTier, Role, WatchdogAction, WatchdogEvent, utc_now
 from bounty_hunter.core.watchdog import Watchdog
 
 _UNSAFE_CMD_RE = re.compile(r"[;&|`$><\n\r\x00]")
+_EOF = object()
+
+
+def sanitize_http_headers(headers: Any) -> dict[str, str]:
+    """Validate and sanitize outbound HTTP headers, rejecting CRLF, NUL, and colon in names."""
+    if headers is None:
+        return {}
+    if not isinstance(headers, Mapping):
+        raise ValueError("headers must be a mapping")
+    clean: dict[str, str] = {}
+    for raw_name, raw_val in headers.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_val, str):
+            raise ValueError("header names and values must be strings")
+        name = raw_name.strip()
+        if not name:
+            raise ValueError("header name must be non-empty")
+        if any(ch in name for ch in "\r\n\x00:") or any(ch in raw_val for ch in "\r\n\x00"):
+            raise ValueError(f"invalid control characters or colon in header {name!r}")
+        clean[name] = raw_val
+    return clean
 
 
 @dataclass(frozen=True)
@@ -254,3 +274,56 @@ def terminate_process(proc: subprocess.Popen[Any]) -> None:
             proc.wait(timeout=1.0)
         except Exception:
             pass
+    for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None), getattr(proc, "stdin", None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+async def iter_process_lines(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_seconds: float,
+) -> AsyncIterator[str]:
+    """Stream lines from ``proc.stdout`` without blocking the event loop, enforcing *timeout_seconds*."""
+    import threading
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[object] = asyncio.Queue()
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+
+    def _reader() -> None:
+        try:
+            if proc.stdout is not None:
+                for raw in proc.stdout:
+                    loop.call_soon_threadsafe(queue.put_nowait, raw)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        finally:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, _EOF)
+            except RuntimeError:
+                pass
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("subprocess stdout deadline exceeded")
+        item = await asyncio.wait_for(queue.get(), timeout=remaining)
+        if item is _EOF:
+            break
+        yield str(item)
+
+
+async def wait_process_bounded(
+    proc: subprocess.Popen[Any],
+    *,
+    timeout_seconds: float,
+) -> int:
+    """Wait for ``proc`` exit without blocking the event loop."""
+    return await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=max(0.05, float(timeout_seconds)))

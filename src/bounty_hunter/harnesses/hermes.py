@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -19,9 +20,11 @@ from bounty_hunter.harnesses.base import (
     HarnessTelemetryBridge,
     WorkerOutcome,
     WorkerRequest,
+    iter_process_lines,
     role_to_default_profile,
     terminate_process,
     validate_safe_executable,
+    wait_process_bounded,
 )
 from bounty_hunter.sandboxes.bwrap import KANBAN_WORKSPACE_ENV, PROXY_SOCKET_ENV
 
@@ -144,9 +147,10 @@ class HermesHarness(AgentHarness):
 
         lines: list[str] = []
         turns = 0
+        eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
         try:
             if proc.stdout is not None:
-                for raw in proc.stdout:
+                async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
                     text = raw.strip()
                     if not text:
                         continue
@@ -184,8 +188,8 @@ class HermesHarness(AgentHarness):
                                 message=text[:500],
                             )
                         )
-            rc = proc.wait(timeout=int(req.timeout_seconds or bridge.budget.allocated_seconds))
-        except subprocess.TimeoutExpired:
+            rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
+        except (asyncio.TimeoutError, subprocess.TimeoutExpired):
             terminate_process(proc)
             return WorkerOutcome(
                 status="killed_by_watchdog",

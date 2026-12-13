@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from unittest import mock
@@ -426,13 +427,44 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
 
             with mock.patch("shutil.which", return_value="/usr/bin/podman"), mock.patch(
                 "subprocess.run", side_effect=_fake_run
-            ):
+            ) as run_mock:
                 csb = ContainerSandbox(spec, runtime="podman")
                 pf = csb.preflight()
                 self.assertTrue(pf.ok)
                 res = csb.execute("echo hi")
                 self.assertEqual(res.returncode, 0)
                 self.assertIn("CONTAINER_OUT", res.output)
+
+                # Fail-closed cwd quoting (never `|| true`, uses shlex.quote)
+                csb.execute("echo check", cwd="/workspace/bad dir; id")
+                last_cmd_argv = run_mock.call_args.args[0]
+                self.assertIn("cd '/workspace/bad dir; id' || exit 1", last_cmd_argv[-1])
+                self.assertNotIn("|| true", last_cmd_argv[-1])
+
+            # ContainerSandbox env_overrides cannot override immutable proxy/sandbox env vars
+            override_spec = SandboxSpec(
+                task_id="ctr-env",
+                profile_name="source_python",
+                workspace=ws,
+                proxy_socket=sock,
+                container_image="ghcr.io/bounty/sandbox:py312",
+                protected_paths=(prot,),
+                env_overrides={
+                    "http_proxy": "http://evil.example:8080",
+                    "https_proxy": "http://evil.example:8080",
+                    "all_proxy": "http://evil.example:8080",
+                    "PATH": "/evil/bin",
+                    "BOUNTY_SCOPE_PROXY_SOCKET": "/evil.sock",
+                    "SAFE_CUSTOM": "ok",
+                },
+            )
+            ov_argv = build_container_argv("podman", override_spec, ["true"])
+            self.assertNotIn("http_proxy=http://evil.example:8080", ov_argv)
+            self.assertNotIn("https_proxy=http://evil.example:8080", ov_argv)
+            self.assertNotIn("all_proxy=http://evil.example:8080", ov_argv)
+            self.assertNotIn("PATH=/evil/bin", ov_argv)
+            self.assertNotIn("BOUNTY_SCOPE_PROXY_SOCKET=/evil.sock", ov_argv)
+            self.assertIn("SAFE_CUSTOM=ok", ov_argv)
 
 
 class MultiHarnessAndMCPTests(unittest.TestCase):
@@ -501,7 +533,7 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                         "allow_active_testing": False,
                         "in_scope": [],
                         "source_assets": [{"url": "https://github.com/acme/app", "ref": "v1.0.0", "bounty_eligible": True}],
-                        "verified_at": "2026-12-13T12:00:00Z",
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
                     }
                 ),
                 encoding="utf-8",
@@ -706,6 +738,9 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                     {
                         "platform": "yeswehack",
                         "handle": "demo",
+                        "program_name": "Demo Program",
+                        "program_url": "https://yeswehack.com/programs/demo",
+                        "policy_url": "https://yeswehack.com/programs/demo",
                         "status": "active",
                         "cash_paying": True,
                         "cash_bounty_verified": True,
@@ -713,8 +748,18 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                         "allow_active_testing": True,
                         "in_scope": ["api.example.com"],
                         "out_of_scope": ["admin.example.com"],
-                        "eligible_http_assets": ["https://api.example.com"],
-                        "verified_at": "2026-12-13T12:00:00Z",
+                        "rate_limits": {"requests_per_second": 1},
+                        "notes": "Test active scope",
+                        "source_assets": [],
+                        "eligible_http_assets": [
+                            {
+                                "origin": "https://api.example.com",
+                                "paths": ["/"],
+                                "bounty_eligible": True,
+                                "methods": ["GET", "HEAD"],
+                            }
+                        ],
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
                     }
                 ),
                 encoding="utf-8",
@@ -755,6 +800,48 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 )
             )
             self.assertTrue(oos_resp["result"]["isError"])
+
+            # Unapproved HTTP method (POST on GET/HEAD-only scope) fails closed
+            post_resp = json.loads(
+                srv.handle_json_line(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 31,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "scope_fetch",
+                                "arguments": {"url": "https://api.example.com/v1", "method": "POST"},
+                            },
+                        }
+                    )
+                )
+            )
+            self.assertTrue(post_resp["result"]["isError"])
+            self.assertIn("POST", post_resp["result"]["content"][0]["text"])
+
+            # CRLF / colon in header names or values is rejected before fetch
+            crlf_resp = json.loads(
+                srv.handle_json_line(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 32,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "scope_fetch",
+                                "arguments": {
+                                    "url": "https://api.example.com/v1",
+                                    "method": "GET",
+                                    "headers": {"X-Test": "ok\r\nInjected: bad"},
+                                },
+                            },
+                        }
+                    )
+                )
+            )
+            self.assertTrue(crlf_resp["result"]["isError"])
+            self.assertIn("header", crlf_resp["result"]["content"][0]["text"].lower())
 
             # fix_verify rejects path escape
             esc_resp = json.loads(
@@ -1045,6 +1132,151 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
             # Shell injection in executable raises error
             with self.assertRaises(ValueError):
                 GenericCLIHarness(command="goose; rm -rf /", args_template=[])
+
+    def test_native_scope_fetch_method_headers_and_hung_subprocess_timeout(self):
+        import argparse
+        from bounty_hunter.harnesses.base import WorkerRequest
+        from bounty_hunter.harnesses.generic_cli import GenericCLIHarness
+        from bounty_hunter.harnesses.mcp_server import _build_main_sandbox_spec
+        from bounty_hunter.harnesses.native import NativeHarness
+        from bounty_hunter.sandboxes.base import CommandResult, ExecutionSandbox, PreflightResult, SandboxSpec
+
+        class _NoopSandbox(ExecutionSandbox):
+            def __init__(self, spec: SandboxSpec) -> None:
+                self._spec = spec
+
+            @property
+            def spec(self) -> SandboxSpec:
+                return self._spec
+
+            @property
+            def is_isolated(self) -> bool:
+                return True
+
+            def preflight(self) -> PreflightResult:
+                return PreflightResult(ok=True)
+
+            def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
+                return CommandResult(returncode=0, output="ok")
+
+            def cleanup(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory(prefix="bh-reg-") as tmp:
+            case_dir = Path(tmp).resolve()
+            (case_dir / "scope.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "yeswehack",
+                        "handle": "demo",
+                        "program_name": "Demo Program",
+                        "program_url": "https://yeswehack.com/programs/demo",
+                        "policy_url": "https://yeswehack.com/programs/demo",
+                        "status": "active",
+                        "cash_paying": True,
+                        "cash_bounty_verified": True,
+                        "policy_evidence": "Pays USD",
+                        "allow_active_testing": True,
+                        "in_scope": ["api.example.com"],
+                        "out_of_scope": [],
+                        "rate_limits": {"requests_per_second": 1},
+                        "notes": "Test active scope",
+                        "source_assets": [],
+                        "eligible_http_assets": [
+                            {
+                                "origin": "https://api.example.com",
+                                "paths": ["/"],
+                                "bounty_eligible": True,
+                                "methods": ["GET", "HEAD"],
+                            }
+                        ],
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # NativeHarness rejects invalid headers and unapproved POST on GET-only scope
+            responses = [
+                Completion(
+                    tool_calls=(
+                        ToolCall(
+                            id="h1",
+                            name="scope_fetch",
+                            arguments={"url": "https://api.example.com/v1", "method": "GET", "headers": "bad"},
+                        ),
+                    )
+                ),
+                Completion(
+                    tool_calls=(
+                        ToolCall(
+                            id="h2",
+                            name="scope_fetch",
+                            arguments={"url": "https://api.example.com/v1", "method": "POST"},
+                        ),
+                    )
+                ),
+                Completion(content="stopped"),
+            ]
+            router, prov = _make_router(responses)
+            nh = NativeHarness(router=router, sandbox_factory=lambda s: _NoopSandbox(s))
+            outcome = asyncio.run(
+                nh.execute(
+                    WorkerRequest(
+                        task_id="reg-1",
+                        case_id="c-reg",
+                        role=Role.RESEARCHER,
+                        prompt="test scope_fetch",
+                        case_dir=case_dir,
+                    )
+                )
+            )
+            # First call fails header validation; second call hits 403 policy error -> Watchdog kills branch
+            self.assertEqual(outcome.status, "killed_by_watchdog")
+            first_tool_msg = [m.content for m in prov.calls[1][0] if m.role == "tool"][0]
+            self.assertIn("headers", first_tool_msg.lower())
+
+            # Hung subprocess leaving stdout open is terminated cleanly on timeout_seconds
+            hung = GenericCLIHarness(
+                command=sys.executable,
+                args_template=["-c", "import time; time.sleep(10)"],
+            )
+            hung_outcome = asyncio.run(
+                hung.execute(
+                    WorkerRequest(
+                        task_id="hung-1",
+                        case_id="c-reg",
+                        role=Role.RESEARCHER,
+                        prompt="sleep",
+                        case_dir=case_dir,
+                        timeout_seconds=0.2,
+                    )
+                )
+            )
+            self.assertEqual(hung_outcome.status, "killed_by_watchdog")
+            self.assertEqual(hung_outcome.error, "timeout")
+
+            # mcp_server._build_main_sandbox_spec forwards --proxy-socket and BOUNTY_SCOPE_PROXY_SOCKET
+            sock = _make_unix_socket(case_dir / "sockdir")
+            spec_cli = _build_main_sandbox_spec(
+                argparse.Namespace(
+                    case_dir=str(case_dir),
+                    profile="source_python",
+                    task_id="mcp-1",
+                    proxy_socket=str(sock),
+                )
+            )
+            self.assertEqual(spec_cli.proxy_socket, sock)
+            with mock.patch.dict(os.environ, {"BOUNTY_SCOPE_PROXY_SOCKET": str(sock)}):
+                spec_env = _build_main_sandbox_spec(
+                    argparse.Namespace(
+                        case_dir=str(case_dir),
+                        profile="source_python",
+                        task_id="mcp-2",
+                        proxy_socket=None,
+                    )
+                )
+                self.assertEqual(spec_env.proxy_socket, sock)
 
 
 class HermesPluginAndPromptsTests(unittest.TestCase):
