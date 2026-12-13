@@ -35,7 +35,8 @@ from bounty_hunter.platforms import (
     YesWeHackAdapter,
 )
 from bounty_hunter.roles.scout import ScoutRole
-from bounty_hunter.sandboxes.bwrap import USR_MERGE_LINKS
+from bounty_hunter.sandboxes.bwrap import USR_MERGE_LINKS, SandboxPolicyError
+from bounty_hunter.sandboxes.workspace import validate_case_id
 from bounty_hunter.security import contracts, fix_guard
 
 
@@ -281,10 +282,36 @@ def _run_sync(args: argparse.Namespace) -> int:
         summaries, diffs = asyncio.run(scout.sync_and_diff(snapshot_path=snap_path, limit=args.limit))
 
         # Persist verified or summary catalog rows & diffs into Store
+        db_diff_keys: set[str] = set()
         for pid, adapter in reg.enabled_adapters().items():
             for summary in [s for s in summaries if s.platform == pid]:
                 detail = adapter.fetch_program_detail(summary.handle, allow_mirror_fallback=False)
-                store.upsert_program(detail)
+                up_diff = store.upsert_program(detail)
+                if up_diff.added or up_diff.removed or up_diff.changed:
+                    db_diff_keys.add(up_diff.program_key)
+
+        if diffs:
+            from bounty_hunter.core.store import _asset_to_dict, _iso
+
+            with store.write_txn():
+                for diff in diffs:
+                    if diff.program_key in db_diff_keys:
+                        continue
+                    if store.get_program_row(diff.program_key) is None:
+                        continue
+                    store.conn.execute(
+                        """
+                        INSERT INTO scope_diffs (program_key, added_json, removed_json, changed_json, recorded_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            diff.program_key,
+                            json.dumps([_asset_to_dict(a) for a in diff.added]),
+                            json.dumps([_asset_to_dict(a) for a in diff.removed]),
+                            json.dumps([_asset_to_dict(a) for a in diff.changed]),
+                            _iso(diff.recorded_at) or "",
+                        ),
+                    )
 
         payload = {
             "programs_synced": len(summaries),
@@ -487,11 +514,23 @@ def _run_board(args: argparse.Namespace) -> int:
 
 def _run_approve(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
-    case_id = args.case_id.strip()
-    finding_id = args.finding_id.strip()
-    case_dir = (ws / "cases" / case_id).resolve()
+    try:
+        case_id = validate_case_id(args.case_id.strip())
+        finding_id = validate_case_id(args.finding_id.strip())
+    except SandboxPolicyError as exc:
+        print(f"DENIED: {exc}", file=sys.stderr)
+        return 1
+
+    cases_root = (ws / "cases").resolve()
+    case_dir = (cases_root / case_id).resolve()
+    try:
+        case_dir.relative_to(cases_root)
+    except ValueError:
+        print(f"DENIED: case_id escapes cases directory: {case_id!r}", file=sys.stderr)
+        return 1
+
     scope_path = case_dir / contracts.SCOPE_NAME
-    if not scope_path.is_file():
+    if scope_path.is_symlink() or not scope_path.is_file():
         print(f"DENIED: missing {scope_path}", file=sys.stderr)
         return 1
 
@@ -551,7 +590,19 @@ def _run_approve(args: argparse.Namespace) -> int:
         "scope_hash": scope_hash,
         "approved_at": now.isoformat(),
     }
-    out_path = Path(args.out) if args.out else (case_dir / "findings" / finding_id / "approval.json")
+    if args.out:
+        out_path = Path(args.out).resolve()
+    else:
+        findings_root = (case_dir / "findings").resolve()
+        out_path = (findings_root / finding_id / "approval.json").resolve()
+        try:
+            out_path.relative_to(findings_root)
+        except ValueError:
+            print(f"DENIED: finding_id escapes findings directory: {finding_id!r}", file=sys.stderr)
+            return 1
+    if out_path.is_symlink():
+        print(f"DENIED: refusing symlink approval path: {out_path}", file=sys.stderr)
+        return 1
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(approval_payload, indent=2) + "\n", encoding="utf-8")
 

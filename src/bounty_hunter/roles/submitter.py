@@ -104,9 +104,11 @@ class SubmitterRole:
         second_opinion_required: bool = True,
         mode: str = "inspect_and_draft",
         target_submit_url: str = "",
+        proxy_url: Optional[str] = None,
+        proxy_socket: Optional[Path] = None,
         now: Optional[datetime] = None,
     ) -> SubmitterResult:
-        """Verify ``submit_gate``, atomically consume approval, and stage draft (never auto-submits)."""
+        """Verify ``submit_gate``, inspect/stage draft, and only then atomically consume approval."""
         if mode not in ("inspect_and_draft",):
             raise contracts.ContractDenied(
                 f"autonomous submission is prohibited; only 'inspect_and_draft' mode is permitted (got {mode!r})"
@@ -132,6 +134,38 @@ class SubmitterRole:
         scope = json.loads((cdir / contracts.SCOPE_NAME).read_text(encoding="utf-8"))
         expected_hash = contracts.scope_hash(scope)
 
+        # Validate target_submit_url and perform read-only draft inspection BEFORE consuming approval
+        # so an invalid URL or CAPTCHA/login blocker never burns the single-use owner approval.
+        if target_submit_url:
+            parsed_url = urlsplit(target_submit_url)
+            host = (parsed_url.hostname or "").lower()
+            if parsed_url.scheme != "https" or not host or parsed_url.username or parsed_url.password:
+                raise contracts.ContractDenied(
+                    f"target_submit_url must be a clean https:// URL without credentials: {target_submit_url!r}"
+                )
+            job = BrowserJob(
+                action="stage_submission_draft",
+                url=target_submit_url,
+                mode="scout",
+                scope=scope,
+                directory_hosts=(host,),
+                proxy_url=proxy_url,
+                proxy_socket=proxy_socket,
+            )
+            if self.browser_worker is not None:
+                job_res: BrowserJobResult = await self.browser_worker.run_job(job)
+            else:
+                job_res = await run_browser_job(job)
+            if job_res.blocker is not None:
+                return SubmitterResult(
+                    case_id=case_id,
+                    finding_id=finding_id,
+                    approval_id=approval_id,
+                    status="blocked",
+                    blocker=job_res.blocker,
+                    details={"error": job_res.error, "url": target_submit_url},
+                )
+
         if self.store is not None:
             consumed_in_db = self.store.consume_approval_atomic(
                 approval_id,
@@ -151,34 +185,6 @@ class SubmitterRole:
             path=target_approval_path if target_approval_path.exists() else None,
             now=now,
         )
-
-        # Optional browser draft inspection (never submits; emits structured blocker on CAPTCHA/2FA/login)
-        if target_submit_url:
-            parsed_url = urlsplit(target_submit_url)
-            host = (parsed_url.hostname or "").lower()
-            if parsed_url.scheme != "https" or not host or parsed_url.username or parsed_url.password:
-                raise contracts.ContractDenied(
-                    f"target_submit_url must be a clean https:// URL without credentials: {target_submit_url!r}"
-                )
-            job = BrowserJob(
-                action="stage_submission_draft",
-                url=target_submit_url,
-                mode="inspect_and_draft",
-                directory_hosts=(host,),
-            )
-            if self.browser_worker is not None:
-                job_res: BrowserJobResult = await self.browser_worker.run_job(job)
-            else:
-                job_res = await run_browser_job(job)
-            if job_res.blocker is not None:
-                return SubmitterResult(
-                    case_id=case_id,
-                    finding_id=finding_id,
-                    approval_id=approval_id,
-                    status="blocked",
-                    blocker=job_res.blocker,
-                    details={"error": job_res.error, "url": target_submit_url},
-                )
 
         staged = {
             "status": "draft",

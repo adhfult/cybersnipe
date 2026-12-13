@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +14,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
 from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.sandboxes import create_sandbox
+from bounty_hunter.sandboxes.base import ExecutionSandbox, ResourceLimits, SandboxSpec
 from bounty_hunter.security import fix_guard
 
 _MOVING_REFS = frozenset({"master", "main", "head", "latest"})
@@ -108,15 +109,8 @@ def _apply_unified_diff_pure(root: Path, diff_text: str) -> None:
         target_file.write_text("".join(new_lines), encoding="utf-8")
 
 
-def _default_cmd_runner(command: str, cwd: Path) -> tuple[int, str]:
-    proc = subprocess.run(
-        ["/bin/sh", "-lc", command],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+def _default_sandbox_factory(spec: SandboxSpec) -> ExecutionSandbox:
+    return create_sandbox(spec, backend="bwrap")
 
 
 class FixerRole:
@@ -127,11 +121,11 @@ class FixerRole:
         router: Optional[LLMRouter] = None,
         *,
         role_name: str = "fixer",
-        command_runner: Optional[Callable[[str, Path], tuple[int, str]]] = None,
+        sandbox_factory: Optional[Callable[[SandboxSpec], ExecutionSandbox]] = None,
     ) -> None:
         self.router = router
         self.role_name = role_name
-        self.command_runner = command_runner or _default_cmd_runner
+        self.sandbox_factory = sandbox_factory or _default_sandbox_factory
         self.system_prompt = load_role_prompt("fixer")
 
     async def run(
@@ -232,14 +226,34 @@ class FixerRole:
             dst.write_text(str(code), encoding="utf-8")
 
         # Prove unfixed fails (before.exit_code != 0) and patched passes (after.exit_code == 0)
+        # strictly inside an offline (allow_proxy=False, --unshare-net) ExecutionSandbox.
         with tempfile.TemporaryDirectory(prefix="bh-fix-verify-") as tmp:
             work_repo = Path(tmp) / "repo"
             shutil.copytree(rdir, work_repo, symlinks=False)
             shutil.copytree(test_dir, work_repo / fix_guard.TEST_DIR, symlinks=False)
 
-            before_rc, before_out = self.command_runner(test_command, work_repo)
-            _apply_unified_diff_pure(work_repo, patch_text)
-            after_rc, after_out = self.command_runner(test_command, work_repo)
+            spec = SandboxSpec(
+                task_id=task_id or f"fixer-{finding_id}",
+                profile_name="source_python",
+                workspace=work_repo,
+                workspace_mode="rw",
+                allow_proxy=False,
+                resource_limits=ResourceLimits(timeout_seconds=60),
+            )
+            sandbox = self.sandbox_factory(spec)
+            try:
+                pf = sandbox.preflight()
+                if not pf.ok:
+                    raise fix_guard.FixError(f"Fixer offline sandbox preflight failed: {pf.details}")
+                before_res = await sandbox.aexecute(test_command, timeout=60)
+                before_rc, before_out = before_res.returncode, before_res.output.strip()
+
+                _apply_unified_diff_pure(work_repo, patch_text)
+
+                after_res = await sandbox.aexecute(test_command, timeout=60)
+                after_rc, after_out = after_res.returncode, after_res.output.strip()
+            finally:
+                sandbox.cleanup()
 
         fix_record = {
             "finding_id": finding_id,

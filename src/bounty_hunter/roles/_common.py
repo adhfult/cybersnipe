@@ -64,9 +64,9 @@ def build_scope_dict(
     """Build a fail-closed ``scope.json`` v2 dictionary from a verified ``ProgramDetail``."""
     s = detail.summary
     ref_map = {str(k).strip().lower(): str(v).strip() for k, v in (pinned_refs or {}).items() if str(v).strip()}
-    verified_dt = detail.verified_at or utc_now()
-    if verified_dt.tzinfo is None:
-        raise ValueError("ProgramDetail.verified_at must be timezone-aware")
+    if detail.verified_at is None or detail.verified_at.tzinfo is None:
+        raise ValueError("ProgramDetail.verified_at must be a timezone-aware datetime (fail-closed)")
+    verified_dt = detail.verified_at
 
     source_assets: list[dict[str, Any]] = []
     http_hosts: list[str] = []
