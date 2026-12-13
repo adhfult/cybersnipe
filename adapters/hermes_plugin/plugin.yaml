@@ -1,0 +1,12 @@
+name: bwrap-sandbox
+version: 0.3.0
+description: Fail-closed Bubblewrap terminal sandbox backed by bounty_hunter.sandboxes.bwrap
+author: bounty-hunter contributors
+kind: backend
+license: MIT
+tags:
+  - terminal
+  - sandbox
+  - bubblewrap
+  - isolation
+python_dependencies: []
