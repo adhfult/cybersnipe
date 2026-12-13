@@ -1144,5 +1144,211 @@ class ProxyManagerTests(unittest.TestCase):
             self.assertFalse(pidfile.exists())
 
 
+class VerifierRegressionTests(unittest.TestCase):
+    def test_directory_path_traversal_and_double_encoding_denied(self):
+        from bounty_hunter.security import scope_proxy
+
+        scope = _make_scope(
+            platform="huntr",
+            program_url="https://huntr.com/bounties/1",
+            policy_url="https://huntr.com/rules",
+            allow_active_testing=False,
+            in_scope=[],
+            eligible_http_assets=[],
+            source_assets=[
+                {"url": "https://github.com/acme/widget", "ref": "v1.0", "bounty_eligible": True},
+                {"url": "https://gitlab.com/acme/gl-app", "ref": "v2.0", "bounty_eligible": True},
+            ],
+        )
+        proxy = scope_proxy.ScopeProxy(
+            scope,
+            now=NOW,
+            directory_hosts=tuple(scope_proxy._directory_hosts(scope, None) or ()),
+        )
+        # Valid GitLab %2F encoded project path must still work
+        self.assertEqual(
+            proxy.authorize_request("https://gitlab.com/api/v4/projects/acme%2Fgl-app/issues", "GET"),
+            "gitlab.com",
+        )
+        # Path traversal and encoded traversal must fail closed
+        for bad_url in (
+            "https://api.github.com/repos/acme/widget/../../other-org/private/contents/.env",
+            "https://api.github.com/repos/acme/widget/%2e%2e/other/contents/.env",
+            "https://api.github.com/repos/acme/widget/%252e%252e/other/contents/.env",
+            "https://gitlab.com/api/v4/projects/acme%2Fgl-app/../../other/issues",
+            "https://raw.githubusercontent.com/acme/widget/main//etc/passwd",
+        ):
+            with self.assertRaises(scope_proxy.ProxyDenied, msg=bad_url):
+                proxy.authorize_request(bad_url, "GET")
+
+    def test_connect_refused_when_root_asset_has_excluded_paths(self):
+        from bounty_hunter.security import scope_proxy
+
+        scope = _make_scope(
+            eligible_http_assets=[
+                {
+                    "origin": "https://api.acme.test",
+                    "paths": ["/"],
+                    "excluded_paths": ["/admin/"],
+                    "bounty_eligible": True,
+                }
+            ]
+        )
+        proxy = scope_proxy.ScopeProxy(scope, now=NOW)
+        with self.assertRaises(scope_proxy.ProxyDenied):
+            proxy.authorize_connect("api.acme.test:443")
+
+    def test_empty_method_fails_closed_in_scope_guard_authorize(self):
+        from bounty_hunter.security import scope_guard
+
+        s = _make_scope()
+        for bad_method in ("", "   ", None):
+            with self.assertRaises(ValueError):
+                scope_guard.authorize(s, "https://api.acme.test/v1/x", now=NOW, method=bad_method)  # type: ignore[arg-type]
+
+    def test_scope_client_fetch_header_validation_and_loopback_bad_port_and_abs_uri(self):
+        from bounty_hunter.security import scope_client, scope_proxy
+
+        with self.assertRaises(ValueError):
+            scope_client.fetch("https://api.acme.test/v1/x", headers={"X-Bad": "a\r\nb"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "proxy.sock"
+            scope = _make_scope(
+                platform="intigriti",
+                program_url="https://app.intigriti.com/programs/acme/app",
+                policy_url="https://app.intigriti.com/programs/acme/app",
+                allow_active_testing=False,
+                in_scope=[],
+                eligible_http_assets=[],
+            )
+            proxy = scope_proxy.ScopeProxy(
+                scope,
+                now=NOW,
+                directory_hosts=("api.intigriti.com",),
+            )
+            server = scope_proxy.serve(str(sock_path), proxy)
+            old_bounty = os.environ.get("BOUNTY_SCOPE_PROXY_SOCKET")
+            os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = str(sock_path)
+            try:
+                with scope_client.LoopbackRelay() as relay:
+                    host, port = relay.address
+                    # Non-digit port in CONNECT must fail closed with 403
+                    with socket.create_connection((host, port), timeout=2.0) as cli:
+                        cli.sendall(b"CONNECT api.acme.test:badport HTTP/1.1\r\nHost: api.acme.test\r\n\r\n")
+                        resp = cli.recv(4096)
+                    self.assertTrue(resp.startswith(b"HTTP/1.1 403"), resp)
+
+                    # Plain absolute-URI request forwards to proxy socket (which denies non-allowed host with 403)
+                    with socket.create_connection((host, port), timeout=2.0) as cli:
+                        cli.sendall(b"GET https://evil.test/steal HTTP/1.1\r\nHost: evil.test\r\n\r\n")
+                        resp2 = cli.recv(4096)
+                    self.assertTrue(resp2.startswith(b"HTTP/1.1 403"), resp2)
+            finally:
+                if old_bounty is None:
+                    os.environ.pop("BOUNTY_SCOPE_PROXY_SOCKET", None)
+                else:
+                    os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = old_bounty
+                server.shutdown()
+                server.server_close()
+
+    def test_contracts_distinct_family_default_dissent_paren_and_newer_finding_review(self):
+        from bounty_hunter.security import contracts, scope_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ct = ContractsTests()
+            case_id, case_dir, finding_dir, scope, review = ct._build_full_case(Path(tmp))
+            approval = {
+                "approver": "owner",
+                "case_id": case_id,
+                "finding_id": finding_dir.name,
+                "action": "submit-public-report",
+                "approved": True,
+                "approval_id": "appr-002",
+                "consumed": False,
+                "scope_hash": scope_guard.scope_hash(scope),
+                "approved_at": (NOW - timedelta(minutes=10)).isoformat(),
+            }
+
+            # Missing researcher_family/reviewer_family must fail closed by default
+            no_fam_review = dict(review)
+            del no_fam_review["researcher_family"]
+            del no_fam_review["reviewer_family"]
+            with self.assertRaises(contracts.ContractDenied):
+                contracts.submit_gate(case_dir, finding_dir, no_fam_review, approval, case_id, "bounty", now=NOW)
+
+            # Dissent whose reasoning starts with '(' must NOT be treated as unavailable
+            (case_dir / "second-opinion.md").write_text(
+                "## gpt-6.2-sol (openai)\n(Note: verified)\nSECOND OPINION: CONCUR\n\n"
+                "## gemini-3-flash (google)\n(Note: out of scope)\nSECOND OPINION: DISSENT\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(contracts.ContractDenied):
+                contracts.check_second_opinion(case_dir, finding_dir=finding_dir, reviewer_family="anthropic")
+
+            # Newer review.json in finding_dir must NOT be masked by older review.md in case_dir
+            (case_dir / "second-opinion.md").write_text(
+                "## gpt-6.2-sol (openai)\nSECOND OPINION: CONCUR\n\n"
+                "## gemini-3-flash (google)\nSECOND OPINION: CONCUR\n",
+                encoding="utf-8",
+            )
+            time.sleep(0.02)
+            # Touch finding_dir/review.json to be newer than case_dir/second-opinion.md
+            future_ns = time.time_ns() + 50_000_000
+            os.utime(finding_dir / "review.json", ns=(future_ns, future_ns))
+            with self.assertRaises(contracts.ContractDenied):
+                contracts.check_second_opinion(case_dir, finding_dir=finding_dir, reviewer_family="anthropic")
+
+    def test_contracts_check_handoff_catches_retry_fork_cards(self):
+        from bounty_hunter.security import board_store, contracts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case_id = "case-fork-1"
+            kanban_home = root / "kanban-home"
+            old_home = os.environ.get("HERMES_KANBAN_HOME")
+            os.environ["HERMES_KANBAN_HOME"] = str(kanban_home)
+            try:
+                board_store.create_board("bug-bounty")
+                conn = contracts.open_board("bug-bounty")
+                try:
+                    ws_path = str(root / case_id)
+                    s_id = board_store.create_task(
+                        conn, title="Scout", assignee="bounty-scout",
+                        workspace_kind="dir", workspace_path=ws_path,
+                        idempotency_key=f"scout:{case_id}",
+                    )
+                    r_id = board_store.create_task(
+                        conn, title="Research", assignee="bounty",
+                        workspace_kind="dir", workspace_path=ws_path,
+                        idempotency_key=f"researcher:{case_id}",
+                    )
+                    # Retry-forked researcher card sharing same workspace
+                    board_store.create_task(
+                        conn, title="Research Retry", assignee="bounty",
+                        workspace_kind="dir", workspace_path=ws_path,
+                        idempotency_key=f"researcher:{case_id}-retry",
+                    )
+                    v_id = board_store.create_task(
+                        conn, title="Review", assignee="bounty-reviewer",
+                        workspace_kind="dir", workspace_path=ws_path,
+                        idempotency_key=f"reviewer:{case_id}",
+                    )
+                    board_store.link_tasks(conn, s_id, r_id)
+                    board_store.link_tasks(conn, r_id, v_id)
+                    board_store.complete_task(conn, s_id)
+                    board_store.complete_task(conn, r_id)
+                    board_store.complete_task(conn, v_id)
+                    with self.assertRaises(contracts.ContractDenied):
+                        contracts.check_handoff(conn, case_id, "bounty", root=root)
+                finally:
+                    conn.close()
+            finally:
+                if old_home is None:
+                    os.environ.pop("HERMES_KANBAN_HOME", None)
+                else:
+                    os.environ["HERMES_KANBAN_HOME"] = old_home
+
+
 if __name__ == "__main__":
     unittest.main()
