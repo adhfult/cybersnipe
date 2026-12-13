@@ -1,0 +1,8 @@
+[Unit]
+Description=Bounty Hunter v3 Multi-Platform Catalog Sync & Day-0 Diff
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=BOUNTY_WORKSPACE=%h/bounty-workspace
+ExecStart=%h/.local/bin/bounty-hunter sync
