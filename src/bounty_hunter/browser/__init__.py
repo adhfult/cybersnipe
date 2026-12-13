@@ -1,0 +1,81 @@
+"""Dual-layer scope-enforced browser plane (Lightpanda 1.0.3, LightHttp, RAM-capped Chromium)."""
+
+from bounty_hunter.browser.actions import (
+    VALID_ACTIONS,
+    VALID_MODES,
+    BrowserBlocker,
+    BrowserJob,
+    BrowserJobResult,
+    run_browser_job,
+)
+from bounty_hunter.browser.cdp import (
+    CDPClient,
+    CDPConnectionError,
+    CDPError,
+    discover_ws_url,
+)
+from bounty_hunter.browser.engine import (
+    CHROMIUM_MEMORY_MAX_BYTES,
+    CHROMIUM_MINIMAL_FLAGS,
+    CHROMIUM_SEMAPHORE,
+    BrowserEngine,
+    ChromiumEngine,
+    EngineError,
+    EnginePageResult,
+    EngineUnavailableError,
+    LightHttpEngine,
+    LightpandaEngine,
+    extract_html_text,
+    find_chromium_binary,
+    find_lightpanda_binary,
+    select_engine,
+)
+from bounty_hunter.browser.interceptor import (
+    BLOCKED_RESOURCE_TYPES,
+    TRACKER_HOSTS,
+    CDPScopeInterceptor,
+    DetectedWall,
+    InterceptDecision,
+    detect_human_action_wall,
+)
+from bounty_hunter.browser.worker import (
+    BrowserWorker,
+    LightpandaPageObserver,
+    ObservedPage,
+)
+
+__all__ = [
+    "BLOCKED_RESOURCE_TYPES",
+    "BrowserBlocker",
+    "BrowserEngine",
+    "BrowserJob",
+    "BrowserJobResult",
+    "BrowserWorker",
+    "CDPClient",
+    "CDPConnectionError",
+    "CDPError",
+    "CDPScopeInterceptor",
+    "CHROMIUM_MEMORY_MAX_BYTES",
+    "CHROMIUM_MINIMAL_FLAGS",
+    "CHROMIUM_SEMAPHORE",
+    "ChromiumEngine",
+    "DetectedWall",
+    "EngineError",
+    "EnginePageResult",
+    "EngineUnavailableError",
+    "InterceptDecision",
+    "LightHttpEngine",
+    "LightpandaEngine",
+    "LightpandaPageObserver",
+    "ObservedPage",
+    "TRACKER_HOSTS",
+    "VALID_ACTIONS",
+    "VALID_MODES",
+    "detect_human_action_wall",
+    "discover_ws_url",
+    "extract_html_text",
+    "find_chromium_binary",
+    "find_lightpanda_binary",
+    "run_browser_job",
+    "select_engine",
+]
