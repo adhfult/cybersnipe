@@ -135,7 +135,8 @@ class ReviewerRole:
             else:
                 repro_ok = True
                 if poc_command:
-                    res = await sandbox.aexecute(poc_command, cwd=str(cdir))
+                    poc_cwd = "/workspace/case" if sandbox.is_isolated else str(cdir)
+                    res = await sandbox.aexecute(poc_command, cwd=poc_cwd)
                     poc_output = res.output[:2000]
                     if res.returncode != 0:
                         repro_ok = False

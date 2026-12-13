@@ -875,7 +875,7 @@ class RolesEndToEndTests(unittest.TestCase):
                 # Moving ref must fail closed in Fixer
                 with self.assertRaises(ValueError):
                     asyncio.run(
-                        FixerRole(router).run(
+                        FixerRole(router, sandbox_factory=_LocalCaseSandbox).run(
                             finding_dir,
                             repo_dir=repo_dir,
                             finding_id=finding_id,
@@ -885,7 +885,7 @@ class RolesEndToEndTests(unittest.TestCase):
                     )
 
                 fix_res = asyncio.run(
-                    FixerRole(router).run(
+                    FixerRole(router, sandbox_factory=_LocalCaseSandbox).run(
                         finding_dir,
                         repo_dir=repo_dir,
                         finding_id=finding_id,
@@ -1128,8 +1128,12 @@ class RolesEndToEndTests(unittest.TestCase):
                 )
 
                 # Verify Submitter emits structured submission_only_human_action blocker on CAPTCHA/login wall
+                # AND does NOT burn the owner approval when blocked!
+                captured_jobs: list[Any] = []
+
                 class _BlockedBrowser:
                     async def run_job(self, job):
+                        captured_jobs.append(job)
                         return BrowserJobResult(
                             ok=False,
                             action=job.action,
@@ -1180,6 +1184,26 @@ class RolesEndToEndTests(unittest.TestCase):
                 self.assertEqual(blocked_res.status, "blocked")
                 self.assertIsNotNone(blocked_res.blocker)
                 self.assertEqual(blocked_res.blocker.kind, "submission_only_human_action")
+                self.assertEqual(len(captured_jobs), 1)
+                self.assertEqual(captured_jobs[0].mode, "scout")
+                self.assertIsNotNone(captured_jobs[0].scope)
+                # Verify approval2 was NOT burned by the CAPTCHA blocker and can still stage offline!
+                row_after_block = store.conn.execute(
+                    "SELECT consumed FROM approvals WHERE approval_id = ?",
+                    (approval2.approval_id,),
+                ).fetchone()
+                self.assertEqual(int(row_after_block["consumed"]), 0)
+                staged_after_unblock = asyncio.run(
+                    SubmitterRole(reg, store=store).run(
+                        case_dir,
+                        finding_dir,
+                        case_id=case_id,
+                        platform_id="huntr",
+                        review=rev_res.review_record,
+                        approval=approval2_dict,
+                    )
+                )
+                self.assertEqual(staged_after_unblock.status, "draft_staged")
 
                 # Smoke-check PipelineRunner end-to-end orchestration
                 runner_case = ws / "cases" / "case-runner-e2e"
@@ -1368,7 +1392,7 @@ class RolesEndToEndTests(unittest.TestCase):
                         router=pipe_router,
                         store=store,
                     ),
-                    fixer=FixerRole(pipe_router),
+                    fixer=FixerRole(pipe_router, sandbox_factory=_LocalCaseSandbox),
                     report_writer=ReportWriterRole(reg, router=pipe_router, duplicate_service=dup_svc),
                     reviewer=ReviewerRole(pipe_router, sandbox_factory=_LocalCaseSandbox),
                     second_opinion=SecondOpinionRole(pipe_router),
@@ -1618,3 +1642,204 @@ class UnifiedCLITests(unittest.TestCase):
             if fname.endswith(".service"):
                 self.assertIn("%h", content)
                 self.assertIn("BOUNTY_WORKSPACE", content)
+
+
+class Wave3BHardeningRegressionTests(unittest.TestCase):
+    """Regressions for Wave 3B audit findings (#60)."""
+
+    def test_fixer_runs_inside_offline_sandbox_and_fails_closed_on_preflight(self) -> None:
+        from bounty_hunter.roles.fixer import FixerRole
+
+        seen_specs: list[SandboxSpec] = []
+
+        class _FailingPreflightSandbox(_LocalCaseSandbox):
+            def __init__(self, spec: SandboxSpec) -> None:
+                super().__init__(spec)
+                seen_specs.append(spec)
+
+            def preflight(self) -> PreflightResult:
+                return PreflightResult(ok=False, details="bwrap missing")
+
+        prov = _ScriptedLLMProvider(
+            name="anthropic",
+            family="anthropic",
+            responses=[
+                Completion(
+                    content=json.dumps(
+                        {
+                            "files_changed": ["infer_pkg/loader.py"],
+                            "rationale": "Canonicalize base_dir and candidate with resolve() and enforce relative_to containment.",
+                            "fix_patch": "--- a/infer_pkg/loader.py\n+++ b/infer_pkg/loader.py\n@@ -1 +1 @@\n-a\n+b\n",
+                            "test_command": "python3 -m unittest discover -s fix-test",
+                            "test_files": {"test_regression.py": "import unittest\n"},
+                        }
+                    ),
+                    model="claude-sonnet-4-5",
+                    family="anthropic",
+                )
+            ],
+            local=False,
+        )
+        router = LLMRouter(
+            {"anthropic": prov},
+            {"fixer": LLMRoute(role="fixer", provider="anthropic", model="claude-sonnet-4-5", family="anthropic")},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = _make_vuln_repo(root / "repo")
+            fdir = root / "finding"
+            with self.assertRaises(fix_guard.FixError):
+                asyncio.run(
+                    FixerRole(router, sandbox_factory=_FailingPreflightSandbox).run(
+                        fdir,
+                        repo_dir=repo,
+                        finding_id="F-1",
+                        pinned_ref="v1.4.2",
+                        vulnerability_summary="Path traversal",
+                        available_toolchains={"python"},
+                    )
+                )
+            self.assertEqual(len(seen_specs), 1)
+            self.assertFalse(seen_specs[0].allow_proxy)
+            self.assertEqual(seen_specs[0].workspace_mode, "rw")
+
+    def test_reviewer_uses_sandbox_workspace_case_cwd_when_isolated(self) -> None:
+        from bounty_hunter.roles.reviewer import ReviewerRole
+
+        recorded_cwds: list[Optional[str]] = []
+
+        class _SpySandbox(_LocalCaseSandbox):
+            def execute(
+                self,
+                command: str,
+                *,
+                cwd: Optional[str] = None,
+                timeout: Optional[int] = None,
+                stdin_data: Optional[str] = None,
+            ) -> CommandResult:
+                recorded_cwds.append(cwd)
+                return CommandResult(returncode=0, output="ok")
+
+        prov = _ScriptedLLMProvider(
+            name="gemini",
+            family="google",
+            responses=[
+                Completion(
+                    content=json.dumps({"verdict": "pass", "notes": "Verified inside /workspace/case."}),
+                    model="gemini-2.5-pro",
+                    family="google",
+                )
+            ],
+            local=False,
+        )
+        router = LLMRouter(
+            {"gemini": prov},
+            {"reviewer": LLMRoute(role="reviewer", provider="gemini", model="gemini-2.5-pro", family="google")},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / "cases" / "c1"
+            fdir = cdir / "findings" / "F-1"
+            (fdir / "evidence").mkdir(parents=True)
+            (fdir / "evidence" / "poc.txt").write_text("ok\n", encoding="utf-8")
+            (fdir / "report.md").write_text("# report\n", encoding="utf-8")
+            (fdir / "reproduction.md").write_text("# repro\n", encoding="utf-8")
+            (fdir / "finding.json").write_text(
+                json.dumps(
+                    {
+                        "id": "F-1",
+                        "evidence": ["evidence/poc.txt"],
+                        "duplicate_check": {
+                            "status": "completed",
+                            "queries": ["q"],
+                            "sources": "osv",
+                            "results": "none",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cdir / "scope.json").write_text(
+                json.dumps(
+                    {
+                        "platform": "huntr",
+                        "handle": "ml",
+                        "program_key": "huntr:ml",
+                        "status": "active",
+                        "allow_active_testing": False,
+                        "program_name": "ML",
+                        "program_url": "https://huntr.com/repos/ml/x",
+                        "policy_url": "https://huntr.com/repos/ml/x",
+                        "cash_paying": True,
+                        "cash_bounty_verified": True,
+                        "policy_evidence": "Rewards $500",
+                        "verified_at": utc_now().isoformat(),
+                        "in_scope": [],
+                        "out_of_scope": [],
+                        "rate_limits": {},
+                        "notes": "source",
+                        "source_assets": [{"url": "https://github.com/ml/x", "ref": "v1.0", "bounty_eligible": True}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = asyncio.run(
+                ReviewerRole(router, sandbox_factory=_SpySandbox).run(
+                    cdir,
+                    fdir,
+                    case_id="c1",
+                    finding_id="F-1",
+                    researcher_family="llama_cpp",
+                    poc_command="python3 -c 'print(1)'",
+                )
+            )
+            self.assertEqual(res.verdict, "pass")
+            self.assertEqual(recorded_cwds, ["/workspace/case"])
+
+    def test_build_scope_dict_fails_closed_when_verified_at_missing(self) -> None:
+        from bounty_hunter.roles._common import build_scope_dict
+
+        detail = ProgramDetail(
+            summary=ProgramSummary(
+                platform="huntr",
+                handle="ml",
+                name="ML",
+                program_url="https://huntr.com/repos/ml/x",
+                policy_url="https://huntr.com/repos/ml/x",
+                submission_state="open",
+                offers_bounties=True,
+            ),
+            policy_evidence="$500",
+            cash_paying=True,
+            cash_bounty_verified=True,
+            verified_at=None,
+        )
+        with self.assertRaises(ValueError):
+            build_scope_dict(detail)
+
+    def test_cli_approve_rejects_traversal_and_sync_records_scope_diffs_for_unverified_details(self) -> None:
+        from bounty_hunter.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            # 1. approve rejects path traversal
+            rc1 = cli_main(["approve", "--workspace", str(ws), "--case-id", "../escape", "--finding-id", "F-1"])
+            self.assertEqual(rc1, 1)
+            rc2 = cli_main(["approve", "--workspace", str(ws), "--case-id", "case-1", "--finding-id", "../../evil"])
+            self.assertEqual(rc2, 1)
+
+            # 2. sync records scope_diffs even when adapter.fetch_program_detail returns empty assets
+            fixtures_dir = ws / "fixtures"
+            fixtures_dir.mkdir(parents=True)
+            (fixtures_dir / "bugcrowd_engagements.json").write_text(
+                (FIXTURES / "bugcrowd_engagements.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rc_sync = cli_main(["sync", "--workspace", str(ws), "--fixtures-dir", str(fixtures_dir)])
+            self.assertEqual(rc_sync, 0)
+            diff_out: list[str] = []
+            with mock.patch("sys.stdout") as out:
+                out.write = lambda s: diff_out.append(s)
+                rc_diff = cli_main(["diff", "--workspace", str(ws), "--json"])
+            self.assertEqual(rc_diff, 0)
+            payload = json.loads("".join(diff_out))
+            self.assertGreaterEqual(payload["count"], 1)
