@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly Bounty Hunter v3 Catalog Sync Timer (disabled by default; enable explicitly)
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

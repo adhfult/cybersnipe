@@ -1,0 +1,13 @@
+[Unit]
+Description=Bounty Hunter v3 Orchestrator (safe by default; requires state/scout_dispatch.enabled)
+After=network.target
+
+[Service]
+Type=simple
+Environment=BOUNTY_WORKSPACE=%h/bounty-workspace
+ExecStart=%h/.local/bin/bounty-hunter run
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
