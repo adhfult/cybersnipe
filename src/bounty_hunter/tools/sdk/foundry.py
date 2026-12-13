@@ -29,6 +29,18 @@ FORBIDDEN_FOUNDRY_TOKENS = frozenset(
 )
 
 
+_URL_FLAGS = frozenset({"--fork-url", "-f", "--rpc-url", "-r"})
+
+
+def _is_loopback_url(raw_url: str) -> bool:
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    return parsed.scheme in ("http", "https", "ws", "wss") and (parsed.hostname or "").lower() in (
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    )
+
+
 def _validate_foundry_args(cmd_tokens: Sequence[str]) -> None:
     lowered = [str(t).strip().lower() for t in cmd_tokens]
     if len(lowered) >= 2 and Path(lowered[0]).name == "cast" and lowered[1] == "send":
@@ -37,6 +49,12 @@ def _validate_foundry_args(cmd_tokens: Sequence[str]) -> None:
         head = tok.split("=", 1)[0]
         if tok in FORBIDDEN_FOUNDRY_TOKENS or head in FORBIDDEN_FOUNDRY_TOKENS or "eth_sendrawtransaction" in tok:
             raise ToolSafetyError(f"FoundrySDK hard-refuses forbidden live-tx flag/token {cmd_tokens[idx]!r}")
+        if head in _URL_FLAGS:
+            url_val = tok.split("=", 1)[1] if "=" in tok else (lowered[idx + 1] if idx + 1 < len(lowered) else "")
+            if not _is_loopback_url(url_val):
+                raise ToolSafetyError(
+                    f"FoundrySDK refuses non-loopback {head} URL {url_val!r}; only local anvil/fork permitted"
+                )
         if Path(lowered[0]).name == "anvil" and head == "--host":
             host_val = tok.split("=", 1)[1] if "=" in tok else (lowered[idx + 1] if idx + 1 < len(lowered) else "")
             if host_val not in ("127.0.0.1", "localhost", "::1"):

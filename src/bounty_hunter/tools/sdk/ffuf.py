@@ -17,7 +17,21 @@ from bounty_hunter.tools.sdk.base import (
 )
 
 _ALLOWED_METHODS = frozenset({"GET", "HEAD"})
-_FORBIDDEN_FFUF_FLAGS = ("-x", "-d", "-data", "-recursion")
+_FORBIDDEN_FFUF_FLAGS = (
+    "x",
+    "d",
+    "data",
+    "recursion",
+    "u",
+    "w",
+    "rate",
+    "t",
+    "H",
+    "input-cmd",
+    "request",
+    "request-proto",
+    "raw",
+)
 
 
 class FfufSDK(BaseToolSDK):

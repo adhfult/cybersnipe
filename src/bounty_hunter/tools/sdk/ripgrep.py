@@ -51,7 +51,7 @@ class RipgrepSDK(BaseToolSDK):
             ]
             if fixed_strings:
                 cmd.append("--fixed-strings")
-            cmd.extend([pattern, str(root_path)])
+            cmd.extend(["--", pattern, str(root_path)])
             rc, stdout, stderr, truncated = run_bounded_subprocess(
                 cmd,
                 timeout=self.timeout,

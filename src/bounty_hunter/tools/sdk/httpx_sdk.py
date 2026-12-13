@@ -14,7 +14,27 @@ from bounty_hunter.tools.sdk.base import (
     run_bounded_subprocess,
 )
 
-_FORBIDDEN_HTTPX_FLAGS = ("-unsafe", "-raw-http", "-x", "-request")
+_FORBIDDEN_HTTPX_FLAGS = (
+    "unsafe",
+    "raw-http",
+    "raw",
+    "x",
+    "request",
+    "http-proxy",
+    "proxy",
+    "l",
+    "list",
+    "u",
+    "target",
+    "rl",
+    "rate-limit",
+    "threads",
+    "t",
+    "H",
+    "header",
+    "headers",
+    "methods",
+)
 
 
 class HttpxSDK(BaseToolSDK):
