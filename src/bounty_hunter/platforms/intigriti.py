@@ -6,7 +6,7 @@ import re
 from typing import Any, Optional
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import max_payout, policy_disclaims_cash
+from bounty_hunter.core.payability import max_payout
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
@@ -14,10 +14,13 @@ from bounty_hunter.platforms.base import (
     PlatformIdentity,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
+    evaluate_live_cash_status,
     infer_live_surface,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 from bounty_hunter.platforms.mirrors import BOUNTY_TARGETS_MIRROR_URLS, parse_bounty_targets_mirror
 
@@ -159,9 +162,7 @@ class IntigritiAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle)
 
         raw: Optional[dict[str, Any]] = None
         try:
@@ -224,14 +225,18 @@ class IntigritiAdapter(PlatformAdapter):
             max_amt = max_payout({"policy": policy_text})
         currency = str((max_b.get("currency") if isinstance(max_b, dict) else None) or "EUR").strip().upper()
         state = str(raw.get("status") or "open").lower()
-        resolved = int(raw.get("submissionCount") or 1)
+        resolved = coerce_resolved_count(raw, "submissionCount", "resolved_report_count", default=1)
         offers = max_amt > 0
-        cash_ok = (
-            offers
-            and state in ("open", "active")
-            and resolved > 0
-            and policy_disclaims_cash(policy_text) is None
-            and currency in self.accepted_payout_currencies
+        cash_ok, cash_verified, evidence = evaluate_live_cash_status(
+            platform=self.platform_id,
+            handle=clean_handle,
+            submission_state=state,
+            offers_bounties=offers,
+            payout_currency=currency,
+            resolved_report_count=resolved,
+            max_payout_amount=max_amt,
+            policy_text=policy_text,
+            accepted_currencies=self.accepted_payout_currencies,
         )
         now = utc_now()
         scope_hash = compute_scope_hash(
@@ -239,7 +244,7 @@ class IntigritiAdapter(PlatformAdapter):
             handle=clean_handle,
             submission_state=state,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             assets=assets,
@@ -265,16 +270,16 @@ class IntigritiAdapter(PlatformAdapter):
         return ProgramDetail(
             summary=summary,
             policy_text=policy_text,
-            policy_evidence=policy_text[:280],
+            policy_evidence=evidence,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             rate_limits=rate_limits,
             required_headers=req_headers,
             exclusions=exclusions,
             assets=assets,
-            verified_at=now,
+            verified_at=now if cash_verified else None,
             scope_hash=scope_hash,
         )
 

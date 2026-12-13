@@ -6,16 +6,19 @@ import re
 from typing import Any, Optional
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, max_payout, policy_disclaims_cash
+from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, max_payout
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
     PlatformError,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
+    evaluate_live_cash_status,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 from bounty_hunter.platforms.mirrors import IMMUNEFI_FEED_URL, parse_immunefi_feed
 
@@ -64,9 +67,7 @@ class ImmunefiAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip().lower()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle).lower()
 
         items, from_mirror_only = self._load_feed()
         raw: Optional[dict[str, Any]] = None
@@ -121,15 +122,19 @@ class ImmunefiAdapter(PlatformAdapter):
 
         policy_text = str(raw.get("description") or raw.get("policy") or "")
         max_amt = int(float(raw.get("maxBounty") or raw.get("max_bounty") or 0)) or max_payout({"policy": policy_text})
-        resolved = int(raw.get("resolvedCount") or raw.get("resolved_report_count") or 1)
+        resolved = coerce_resolved_count(raw, "resolvedCount", "resolved_report_count", default=1)
         state = str(raw.get("status") or "open").lower()
         offers = max_amt > 0
-        cash_ok = (
-            offers
-            and state in ("open", "active")
-            and resolved > 0
-            and policy_disclaims_cash(policy_text) is None
-            and chosen_currency in self.accepted_payout_currencies
+        cash_ok, cash_verified, evidence = evaluate_live_cash_status(
+            platform=self.platform_id,
+            handle=clean_handle,
+            submission_state=state,
+            offers_bounties=offers,
+            payout_currency=chosen_currency,
+            resolved_report_count=resolved,
+            max_payout_amount=max_amt,
+            policy_text=policy_text,
+            accepted_currencies=self.accepted_payout_currencies,
         )
         assets = tuple(
             build_scope_asset(
@@ -151,7 +156,7 @@ class ImmunefiAdapter(PlatformAdapter):
             handle=clean_handle,
             submission_state=state,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies or DEFAULT_ACCEPTED_CURRENCIES,
             assets=assets,
@@ -175,14 +180,14 @@ class ImmunefiAdapter(PlatformAdapter):
         return ProgramDetail(
             summary=summary,
             policy_text=policy_text,
-            policy_evidence=policy_text[:280],
+            policy_evidence=evidence,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             rate_limits=rate_limits,
             assets=assets,
-            verified_at=now,
+            verified_at=now if cash_verified else None,
             scope_hash=scope_hash,
         )
 

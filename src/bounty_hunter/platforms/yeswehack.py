@@ -6,7 +6,7 @@ import re
 from typing import Any, Optional
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import max_payout, policy_disclaims_cash
+from bounty_hunter.core.payability import max_payout
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
@@ -14,10 +14,13 @@ from bounty_hunter.platforms.base import (
     PlatformIdentity,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
+    evaluate_live_cash_status,
     infer_live_surface,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 from bounty_hunter.platforms.mirrors import BOUNTY_TARGETS_MIRROR_URLS, parse_bounty_targets_mirror
 
@@ -124,9 +127,7 @@ class YesWeHackAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle)
 
         raw: Optional[dict[str, Any]] = None
         try:
@@ -170,14 +171,19 @@ class YesWeHackAdapter(PlatformAdapter):
         assets, exclusions = self._parse_scopes(clean_handle, raw, eligible=offers)
         currency = str(raw.get("currency") or "EUR").strip().upper()
         max_amt = int(raw.get("max_bounty") or 0) or max_payout({"policy": policy_text})
-        resolved = int(raw.get("reports_count") or 1)
+        resolved = coerce_resolved_count(raw, "reports_count", "resolved_report_count", default=1)
         state = "disabled" if disabled else "open"
-        cash_ok = (
-            offers
-            and not disabled
-            and resolved > 0
-            and policy_disclaims_cash(policy_text) is None
-            and currency in self.accepted_payout_currencies
+        cash_ok, cash_verified, evidence = evaluate_live_cash_status(
+            platform=self.platform_id,
+            handle=clean_handle,
+            submission_state=state,
+            offers_bounties=offers,
+            payout_currency=currency,
+            resolved_report_count=resolved,
+            max_payout_amount=max_amt,
+            policy_text=policy_text,
+            accepted_currencies=self.accepted_payout_currencies,
+            disabled=disabled,
         )
         req_headers = self.required_headers()
         now = utc_now()
@@ -186,7 +192,7 @@ class YesWeHackAdapter(PlatformAdapter):
             handle=clean_handle,
             submission_state=state,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             assets=assets,
@@ -211,15 +217,15 @@ class YesWeHackAdapter(PlatformAdapter):
         return ProgramDetail(
             summary=summary,
             policy_text=policy_text,
-            policy_evidence=policy_text[:280],
+            policy_evidence=evidence,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             required_headers=req_headers,
             exclusions=exclusions,
             assets=assets,
-            verified_at=now,
+            verified_at=now if cash_verified else None,
             scope_hash=scope_hash,
         )
 

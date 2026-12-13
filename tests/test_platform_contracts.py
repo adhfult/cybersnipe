@@ -665,6 +665,156 @@ class PlatformContractTests(unittest.TestCase):
         reg = ProgramRegistry.from_config(cfg, [dv_example])
         self.assertIn("direct_vendor", reg.enabled_adapters())
 
+    def test_verifier_regressions_zero_resolved_empty_policy_ineligible_index_handle_elastic_crlf(self):
+        from bounty_hunter.platforms import (
+            BugcrowdAdapter,
+            HackerOneAdapter,
+            IntigritiAdapter,
+            ProgramRegistry,
+        )
+        from bounty_hunter.platforms.base import default_http_fetch
+
+        # 1. Explicit 0 resolvedCount must NOT be coerced to 1
+        zero_bc = {
+            "code": "zero-resolved",
+            "name": "Zero Resolved",
+            "status": "open",
+            "bountyModel": "monetary",
+            "maxPayout": 5000,
+            "currency": "USD",
+            "resolvedCount": 0,
+            "policy": "Bounty amounts range from $500 to $5,000 USD.",
+            "target_groups": [
+                {"name": "Web", "in_scope": True, "targets": [{"name": "https://zero.test", "category": "api"}]}
+            ],
+        }
+        bc_adp = BugcrowdAdapter(fetcher=lambda u, **kw: (200, json.dumps(zero_bc)))
+        zero_det = bc_adp.fetch_program_detail("zero-resolved")
+        self.assertEqual(zero_det.summary.resolved_report_count, 0)
+        self.assertFalse(zero_det.cash_paying)
+        self.assertFalse(bc_adp.screen_cash_payability(zero_det).eligible)
+
+        # 2. Empty policy_text / policy_evidence must fail closed
+        empty_pol_ig = {
+            "records": [
+                {
+                    "handle": "blank-policy",
+                    "name": "Blank Policy",
+                    "status": "OPEN",
+                    "minBounty": {"value": 100, "currency": "EUR"},
+                    "maxBounty": {"value": 5000, "currency": "EUR"},
+                    "submissionCount": 10,
+                    "rulesOfEngagement": {"description": "   "},
+                    "domains": [{"type": "url", "endpoint": "https://blank.test", "bounty": True}],
+                }
+            ]
+        }
+        ig_adp = IntigritiAdapter(fetcher=lambda u, **kw: (200, json.dumps(empty_pol_ig)))
+        blank_det = ig_adp.fetch_program_detail("blank-policy")
+        self.assertFalse(blank_det.cash_bounty_verified)
+        self.assertFalse(ig_adp.screen_cash_payability(blank_det).eligible)
+
+        # Also manually constructed ProgramDetail with blank policy_evidence fails screen_cash_payability
+        tampered = ProgramDetail(
+            summary=ProgramSummary(
+                platform="hackerone",
+                handle="no-ev",
+                name="No Ev",
+                program_url="https://hackerone.com/no-ev",
+                policy_url="https://hackerone.com/no-ev",
+                submission_state="open",
+                offers_bounties=True,
+                resolved_report_count=20,
+                max_payout=5000,
+            ),
+            policy_text="We pay $5000",
+            policy_evidence="   ",
+            cash_paying=True,
+            cash_bounty_verified=True,
+            assets=(ScopeAsset(platform="hackerone", program_handle="no-ev", asset_type="http", identifier="https://noev.test", origin="https://noev.test", paths=("/",), bounty_eligible=True),),
+        )
+        self.assertFalse(HackerOneAdapter().screen_cash_payability(tampered).eligible)
+
+        # 3. registry.index_program must NOT index bounty_eligible=False assets
+        reg = ProgramRegistry()
+        reg.register(bc_adp, enabled=True)
+        mixed_prog = ProgramDetail(
+            summary=ProgramSummary(
+                platform="bugcrowd",
+                handle="mixed-scope",
+                name="Mixed Scope",
+                program_url="https://bugcrowd.com/engagements/mixed-scope",
+                policy_url="https://bugcrowd.com/engagements/mixed-scope",
+                submission_state="open",
+                offers_bounties=True,
+                resolved_report_count=20,
+                max_payout=5000,
+            ),
+            policy_text="Bounty amounts range from $500 to $5,000 USD.",
+            policy_evidence="Bounty amounts range from $500 to $5,000 USD.",
+            cash_paying=True,
+            cash_bounty_verified=True,
+            assets=(
+                ScopeAsset(platform="bugcrowd", program_handle="mixed-scope", asset_type="source", identifier="https://github.com/mixed/paid-repo", bounty_eligible=True),
+                ScopeAsset(platform="bugcrowd", program_handle="mixed-scope", asset_type="source", identifier="https://github.com/mixed/ineligible-repo", bounty_eligible=False),
+                ScopeAsset(platform="bugcrowd", program_handle="mixed-scope", asset_type="http", identifier="https://ineligible.mixed.test", origin="https://ineligible.mixed.test", paths=("/",), bounty_eligible=False),
+            ),
+            scope_hash="mixed-h",
+        )
+        reg.index_program(mixed_prog)
+        self.assertIsNotNone(reg.resolve_best_program_for_repo("https://github.com/mixed/paid-repo"))
+        self.assertIsNone(reg.resolve_best_program_for_repo("https://github.com/mixed/ineligible-repo"))
+        self.assertIsNone(reg.resolve_best_program_for_origin("https://ineligible.mixed.test"))
+
+        # 4. Handle validation rejects path traversal / query / fragment / backslash, and H1 uses json.dumps
+        for bad_handle in ("../other", "foo?bar=1", "foo#frag", "foo\\bar", "bad handle", ""):
+            with self.assertRaises(ValueError):
+                bc_adp.fetch_program_detail(bad_handle)
+            with self.assertRaises(ValueError):
+                HackerOneAdapter().fetch_program_detail(bad_handle)
+
+        # 5. Elastic-style scoped exclusion with positive payout range MUST remain eligible
+        elastic_gql = {
+            "data": {
+                "team": {
+                    "handle": "elastic",
+                    "name": "Elastic",
+                    "submission_state": "open",
+                    "offers_bounties": True,
+                    "resolved_report_count": 120,
+                    "policy": "Note: Fizzy is not eligible for a bounty. Bounty amounts range from $100 to $10,000 and are paid at triage.",
+                    "structured_scopes": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "asset_type": "SOURCE_CODE",
+                                    "asset_identifier": "https://github.com/elastic/kibana",
+                                    "eligible_for_bounty": True,
+                                    "max_severity": "critical",
+                                    "archived_at": None,
+                                }
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+        h1_elastic = HackerOneAdapter(
+            fetcher=lambda u, **kw: (200, json.dumps(elastic_gql)) if "graphql" in u else (404, "{}")
+        )
+        el_det = h1_elastic.fetch_program_detail("elastic")
+        self.assertTrue(el_det.cash_paying)
+        self.assertTrue(el_det.cash_bounty_verified)
+        self.assertTrue(h1_elastic.screen_cash_payability(el_det).eligible)
+
+        # 6. default_http_fetch rejects CRLF and colon in header names/values
+        with self.assertRaises(ValueError):
+            default_http_fetch("https://127.0.0.1:1/test", headers={"X-Bad\r\nInjected": "1"})
+        with self.assertRaises(ValueError):
+            default_http_fetch("https://127.0.0.1:1/test", headers={"X-Ok": "val\nInjected: 1"})
+        with self.assertRaises(ValueError):
+            default_http_fetch("https://127.0.0.1:1/test", headers={"Bad:Name": "1"})
+
     def test_urllib_loopback_http_fetch(self):
         from bounty_hunter.platforms.base import default_http_fetch
 
