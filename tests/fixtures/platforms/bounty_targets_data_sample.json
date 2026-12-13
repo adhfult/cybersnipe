@@ -1,0 +1,85 @@
+{
+  "hackerone": [
+    {
+      "handle": "mirror-corp",
+      "name": "Mirror Corp",
+      "url": "https://hackerone.com/mirror-corp",
+      "offers_bounties": true,
+      "submission_state": "open",
+      "targets": {
+        "in_scope": [
+          {
+            "asset_type": "URL",
+            "asset_identifier": "https://app.mirror-corp.test",
+            "eligible_for_bounty": true,
+            "max_severity": "high"
+          },
+          {
+            "asset_type": "SOURCE_CODE",
+            "asset_identifier": "https://github.com/mirror-corp/backend",
+            "eligible_for_bounty": true,
+            "max_severity": "critical"
+          }
+        ],
+        "out_of_scope": []
+      }
+    }
+  ],
+  "bugcrowd": [
+    {
+      "name": "Fintech Pay BBP",
+      "url": "https://bugcrowd.com/engagements/fintech-pay",
+      "max_payout": 12000,
+      "targets": {
+        "in_scope": [
+          {
+            "type": "api",
+            "target": "https://pay.fintech.test"
+          }
+        ],
+        "out_of_scope": []
+      }
+    }
+  ],
+  "intigriti": [
+    {
+      "id": "11111111-2222-3333-4444-555555555555",
+      "handle": "eu-bank",
+      "name": "EU Bank Security",
+      "url": "https://app.intigriti.com/programs/eu-bank/eu-bank/detail",
+      "status": "open",
+      "min_bounty": { "value": 500, "currency": "EUR" },
+      "max_bounty": { "value": 20000, "currency": "EUR" },
+      "targets": {
+        "in_scope": [
+          {
+            "type": "url",
+            "endpoint": "https://api.eubank.test",
+            "impact": "Tier 1"
+          }
+        ],
+        "out_of_scope": []
+      }
+    }
+  ],
+  "yeswehack": [
+    {
+      "id": "euro-saas",
+      "slug": "euro-saas",
+      "name": "Euro SaaS BBP",
+      "public": true,
+      "disabled": false,
+      "min_bounty": 200,
+      "max_bounty": 8000,
+      "targets": {
+        "in_scope": [
+          {
+            "type": "web-application",
+            "target": "https://app.eurosaas.test"
+          }
+        ],
+        "out_of_scope": []
+      }
+    }
+  ]
+}

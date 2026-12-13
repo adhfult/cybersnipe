@@ -1,0 +1,12 @@
+{
+  "total_count": 1,
+  "items": [
+    {
+      "number": 412,
+      "title": "Fix connector auth bypass when X-Tenant missing",
+      "html_url": "https://github.com/acme/cloud-api/issues/412",
+      "state": "closed",
+      "created_at": "2026-02-10T12:00:00Z"
+    }
+  ]
+}

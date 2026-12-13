@@ -1,0 +1,72 @@
+{
+  "engagements": [
+    {
+      "code": "fintech-pay",
+      "name": "Fintech Pay BBP",
+      "briefUrl": "/engagements/fintech-pay",
+      "participation": "public",
+      "bountyModel": "monetary",
+      "rewardSummary": "$250 - $12,000 USD",
+      "maxPayout": 12000,
+      "currency": "USD",
+      "resolvedCount": 64,
+      "status": "open",
+      "policy": "We award cash bounties from $250 to $12,000 USD for verified issues. In scope API: https://pay.fintech.test.",
+      "target_groups": [
+        {
+          "name": "Production APIs",
+          "in_scope": true,
+          "targets": [
+            {
+              "name": "https://pay.fintech.test/v1/",
+              "category": "api",
+              "uri": "https://pay.fintech.test"
+            },
+            {
+              "name": "https://github.com/shared-org/shared-lib",
+              "category": "source_code",
+              "uri": "https://github.com/shared-org/shared-lib"
+            }
+          ]
+        },
+        {
+          "name": "Out of Scope",
+          "in_scope": false,
+          "targets": [
+            {
+              "name": "https://blog.fintech.test",
+              "category": "website",
+              "uri": "https://blog.fintech.test"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "kudos-only-vdp",
+      "name": "Kudos Only VDP",
+      "briefUrl": "/engagements/kudos-only-vdp",
+      "participation": "public",
+      "bountyModel": "kudos",
+      "rewardSummary": "Kudos points only",
+      "maxPayout": 0,
+      "currency": "POINTS",
+      "resolvedCount": 12,
+      "status": "open",
+      "policy": "Kudos-only vulnerability disclosure program. No monetary bounties.",
+      "target_groups": [
+        {
+          "name": "Web",
+          "in_scope": true,
+          "targets": [
+            {
+              "name": "https://vdp.kudos.test",
+              "category": "website",
+              "uri": "https://vdp.kudos.test"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

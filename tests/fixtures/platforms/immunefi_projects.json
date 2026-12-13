@@ -1,0 +1,45 @@
+[
+  {
+    "id": "defi-vault",
+    "project": "DeFi Vault Protocol",
+    "maxBounty": 250000,
+    "payoutCurrencies": ["USDC", "USDT"],
+    "resolvedCount": 14,
+    "status": "open",
+    "description": "Smart contract bounties paid in USDC/USDT up to $250,000 USD. Only local fork testing is permitted; mainnet transactions are strictly forbidden.",
+    "assets": [
+      {
+        "id": "vault-sol",
+        "type": "smart_contract",
+        "url": "https://github.com/defi-vault/contracts",
+        "description": "Core Vault Solidity contracts",
+        "bounty_eligible": true
+      },
+      {
+        "id": "vault-app",
+        "type": "websites_and_applications",
+        "url": "https://app.defi-vault.test",
+        "description": "Web frontend",
+        "bounty_eligible": true
+      }
+    ]
+  },
+  {
+    "id": "illiquid-dao",
+    "project": "Illiquid Token DAO",
+    "maxBounty": 50000,
+    "payoutCurrencies": ["GOVTOKEN"],
+    "resolvedCount": 5,
+    "status": "open",
+    "description": "Rewards paid exclusively in GOVTOKEN.",
+    "assets": [
+      {
+        "id": "dao-sol",
+        "type": "smart_contract",
+        "url": "https://github.com/illiquid-dao/core",
+        "description": "DAO contracts",
+        "bounty_eligible": true
+      }
+    ]
+  }
+]

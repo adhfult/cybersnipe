@@ -1,0 +1,11 @@
+platform: direct_vendor
+handle: unverified-vrp
+program_name: Unverified Vendor VRP
+status: active
+cash_paying: false
+cash_bounty_verified: false
+allow_active_testing: false
+program_url: https://unverified.test/security
+policy_url: https://unverified.test/security
+policy_evidence: ""
+report_url_regex: "^https://unverified\\.test/reports/([0-9]+)$"

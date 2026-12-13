@@ -1,0 +1,27 @@
+{
+  "programs": [
+    {
+      "slug": "ml-inference",
+      "name": "ML Inference Engine",
+      "url": "https://huntr.com/repos/ml-org/inference",
+      "status": "open",
+      "offers_bounties": true,
+      "max_bounty": 4500,
+      "currency": "USD",
+      "resolved_report_count": 28,
+      "vulnerability_classes": ["OSV", "MFV"],
+      "repo": "https://github.com/ml-org/inference",
+      "policy": "Open-Source AI/ML vulnerability bounty program (OSV and MFV). Rewards range from $300 to $4,500 USD with CNA CVE assignment.",
+      "disclosed": [
+        {
+          "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "title": "Unsafe torch.load deserialization in model loader",
+          "url": "https://huntr.com/bounties/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          "severity": "high",
+          "cwe": "CWE-502",
+          "bounty": 1500
+        }
+      ]
+    }
+  ]
+}
