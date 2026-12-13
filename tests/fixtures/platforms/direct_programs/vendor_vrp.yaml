@@ -1,0 +1,39 @@
+# Active cash-paying direct vendor VRP fixture
+platform: direct_vendor
+handle: vendor-vrp
+program_name: Vendor Security VRP
+status: active
+cash_paying: true
+cash_bounty_verified: true
+allow_active_testing: true
+resolved_report_count: 150
+max_payout: 31337
+
+program_url: https://vrp.vendor.test/security
+policy_url: https://vrp.vendor.test/security/bounty
+policy_evidence: "Rewards range from $500 to $31,337 USD for qualifying vulnerabilities."
+policy_text: "Vendor Security VRP: Rewards range from $500 to $31,337 USD for qualifying vulnerabilities. In scope testing is permitted on https://api.vendor.test."
+accepted_payout_currencies:
+  - USD
+  - EUR
+
+report_url_regex: "^https://vrp\\.vendor\\.test/reports/([0-9]+)$"
+
+rate_limits:
+  requests_per_second: 2
+
+required_headers:
+  X-Vendor-VRP: researcher
+
+eligible_http_assets:
+  - origin: https://api.vendor.test
+    paths:
+      - /v1/
+    excluded_paths:
+      - /v1/internal/
+    bounty_eligible: true
+
+source_assets:
+  - url: https://github.com/vendor/sdk
+    ref: v2.1.0
+    bounty_eligible: true

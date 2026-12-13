@@ -1,0 +1,42 @@
+[
+  {
+    "slug": "dex-bridge",
+    "name": "DEX Bridge",
+    "url": "https://hackenproof.com/programs/dex-bridge",
+    "archived": false,
+    "triaged_by_hackenproof": true,
+    "offers_bounties": true,
+    "min_bounty": 500,
+    "max_bounty": 25000,
+    "payout_currency": "USDC",
+    "resolved_report_count": 19,
+    "policy": "Bounty payouts range from $500 to $25,000 USDC. Triaged by HackenProof.",
+    "targets": {
+      "in_scope": [
+        {
+          "type": "source_code",
+          "target": "https://github.com/dex-bridge/bridge-contracts",
+          "severity": "critical"
+        }
+      ],
+      "out_of_scope": []
+    }
+  },
+  {
+    "slug": "archived-exchange",
+    "name": "Archived Exchange",
+    "url": "https://hackenproof.com/programs/archived-exchange",
+    "archived": true,
+    "triaged_by_hackenproof": false,
+    "offers_bounties": true,
+    "min_bounty": 100,
+    "max_bounty": 5000,
+    "payout_currency": "USD",
+    "resolved_report_count": 4,
+    "policy": "Program archived.",
+    "targets": {
+      "in_scope": [],
+      "out_of_scope": []
+    }
+  }
+]

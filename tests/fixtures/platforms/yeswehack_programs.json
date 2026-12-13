@@ -1,0 +1,42 @@
+{
+  "items": [
+    {
+      "slug": "euro-saas",
+      "title": "Euro SaaS BBP",
+      "public": true,
+      "disabled": false,
+      "bounty": true,
+      "min_bounty": 200,
+      "max_bounty": 8000,
+      "currency": "EUR",
+      "reports_count": 33,
+      "rules": "We pay bounties from €200 to €8,000 EUR for validated reports. Include X-YesWeHack header during testing of https://app.eurosaas.test.",
+      "scopes": [
+        {
+          "scope": "https://app.eurosaas.test",
+          "scope_type": "web-application",
+          "asset_value": "https://app.eurosaas.test"
+        },
+        {
+          "scope": "https://github.com/eurosaas/core",
+          "scope_type": "open-source",
+          "asset_value": "https://github.com/eurosaas/core"
+        }
+      ],
+      "out_of_scope": ["https://docs.eurosaas.test"]
+    },
+    {
+      "slug": "disabled-prog",
+      "title": "Disabled Program",
+      "public": true,
+      "disabled": true,
+      "bounty": true,
+      "min_bounty": 100,
+      "max_bounty": 1000,
+      "currency": "EUR",
+      "reports_count": 10,
+      "rules": "Paused and disabled.",
+      "scopes": []
+    }
+  ]
+}

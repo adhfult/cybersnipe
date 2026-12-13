@@ -1,0 +1,24 @@
+{
+  "platform": "direct_vendor",
+  "handle": "json-vrp",
+  "program_name": "JSON Vendor VRP",
+  "status": "active",
+  "cash_paying": true,
+  "cash_bounty_verified": true,
+  "allow_active_testing": false,
+  "resolved_report_count": 30,
+  "max_payout": 10000,
+  "program_url": "https://jsonvrp.test/security",
+  "policy_url": "https://jsonvrp.test/bounty",
+  "policy_evidence": "We award cash bounties up to $10,000 USD.",
+  "policy_text": "We award cash bounties up to $10,000 USD for verified source vulnerabilities.",
+  "accepted_payout_currencies": ["USD"],
+  "report_url_regex": "^https://jsonvrp\\.test/cases/([A-Z0-9-]+)$",
+  "source_assets": [
+    {
+      "url": "https://github.com/jsonvrp/core",
+      "ref": "main",
+      "bounty_eligible": true
+    }
+  ]
+}

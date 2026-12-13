@@ -1,0 +1,48 @@
+{
+  "records": [
+    {
+      "programId": "11111111-2222-3333-4444-555555555555",
+      "handle": "eu-bank",
+      "name": "EU Bank Security",
+      "companyHandle": "eu-bank",
+      "status": "OPEN",
+      "confidentialityLevel": "PUBLIC",
+      "minBounty": { "value": 500, "currency": "EUR" },
+      "maxBounty": { "value": 20000, "currency": "EUR" },
+      "submissionCount": 45,
+      "rulesOfEngagement": {
+        "description": "Cash bounties range from €500 to €20,000 EUR. In scope testing is permitted on https://api.eubank.test.",
+        "testingRequirements": {
+          "userAgent": "Intigriti-Researcher",
+          "customHeaders": {
+            "X-Intigriti-Username": "{username}"
+          },
+          "maxRequestsPerSecond": 5
+        }
+      },
+      "domains": [
+        {
+          "id": "dom-1",
+          "type": "url",
+          "endpoint": "https://api.eubank.test",
+          "bounty": true,
+          "tier": "Tier 1",
+          "description": "Core banking API"
+        },
+        {
+          "id": "dom-2",
+          "type": "source",
+          "endpoint": "https://github.com/eubank/psd2-gateway",
+          "bounty": true,
+          "tier": "Tier 1",
+          "description": "Open-source PSD2 gateway"
+        }
+      ],
+      "outOfScope": [
+        {
+          "endpoint": "https://status.eubank.test"
+        }
+      ]
+    }
+  ]
+}

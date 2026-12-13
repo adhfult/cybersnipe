@@ -1,0 +1,135 @@
+{
+  "graphql_team": {
+    "data": {
+      "team": {
+        "handle": "acme-cloud",
+        "name": "Acme Cloud",
+        "state": "public_mode",
+        "submission_state": "open",
+        "offers_bounties": true,
+        "resolved_report_count": 140,
+        "policy": "We pay monetary bounties from $500 to $15,000 USD at triage for valid vulnerabilities in https://api.acme.test and https://github.com/acme/cloud-api. In scope testing is permitted with header X-Bug-Bounty.",
+        "structured_scopes": {
+          "edges": [
+            {
+              "node": {
+                "asset_type": "SOURCE_CODE",
+                "asset_identifier": "https://github.com/acme/cloud-api",
+                "eligible_for_bounty": true,
+                "max_severity": "critical",
+                "archived_at": null,
+                "instruction": "Core API server"
+              }
+            },
+            {
+              "node": {
+                "asset_type": "SOURCE_CODE",
+                "asset_identifier": "https://github.com/acme/legacy-archived",
+                "eligible_for_bounty": true,
+                "max_severity": "high",
+                "archived_at": "2023-06-01T00:00:00Z",
+                "instruction": "Retired in 2023"
+              }
+            },
+            {
+              "node": {
+                "asset_type": "URL",
+                "asset_identifier": "https://api.acme.test",
+                "eligible_for_bounty": true,
+                "max_severity": "critical",
+                "archived_at": null,
+                "instruction": "Production API"
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "format_json": {
+    "handle": "acme-cloud",
+    "name": "Acme Cloud",
+    "submission_state": "open",
+    "rejecting_submissions": false,
+    "offers_bounties": true,
+    "resolved_report_count": 140,
+    "policy": "We pay monetary bounties from $500 to $15,000 USD at triage for valid vulnerabilities in https://api.acme.test and https://github.com/acme/cloud-api. In scope testing is permitted with header X-Bug-Bounty."
+  },
+  "slsa_only": {
+    "handle": "slsa-corp",
+    "name": "SLSA Corp",
+    "submission_state": "open",
+    "rejecting_submissions": false,
+    "offers_bounties": true,
+    "resolved_report_count": 42,
+    "policy": "Bounty amounts range from $500 to $10,000 USD.",
+    "structured_scopes": {
+      "edges": [
+        {
+          "node": {
+            "asset_type": "WILDCARD",
+            "asset_identifier": "*.slsa-corp.test",
+            "eligible_for_bounty": true,
+            "max_severity": "high",
+            "archived_at": null,
+            "instruction": "Web wildcard"
+          }
+        },
+        {
+          "node": {
+            "asset_type": "OTHER",
+            "asset_identifier": "Software Supply Chain",
+            "eligible_for_bounty": true,
+            "max_severity": "high",
+            "archived_at": null,
+            "instruction": "SLSA: build service, workflow, and dependency confusion only"
+          }
+        }
+      ]
+    }
+  },
+  "nextcloud_disclaimer": {
+    "handle": "nextcloud-like",
+    "name": "Nextcloud-like",
+    "submission_state": "open",
+    "rejecting_submissions": false,
+    "offers_bounties": true,
+    "resolved_report_count": 88,
+    "policy": "No monetary bounties. We have temporarily suspended our paid bounty program while we process our backlog.",
+    "structured_scopes": {
+      "edges": [
+        {
+          "node": {
+            "asset_type": "SOURCE_CODE",
+            "asset_identifier": "https://github.com/nextcloud-like/server",
+            "eligible_for_bounty": true,
+            "max_severity": "critical",
+            "archived_at": null,
+            "instruction": "Server code"
+          }
+        }
+      ]
+    }
+  },
+  "hacktivity": {
+    "data": {
+      "search": {
+        "total_count": 1,
+        "nodes": [
+          {
+            "report": {
+              "title": "Auth bypass in connector handler",
+              "url": "https://hackerone.com/reports/2024001"
+            },
+            "team": {
+              "handle": "acme-cloud"
+            },
+            "severity_rating": "high",
+            "total_awarded_amount": 5000,
+            "cwe": "CWE-287"
+          }
+        ]
+      }
+    }
+  }
+}

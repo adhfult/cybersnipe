@@ -1,0 +1,66 @@
+{
+  "data": {
+    "teams": {
+      "pageInfo": {
+        "hasNextPage": false,
+        "endCursor": null
+      },
+      "nodes": [
+        {
+          "handle": "acme-cloud",
+          "name": "Acme Cloud",
+          "url": "https://hackerone.com/acme-cloud",
+          "offers_bounties": true,
+          "submission_state": "open",
+          "resolved_report_count": 140,
+          "structured_scopes": {
+            "edges": [
+              {
+                "node": {
+                  "asset_type": "SOURCE_CODE",
+                  "asset_identifier": "https://github.com/acme/cloud-api",
+                  "eligible_for_bounty": true,
+                  "max_severity": "critical",
+                  "archived_at": null,
+                  "instruction": "Core API server"
+                }
+              },
+              {
+                "node": {
+                  "asset_type": "URL",
+                  "asset_identifier": "https://api.acme.test",
+                  "eligible_for_bounty": true,
+                  "max_severity": "critical",
+                  "archived_at": null,
+                  "instruction": "Production API"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "handle": "acme-vdp",
+          "name": "Acme VDP",
+          "url": "https://hackerone.com/acme-vdp",
+          "offers_bounties": false,
+          "submission_state": "open",
+          "resolved_report_count": 20,
+          "structured_scopes": {
+            "edges": [
+              {
+                "node": {
+                  "asset_type": "SOURCE_CODE",
+                  "asset_identifier": "https://github.com/shared-org/shared-lib",
+                  "eligible_for_bounty": false,
+                  "max_severity": "high",
+                  "archived_at": null,
+                  "instruction": "Thanks only"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

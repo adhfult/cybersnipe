@@ -1,0 +1,18 @@
+[
+  {
+    "ghsa_id": "GHSA-xxxx-yyyy-zzzz",
+    "cve_id": "CVE-2026-10001",
+    "summary": "Auth bypass in connector handler",
+    "severity": "high",
+    "html_url": "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz",
+    "published_at": "2026-01-15T00:00:00Z"
+  },
+  {
+    "ghsa_id": "GHSA-1111-2222-3333",
+    "cve_id": "CVE-2026-10002",
+    "summary": "Path traversal in static server",
+    "severity": "medium",
+    "html_url": "https://github.com/advisories/GHSA-1111-2222-3333",
+    "published_at": "2026-01-20T00:00:00Z"
+  }
+]
