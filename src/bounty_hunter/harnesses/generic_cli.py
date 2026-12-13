@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -19,9 +20,11 @@ from bounty_hunter.harnesses.base import (
     HarnessTelemetryBridge,
     WorkerOutcome,
     WorkerRequest,
+    iter_process_lines,
     role_to_default_profile,
     terminate_process,
     validate_safe_executable,
+    wait_process_bounded,
 )
 from bounty_hunter.harnesses.mcp_server import mcp_stdio_descriptor
 
@@ -54,7 +57,15 @@ class GenericCLIHarness(AgentHarness):
         cfg_dir = Path(config_dir)
         cfg_dir.mkdir(parents=True, exist_ok=True)
         cfg_path = cfg_dir / f".generic-mcp-{req.task_id}.json"
-        payload = {"mcpServers": {"bounty_scoped_mcp": mcp_stdio_descriptor(req.case_dir, profile=profile)}}
+        payload = {
+            "mcpServers": {
+                "bounty_scoped_mcp": mcp_stdio_descriptor(
+                    req.case_dir,
+                    profile=profile,
+                    proxy_socket=req.metadata.get("proxy_socket"),
+                )
+            }
+        }
         cfg_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return cfg_path
 
@@ -119,9 +130,10 @@ class GenericCLIHarness(AgentHarness):
         )
         lines: list[str] = []
         turns = 0
+        eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
         try:
             if proc.stdout is not None:
-                for raw in proc.stdout:
+                async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
                     line = raw.strip()
                     if not line:
                         continue
@@ -159,8 +171,8 @@ class GenericCLIHarness(AgentHarness):
                                 message=line[:500],
                             )
                         )
-            rc = proc.wait(timeout=int(req.timeout_seconds or bridge.budget.allocated_seconds))
-        except subprocess.TimeoutExpired:
+            rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
+        except (asyncio.TimeoutError, subprocess.TimeoutExpired):
             terminate_process(proc)
             return WorkerOutcome(
                 status="killed_by_watchdog",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -17,6 +18,7 @@ from bounty_hunter.sandboxes.base import (
     SandboxSpec,
 )
 from bounty_hunter.sandboxes.profiles import (
+    _IMMUTABLE_ENV_KEYS,
     SandboxProfile,
     resolve_profile,
     resolve_toolchain_mounts,
@@ -136,10 +138,14 @@ def build_container_argv(
         "-e",
         "LANG=C.UTF-8",
     ]
+    _immutable_lower = {key.lower() for key in _IMMUTABLE_ENV_KEYS}
     for k, v in spec.env_overrides.items():
-        if k in ("PYTHONSAFEPATH", "HOME", "TMPDIR", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        ks = str(k)
+        if ks in _IMMUTABLE_ENV_KEYS or ks.lower() in _immutable_lower:
             continue
-        argv += ["-e", f"{k}={v}"]
+        if "\x00" in ks or "\x00" in str(v):
+            continue
+        argv += ["-e", f"{ks}={v}"]
 
     argv.append(spec.container_image)
     argv.extend(command_argv)
@@ -208,7 +214,7 @@ class ContainerSandbox(ExecutionSandbox):
         stdin_data: Optional[str] = None,
     ) -> CommandResult:
         eff_timeout = int(timeout if timeout is not None else self._spec.resource_limits.timeout_seconds)
-        script = f"cd {cwd!r} 2>/dev/null || true\n{command}" if cwd else command
+        script = f"cd {shlex.quote(cwd)} || exit 1\n{command}" if cwd else command
         argv = build_container_argv(
             self._runtime_bin,
             self._spec,

@@ -19,6 +19,7 @@ from bounty_hunter.harnesses.base import (
     WorkerOutcome,
     WorkerRequest,
     role_to_default_profile,
+    sanitize_http_headers,
 )
 from bounty_hunter.llm.providers.base import BudgetExceededError, LLMError, PermanentLLMError, TransientLLMError
 from bounty_hunter.llm.router import LLMRouter
@@ -245,14 +246,17 @@ class NativeHarness(AgentHarness):
 
         if name == "scope_fetch":
             url = str(args.get("url") or "")
-            method = str(args.get("method") or "GET").upper()
-            headers = args.get("headers") or {}
+            method = str(args.get("method") or "GET").strip().upper()
+            try:
+                clean_headers = sanitize_http_headers(args.get("headers"))
+            except ValueError as exc:
+                return f"scope_fetch denied: {exc}", False, None
             try:
                 scope = self._load_scope(case_dir)
-                scope_guard.authorize(scope, url)
+                scope_guard.authorize(scope, url, method=method)
             except (ValueError, TypeError) as exc:
                 return f"scope_fetch denied: {exc}", False, 403
-            req_json = json.dumps({"url": url, "method": method, "headers": headers})
+            req_json = json.dumps({"url": url, "method": method, "headers": clean_headers})
             py = (
                 f"python3 -c 'import json, sys; sys.path.insert(0, {SANDBOX_HELPERS!r}); "
                 "import scope_client; req = json.load(sys.stdin); "

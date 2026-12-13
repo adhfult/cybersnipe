@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import subprocess
@@ -18,9 +19,11 @@ from bounty_hunter.harnesses.base import (
     HarnessTelemetryBridge,
     WorkerOutcome,
     WorkerRequest,
+    iter_process_lines,
     role_to_default_profile,
     terminate_process,
     validate_safe_executable,
+    wait_process_bounded,
 )
 from bounty_hunter.harnesses.mcp_server import mcp_stdio_descriptor
 
@@ -76,7 +79,11 @@ class ACPHarness(AgentHarness):
         )
         case_dir = Path(req.case_dir).resolve()
         profile = req.profile_name or role_to_default_profile(req.role)
-        mcp_entry = mcp_stdio_descriptor(case_dir, profile=profile)
+        mcp_entry = mcp_stdio_descriptor(
+            case_dir,
+            profile=profile,
+            proxy_socket=req.metadata.get("proxy_socket"),
+        )
         mcp_servers = [
             {
                 "name": "bounty_scoped_mcp",
@@ -131,8 +138,9 @@ class ACPHarness(AgentHarness):
             )
 
             prompt_sent = False
+            eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
             if proc.stdout is not None:
-                for raw in proc.stdout:
+                async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
                     line = raw.strip()
                     if not line:
                         continue
@@ -239,8 +247,8 @@ class ACPHarness(AgentHarness):
                     if msg_id == 3 and isinstance(result, Mapping):
                         break
 
-            rc = proc.wait(timeout=int(req.timeout_seconds or bridge.budget.allocated_seconds))
-        except subprocess.TimeoutExpired:
+            rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
+        except (asyncio.TimeoutError, subprocess.TimeoutExpired):
             terminate_process(proc)
             return WorkerOutcome(
                 status="killed_by_watchdog",

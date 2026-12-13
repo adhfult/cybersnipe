@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,8 +19,9 @@ from bounty_hunter.core.budget_scaler import BudgetError, BudgetScaler, BudgetSt
 from bounty_hunter.core.checklist import HypothesisChecklist
 from bounty_hunter.core.models import BudgetTier, Hypothesis, WatchdogAction
 from bounty_hunter.core.watchdog import Watchdog
+from bounty_hunter.harnesses.base import sanitize_http_headers
 from bounty_hunter.sandboxes.base import ExecutionSandbox
-from bounty_hunter.sandboxes.bwrap import SANDBOX_HELPERS, SandboxPolicyError
+from bounty_hunter.sandboxes.bwrap import PROXY_SOCKET_ENV, SANDBOX_HELPERS, SandboxPolicyError
 from bounty_hunter.sandboxes.workspace import WorkspaceManager
 from bounty_hunter.security import contracts, fix_guard, scope_guard
 
@@ -263,16 +265,17 @@ class MCPServer:
 
     def _handle_scope_fetch(self, args: Mapping[str, Any]) -> dict[str, Any]:
         url = args.get("url")
-        method = str(args.get("method") or "GET").upper()
-        headers = args.get("headers") or {}
+        method = str(args.get("method") or "GET").strip().upper()
         if not isinstance(url, str) or not url.startswith("https://"):
             return self._tool_err("scope_fetch requires an https:// URL")
-        if not isinstance(headers, Mapping):
-            return self._tool_err("headers must be an object")
+        try:
+            clean_headers = sanitize_http_headers(args.get("headers"))
+        except ValueError as exc:
+            return self._tool_err(f"invalid scope_fetch headers: {exc}")
 
         try:
             scope = self._load_scope()
-            scope_guard.authorize(scope, url)
+            scope_guard.authorize(scope, url, method=method)
         except (ValueError, TypeError) as exc:
             wd_ev = self.watchdog.record_error(
                 self.task_id,
@@ -282,7 +285,6 @@ class MCPServer:
             )
             return self._tool_err(f"scope_fetch denied ({wd_ev.action.value}): {exc}")
 
-        clean_headers = {str(k): str(v) for k, v in headers.items()}
         if self._fetch_handler is not None:
             status, body = self._fetch_handler(url, method, clean_headers)
             self.watchdog.record_action(
@@ -579,19 +581,48 @@ class MCPServer:
             self._http_thread = None
 
 
-def mcp_stdio_descriptor(case_dir: Path | str, *, profile: str = "source_python") -> dict[str, Any]:
+def mcp_stdio_descriptor(
+    case_dir: Path | str,
+    *,
+    profile: str = "source_python",
+    proxy_socket: Optional[Path | str] = None,
+) -> dict[str, Any]:
     """Return a portable stdio MCP client entry pointing at this module."""
+    args = [
+        "-m",
+        "bounty_hunter.harnesses.mcp_server",
+        "--case-dir",
+        str(Path(case_dir).resolve()),
+        "--profile",
+        profile,
+    ]
+    if proxy_socket is not None:
+        args.extend(["--proxy-socket", str(Path(proxy_socket))])
     return {
         "command": sys.executable,
-        "args": [
-            "-m",
-            "bounty_hunter.harnesses.mcp_server",
-            "--case-dir",
-            str(Path(case_dir).resolve()),
-            "--profile",
-            profile,
-        ],
+        "args": args,
     }
+
+
+def _build_main_sandbox_spec(args: argparse.Namespace) -> Any:
+    from bounty_hunter.sandboxes.base import SandboxSpec
+
+    case_dir = Path(args.case_dir).resolve()
+    raw_sock = (
+        args.proxy_socket
+        or os.environ.get("BOUNTY_SCOPE_PROXY_SOCKET")
+        or os.environ.get(PROXY_SOCKET_ENV)
+        or None
+    )
+    proxy_sock = Path(raw_sock) if isinstance(raw_sock, str) and raw_sock.strip() else None
+    return SandboxSpec(
+        task_id=args.task_id,
+        profile_name=args.profile,
+        workspace=case_dir if args.profile not in ("reviewer_ro", "submitter_ro") else None,
+        case_dir=case_dir if args.profile in ("reviewer_ro", "submitter_ro") else None,
+        review_dir=(case_dir / "review") if args.profile in ("reviewer_ro", "submitter_ro") else None,
+        proxy_socket=proxy_sock,
+    )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -599,19 +630,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--case-dir", required=True, help="Absolute path to the case directory")
     parser.add_argument("--profile", default="source_python", help="Sandbox profile name")
     parser.add_argument("--task-id", default="mcp-worker", help="Task ID")
+    parser.add_argument("--proxy-socket", default=None, help="Optional AF_UNIX scope_proxy socket path")
     args = parser.parse_args(argv)
 
-    from bounty_hunter.sandboxes.base import SandboxSpec
     from bounty_hunter.sandboxes.profiles import ProfiledBubblewrapSandbox
 
     case_dir = Path(args.case_dir).resolve()
-    spec = SandboxSpec(
-        task_id=args.task_id,
-        profile_name=args.profile,
-        workspace=case_dir if args.profile not in ("reviewer_ro", "submitter_ro") else None,
-        case_dir=case_dir if args.profile in ("reviewer_ro", "submitter_ro") else None,
-        review_dir=(case_dir / "review") if args.profile in ("reviewer_ro", "submitter_ro") else None,
-    )
+    spec = _build_main_sandbox_spec(args)
     with ProfiledBubblewrapSandbox(spec) as sb:
         srv = MCPServer(case_dir=case_dir, sandbox=sb, task_id=args.task_id)
         return srv.serve_stdio()
