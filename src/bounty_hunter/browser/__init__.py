@@ -29,6 +29,7 @@ from bounty_hunter.browser.engine import (
     find_chromium_binary,
     find_lightpanda_binary,
     select_engine,
+    validate_loopback_proxy_url,
 )
 from bounty_hunter.browser.interceptor import (
     BLOCKED_RESOURCE_TYPES,
