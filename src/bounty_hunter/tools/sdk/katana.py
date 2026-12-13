@@ -15,7 +15,25 @@ from bounty_hunter.tools.sdk.base import (
     run_bounded_subprocess,
 )
 
-_FORBIDDEN_KATANA_FLAGS = ("-headless", "-hl", "-system-chrome")
+_FORBIDDEN_KATANA_FLAGS = (
+    "headless",
+    "hl",
+    "system-chrome",
+    "proxy",
+    "l",
+    "list",
+    "u",
+    "rl",
+    "rate-limit",
+    "c",
+    "concurrency",
+    "scope",
+    "cs",
+    "crawl-scope",
+    "H",
+    "header",
+    "headers",
+)
 
 
 class KatanaSDK(BaseToolSDK):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -100,14 +100,18 @@ class LeadQueue:
         self._last_dispatched: dict[str, datetime] = {}
         self._seen_fingerprints: set[str] = set()
 
+    @staticmethod
+    def _utc_dt(dt: datetime) -> datetime:
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
     def is_on_cooldown(self, program_key: str, *, now: Optional[datetime] = None) -> bool:
         if self.cooldown_seconds <= 0:
             return False
         last = self._last_dispatched.get(program_key)
         if last is None:
             return False
-        cur = now or utc_now()
-        return (cur - last) < timedelta(seconds=self.cooldown_seconds)
+        cur = self._utc_dt(now or utc_now())
+        return (cur - self._utc_dt(last)) < timedelta(seconds=self.cooldown_seconds)
 
     def _is_duplicate(self, lead: DiscoveryLead, disclosed_ids: set[str]) -> bool:
         fp = hashlib.sha256(
@@ -140,6 +144,12 @@ class LeadQueue:
             return False, f"{lead.program_key}: cash bounty not verified"
         if not program.policy_evidence or not program.policy_evidence.strip():
             return False, f"{lead.program_key}: missing policy_evidence"
+        if program.verified_at is None or program.verified_at.tzinfo is None:
+            return False, f"{lead.program_key}: missing or naive verified_at timestamp"
+        cur = self._utc_dt(now or utc_now())
+        age = cur - program.verified_at
+        if age < timedelta(0) or age > timedelta(hours=24):
+            return False, f"{lead.program_key}: scope verification is stale ({age})"
 
         verdict = screen_payability(
             _program_to_payability_record(program),

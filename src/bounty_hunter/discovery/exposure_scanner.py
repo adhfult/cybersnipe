@@ -5,17 +5,20 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Optional
 
-from bounty_hunter.core.models import ProgramDetail
+from bounty_hunter.core.models import ProgramDetail, utc_now
 from bounty_hunter.intel._http import Fetcher, default_fetch
 from bounty_hunter.tools.sdk.base import ToolSafetyError
 
 EVIL_ORIGIN = "https://evil.example"
 POISON_HOST = "poison.evil.example"
 DOH_URL = "https://cloudflare-dns.com/dns-query"
+MAX_SCOPE_AGE = timedelta(hours=24)
 
 API_PATHS = ("/", "/api", "/api/v1", "/v1", "/graphql", "/api/graphql")
 AUTH_PATHS = (
@@ -68,27 +71,59 @@ def _match_takeover_fingerprint(cname: str) -> tuple[Optional[str], tuple[str, .
     return None, ()
 
 
-def _host_in_program_scope(host: str, program: ProgramDetail) -> bool:
-    clean_host = host.strip().lower().split(":")[0]
-    if not clean_host:
+def _path_matches_prefix(path: str, prefix: str) -> bool:
+    p = (path or "/").rstrip("/") or "/"
+    pref = (prefix or "/").rstrip("/") or "/"
+    if pref == "/":
+        return True
+    return p == pref or p.startswith(pref + "/")
+
+
+def _url_in_program_scope(url: str, program: ProgramDetail) -> bool:
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         return False
+    req_host = parsed.hostname.lower()
+    req_port = parsed.port
+    req_path = parsed.path or "/"
+
     for asset in program.assets:
         if not asset.bounty_eligible:
             continue
         ident = (asset.origin or asset.identifier or "").strip().lower()
         if "://" in ident:
-            ident_host = (urllib.parse.urlparse(ident).hostname or "").lower()
+            ap = urllib.parse.urlparse(ident)
+            ident_host = (ap.hostname or "").lower()
+            ident_port = ap.port
+            if ident_port is not None and req_port != ident_port:
+                continue
         else:
             ident_host = ident.split("/")[0].split(":")[0]
         if not ident_host:
             continue
+
+        host_ok = False
         if asset.asset_type.lower() == "wildcard" or ident_host.startswith("*."):
             base = ident_host.lstrip("*.")
-            if clean_host == base or clean_host.endswith(f".{base}"):
-                return True
-        elif clean_host == ident_host:
-            return True
+            host_ok = req_host == base or req_host.endswith(f".{base}")
+        else:
+            host_ok = req_host == ident_host
+        if not host_ok:
+            continue
+
+        if asset.excluded_paths and any(_path_matches_prefix(req_path, ex) for ex in asset.excluded_paths):
+            continue
+        if asset.paths and not any(_path_matches_prefix(req_path, allowed) for allowed in asset.paths):
+            continue
+        return True
     return False
+
+
+def _host_in_program_scope(host: str, program: ProgramDetail) -> bool:
+    clean_host = host.strip().lower().split(":")[0]
+    if not clean_host:
+        return False
+    return _url_in_program_scope(f"https://{clean_host}/", program)
 
 
 def _default_cname_chain(host: str, *, fetcher: Fetcher = default_fetch, depth: int = 5) -> list[str]:
@@ -119,8 +154,13 @@ def _default_cname_chain(host: str, *, fetcher: Fetcher = default_fetch, depth: 
     return chain
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):  # noqa: D401
+        return None
+
+
 class ExposureScanner:
-    """Scope-gated deterministic web & DNS exposure checks."""
+    """Fail-closed, proxy-enforced, scope-gated deterministic exposure checks."""
 
     def __init__(
         self,
@@ -131,21 +171,37 @@ class ExposureScanner:
         safe_harbor_headers: Optional[Mapping[str, str]] = None,
         throttle_seconds: float = 0.25,
     ) -> None:
-        self.http_fetcher = http_fetcher or (
-            self._proxied_fetcher(proxy_url) if proxy_url else default_fetch
-        )
+        self.proxy_url = proxy_url.strip()
+        self.safe_harbor_headers = {
+            str(k): str(v) for k, v in (safe_harbor_headers or {}).items() if str(k).strip() and str(v).strip()
+        }
+        if http_fetcher is not None:
+            self.http_fetcher = http_fetcher
+        else:
+            if not self.proxy_url:
+                raise ToolSafetyError(
+                    "ExposureScanner refuses unproxied network access: set loopback proxy_url or inject http_fetcher"
+                )
+            if not self.safe_harbor_headers:
+                raise ToolSafetyError(
+                    "ExposureScanner requires non-empty safe_harbor_headers when using live proxy transport"
+                )
+            self.http_fetcher = self._proxied_fetcher(self.proxy_url)
+
         self.dns_fetcher = dns_fetcher or _default_cname_chain
-        self.proxy_url = proxy_url
-        self.safe_harbor_headers = dict(safe_harbor_headers or {})
         self.throttle_seconds = max(0.0, float(throttle_seconds))
 
     @staticmethod
     def _proxied_fetcher(proxy_url: str) -> Fetcher:
         parsed = urllib.parse.urlparse(proxy_url)
-        if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-            raise ToolSafetyError(f"ExposureScanner proxy_url must be loopback, got {proxy_url!r}")
+        if parsed.scheme not in ("http", "https") or (parsed.hostname or "").lower() not in (
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        ) or not parsed.port:
+            raise ToolSafetyError(f"ExposureScanner proxy_url must be loopback with port, got {proxy_url!r}")
         handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-        opener = urllib.request.build_opener(handler)
+        opener = urllib.request.build_opener(handler, _NoRedirectHandler())
 
         def _fetch(
             url: str,
@@ -171,11 +227,29 @@ class ExposureScanner:
 
         return _fetch
 
-    def _require_in_scope(self, host: str, program: ProgramDetail) -> None:
+    @staticmethod
+    def _require_program_eligible(program: ProgramDetail, *, now: Optional[datetime] = None) -> None:
         if not (program.cash_paying and program.cash_bounty_verified):
             raise ToolSafetyError(f"program {program.program_key!r} is not verified cash-paying")
+        if str(program.summary.submission_state).lower() not in ("open", "active"):
+            raise ToolSafetyError(f"program {program.program_key!r} submission_state is not open/active")
+        if not program.policy_evidence or not program.policy_evidence.strip():
+            raise ToolSafetyError(f"program {program.program_key!r} is missing policy_evidence")
+        if program.verified_at is None or program.verified_at.tzinfo is None:
+            raise ToolSafetyError(f"program {program.program_key!r} missing timezone-aware verified_at")
+        age = (now or utc_now()) - program.verified_at
+        if age < timedelta(0) or age > MAX_SCOPE_AGE:
+            raise ToolSafetyError(f"program {program.program_key!r} scope verification is stale ({age})")
+
+    def _require_in_scope(self, host: str, program: ProgramDetail, *, now: Optional[datetime] = None) -> None:
+        self._require_program_eligible(program, now=now)
         if not _host_in_program_scope(host, program):
             raise ToolSafetyError(f"host {host!r} is NOT in scope for {program.program_key!r}")
+
+    def _require_url_in_scope(self, url: str, program: ProgramDetail, *, now: Optional[datetime] = None) -> None:
+        self._require_program_eligible(program, now=now)
+        if not _url_in_program_scope(url, program):
+            raise ToolSafetyError(f"URL {url!r} is NOT in scope for {program.program_key!r}")
 
     def _req(self, url: str, headers: Optional[Mapping[str, str]] = None) -> tuple[int, dict[str, str], str]:
         merged = {**self.safe_harbor_headers, **dict(headers or {})}
@@ -206,7 +280,8 @@ class ExposureScanner:
                 return None
         return None
 
-    def check_cors(self, url: str) -> Optional[dict[str, Any]]:
+    def check_cors(self, url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
+        self._require_url_in_scope(url, program)
         status, headers, _body = self._req(url, {"Origin": EVIL_ORIGIN, "Accept": "*/*"})
         if not status:
             return None
@@ -223,9 +298,13 @@ class ExposureScanner:
             }
         return None
 
-    def check_oauth(self, base_url: str) -> Optional[dict[str, Any]]:
+    def check_oauth(self, base_url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
         base = base_url.rstrip("/")
+        self._require_url_in_scope(f"{base}/", program)
         for path in AUTH_PATHS:
+            full_url = f"{base}{path}"
+            if not _url_in_program_scope(full_url, program):
+                continue
             query = urllib.parse.urlencode(
                 {
                     "client_id": "bounty-probe",
@@ -235,7 +314,7 @@ class ExposureScanner:
                     "state": "probe",
                 }
             )
-            status, headers, body = self._req(f"{base}{path}?{query}", {"Accept": "text/html"})
+            status, headers, body = self._req(f"{full_url}?{query}", {"Accept": "text/html"})
             if not status:
                 continue
             low = {k.lower(): v for k, v in headers.items()}
@@ -243,7 +322,7 @@ class ExposureScanner:
             if location.startswith(EVIL_ORIGIN):
                 return {
                     "kind": "oauth-redirect-uri",
-                    "url": f"{base}{path}",
+                    "url": full_url,
                     "status": status,
                     "location": location,
                 }
@@ -251,8 +330,9 @@ class ExposureScanner:
                 continue
         return None
 
-    def check_web_cache_poisoning(self, base_url: str) -> Optional[dict[str, Any]]:
+    def check_web_cache_poisoning(self, base_url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
         url = f"{base_url.rstrip('/')}/?bhcb=probe91827"
+        self._require_url_in_scope(url, program)
         status, headers, body = self._req(url, {"X-Forwarded-Host": POISON_HOST})
         if not status:
             return None
@@ -268,8 +348,9 @@ class ExposureScanner:
             }
         return None
 
-    def check_web_cache_deception(self, base_url: str) -> Optional[dict[str, Any]]:
+    def check_web_cache_deception(self, base_url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
         probe_url = f"{base_url.rstrip('/')}/api/profile.css"
+        self._require_url_in_scope(probe_url, program)
         status, headers, body = self._req(probe_url)
         if status != 200:
             return None
@@ -288,20 +369,22 @@ class ExposureScanner:
 
     def scan_origin(self, origin: str, *, program: ProgramDetail) -> list[dict[str, Any]]:
         parsed = urllib.parse.urlparse(origin)
-        host = parsed.hostname or ""
-        self._require_in_scope(host, program)
         base = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+        self._require_url_in_scope(f"{base}/", program)
 
         findings: list[dict[str, Any]] = []
         for path in API_PATHS:
-            hit = self.check_cors(f"{base}{path}")
+            target_url = f"{base}{path}"
+            if not _url_in_program_scope(target_url, program):
+                continue
+            hit = self.check_cors(target_url, program=program)
             if hit:
                 findings.append(hit)
                 break
             if self.throttle_seconds:
                 time.sleep(self.throttle_seconds)
         for fn in (self.check_oauth, self.check_web_cache_poisoning, self.check_web_cache_deception):
-            hit = fn(base)
+            hit = fn(base, program=program)
             if hit:
                 findings.append(hit)
             if self.throttle_seconds:

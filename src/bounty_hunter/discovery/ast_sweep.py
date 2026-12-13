@@ -152,13 +152,31 @@ class RepoCacheManager:
         self.runner = runner
 
     def repo_dir(self, repo: str) -> Path:
-        slug = re.sub(r"[^A-Za-z0-9_.-]+", "__", repo)
-        return self.cache_dir / slug
+        raw = str(repo or "").strip()
+        if not raw or raw in (".", "..") or raw.startswith("-") or ".." in Path(raw).parts:
+            raise ValueError(f"unsafe repo identifier {repo!r}")
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "__", raw).strip(".")
+        if not slug or slug in (".", ".."):
+            raise ValueError(f"unsafe repo slug for {repo!r}")
+        base = self.cache_dir.resolve()
+        dest = (base / slug).resolve()
+        if dest == base or not dest.is_relative_to(base):
+            raise ValueError(f"resolved repo cache path escapes cache_dir: {dest}")
+        return dest
 
     def free_mb(self) -> float:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         usage = shutil.disk_usage(str(self.cache_dir))
         return usage.free / (1024 * 1024)
+
+    @staticmethod
+    def _validate_clone_url(url: str) -> str:
+        clean = str(url or "").strip()
+        if not clean or clean.startswith("-") or any(c.isspace() for c in clean):
+            raise ValueError(f"unsafe git clone URL {url!r}")
+        if not (clean.startswith("https://") or clean.startswith("http://")):
+            raise ValueError(f"git clone URL must use http(s)://, got {url!r}")
+        return clean
 
     def ensure_repo(
         self,
@@ -167,21 +185,21 @@ class RepoCacheManager:
         clone_url: Optional[str] = None,
         timeout: int = 180,
     ) -> Optional[Path]:
+        dest = self.repo_dir(repo)
+        url = self._validate_clone_url(clone_url or f"https://github.com/{repo}.git")
         if self.free_mb() < self.min_free_mb:
             return None
-        dest = self.repo_dir(repo)
-        url = clone_url or f"https://github.com/{repo}.git"
         if (dest / ".git").exists():
             try:
                 fetch_res = self.runner(
-                    ["git", "-C", str(dest), "fetch", "--depth", "1", "origin"],
+                    ["git", "-c", "protocol.ext.allow=never", "-C", str(dest), "fetch", "--depth", "1", "origin"],
                     capture_output=True,
                     text=True,
                     timeout=timeout,
                 )
                 if getattr(fetch_res, "returncode", 1) == 0:
                     self.runner(
-                        ["git", "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
+                        ["git", "-c", "protocol.ext.allow=never", "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -193,7 +211,19 @@ class RepoCacheManager:
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             done = self.runner(
-                ["git", "clone", "--depth", "1", "--single-branch", "--quiet", url, str(dest)],
+                [
+                    "git",
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--quiet",
+                    "--",
+                    url,
+                    str(dest),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=timeout,

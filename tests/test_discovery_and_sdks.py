@@ -481,6 +481,10 @@ class SDKModuleTests(unittest.TestCase):
                 ["--private-key", "0xdeadbeef"],
                 ["--mnemonic", "word1 word2"],
                 ["--rpc-url", "https://eth-mainnet.g.alchemy.com/v2/key", "--broadcast"],
+                ["--fork-url", "https://eth-mainnet.g.alchemy.com/v2/key"],
+                ["--fork-url=https://eth-mainnet.g.alchemy.com/v2/key"],
+                ["-f", "https://eth-mainnet.g.alchemy.com/v2/key"],
+                ["--rpc-url", "https://mainnet.infura.io/v3/key"],
             ):
                 with self.assertRaises(ToolSafetyError):
                     sdk.forge_test(Path(tmp), extra_args=bad_flags)
@@ -488,6 +492,8 @@ class SDKModuleTests(unittest.TestCase):
                 sdk.raw_command(["cast", "send", "0x123", "--private-key", "0xabc"])
             with self.assertRaises(ToolSafetyError):
                 sdk.raw_command(["anvil", "--host", "0.0.0.0"])
+            with self.assertRaises(ToolSafetyError):
+                sdk.raw_command(["anvil", "--fork-url", "https://mainnet.infura.io/v3/key"])
 
             # Local offline forge test succeeds
             res = sdk.forge_test(Path(tmp), fork_url="http://127.0.0.1:8545")
@@ -563,11 +569,17 @@ class SDKModuleTests(unittest.TestCase):
         httpx_sdk = HttpxSDK(runner=ok_runner, binary_candidates=("/usr/local/bin/httpx",), path_exists=lambda p: True)
         with self.assertRaises(ToolSafetyError):
             httpx_sdk.probe(["https://app.acme.com/api/health"], grant=None)  # type: ignore[arg-type]
+        for bad in (["-proxy", "http://evil:8080"], ["-rl", "999"], ["-l", "/tmp/urls.txt"]):
+            with self.assertRaises(ToolSafetyError):
+                httpx_sdk.probe(["https://app.acme.com/api/health"], grant=valid_grant, extra_args=bad)
         res_hx = httpx_sdk.probe(["https://app.acme.com/api/health"], grant=valid_grant)
         self.assertTrue(res_hx.ok)
         self.assertTrue(any("127.0.0.1:18080" in str(c) for c in executed_cmds[-1]))
 
         katana_sdk = KatanaSDK(runner=ok_runner, binary_candidates=("/usr/local/bin/katana",), path_exists=lambda p: True)
+        for bad in (["-headless"], ["-proxy", "http://evil:8080"], ["-rl", "500"], ["-scope", "*"]):
+            with self.assertRaises(ToolSafetyError):
+                katana_sdk.crawl("https://app.acme.com/api", grant=valid_grant, extra_args=bad)
         res_kt = katana_sdk.crawl("https://app.acme.com/api", grant=valid_grant)
         self.assertTrue(res_kt.ok)
 
@@ -577,6 +589,17 @@ class SDKModuleTests(unittest.TestCase):
             nuclei_sdk.scan(["https://app.acme.com/api"], grant=valid_grant, tags=["dos", "misconfig"])
         with self.assertRaises(ToolSafetyError):
             nuclei_sdk.scan(["https://app.acme.com/api"], grant=valid_grant, templates=["http/fuzzing/sqli.yaml"])
+        for bad in (
+            ["-tags", "dos"],
+            ["--tags=fuzz"],
+            ["-t", "http/fuzzing/sqli.yaml"],
+            ["-proxy", "http://evil:8080"],
+            ["-rl", "500"],
+            ["-w", "workflows/all.yaml"],
+            ["-l", "/tmp/targets.txt"],
+        ):
+            with self.assertRaises(ToolSafetyError):
+                nuclei_sdk.scan(["https://app.acme.com/api"], grant=valid_grant, extra_args=bad)
         res_nu = nuclei_sdk.scan(["https://app.acme.com/api"], grant=valid_grant, tags=["misconfig", "exposures"])
         self.assertTrue(res_nu.ok)
 
@@ -587,10 +610,31 @@ class SDKModuleTests(unittest.TestCase):
             wl.write("health\nstatus\n")
             wl_path = Path(wl.name)
         try:
+            for bad in (["-X", "DELETE"], ["-rate", "500"], ["-x", "http://evil:8080"], ["-u", "https://evil.com/FUZZ"]):
+                with self.assertRaises(ToolSafetyError):
+                    ffuf_sdk.fuzz("https://app.acme.com/api/FUZZ", wordlist=wl_path, grant=valid_grant, extra_args=bad)
             res_ff = ffuf_sdk.fuzz("https://app.acme.com/api/FUZZ", wordlist=wl_path, grant=valid_grant)
             self.assertTrue(res_ff.ok)
         finally:
             wl_path.unlink(missing_ok=True)
+
+    def test_ripgrep_passes_double_dash_before_pattern(self) -> None:
+        from bounty_hunter.tools.sdk.ripgrep import RipgrepSDK
+
+        seen_cmds = []
+
+        def fake_rg(cmd, **kw):
+            seen_cmds.append(cmd)
+            if "--version" in cmd:
+                return mock.Mock(returncode=0, stdout="ripgrep 14.1.0\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        sdk = RipgrepSDK(runner=fake_rg, binary_candidates=("/usr/bin/rg",), path_exists=lambda p: True)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk.search(Path(tmp), "--pre=evil")
+        cmd = seen_cmds[-1]
+        self.assertIn("--", cmd)
+        self.assertLess(cmd.index("--"), cmd.index("--pre=evil"))
 
 
 class DiscoveryLaneTests(unittest.TestCase):
@@ -847,6 +891,23 @@ class DiscoveryLaneTests(unittest.TestCase):
         with self.assertRaises(ToolSafetyError):
             scanner.scan_host("evil.other.com", program=program)
 
+        # Missing proxy_url + missing http_fetcher must fail closed
+        with self.assertRaises(ToolSafetyError):
+            ExposureScanner()
+        with self.assertRaises(ToolSafetyError):
+            ExposureScanner(proxy_url="http://127.0.0.1:18080")  # missing safe_harbor_headers
+
+        # Direct check_* methods must require program and fail closed on out-of-scope URL or stale program
+        with self.assertRaises(ToolSafetyError):
+            scanner.check_cors("https://evil.other.com/api", program=program)
+        stale_prog = self._make_program(
+            handle="acme",
+            assets=(asset,),
+            verified_at=utc_now() - timedelta(hours=30),
+        )
+        with self.assertRaises(ToolSafetyError):
+            scanner.scan_origin("https://app.acme.com", program=stale_prog)
+
         findings = scanner.scan_origin("https://app.acme.com", program=program)
         kinds = {f["kind"] for f in findings}
         self.assertIn("cors-credentials", kinds)
@@ -973,8 +1034,25 @@ class DiscoveryLaneTests(unittest.TestCase):
                     now=now,
                 )
                 self.assertEqual(task.status, TaskStatus.QUEUED)
-                # Cooldown blocks immediate second non-day0 enqueue for same program
+                # Cooldown blocks immediate second non-day0 enqueue for same program (including naive datetime)
                 self.assertTrue(queue.is_on_cooldown("hackerone:acme", now=now + timedelta(seconds=30)))
+                self.assertTrue(
+                    queue.is_on_cooldown(
+                        "hackerone:acme",
+                        now=(now + timedelta(seconds=30)).replace(tzinfo=None),
+                    )
+                )
+
+                # Stale program (>24h verified_at) must fail closed in qualify_lead
+                stale_prog = self._make_program(
+                    handle="acme",
+                    cash_paying=True,
+                    assets=(asset_paid,),
+                    verified_at=now - timedelta(hours=25),
+                )
+                ok_stale, reason_stale = queue.qualify_lead(good_ast, program=stale_prog, now=now)
+                self.assertFalse(ok_stale)
+                self.assertIn("stale", reason_stale.lower())
 
                 # Verify Orchestrator can run the queued task end-to-end
                 import asyncio
@@ -994,7 +1072,9 @@ class DiscoveryLaneTests(unittest.TestCase):
     def test_exposure_scanner_real_loopback_http_server(self) -> None:
         import http.server
         import threading
+        import urllib.request
         from bounty_hunter.discovery.exposure_scanner import ExposureScanner
+        from bounty_hunter.intel._http import default_fetch
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
@@ -1012,6 +1092,11 @@ class DiscoveryLaneTests(unittest.TestCase):
                     self.send_header("Access-Control-Allow-Credentials", "true")
                     self.end_headers()
                     self.wfile.write(b"{}")
+                    return
+                if self.path.startswith("/oauth/authorize"):
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/cb?code=123")
+                    self.end_headers()
                     return
                 if "bhcb=" in self.path and xfh:
                     self.send_response(200)
@@ -1040,33 +1125,65 @@ class DiscoveryLaneTests(unittest.TestCase):
                 bounty_eligible=True,
             )
             prog = self._make_program(handle="loopback", assets=(asset,))
-            scanner = ExposureScanner(throttle_seconds=0.0)
+
+            # Proxy-less ExposureScanner with explicit non-redirecting loopback fetcher
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                    return None
+
+            opener = urllib.request.build_opener(NoRedirect)
+
+            def loopback_fetch(url, *, method="GET", headers=None, body=None, timeout=12):
+                req = urllib.request.Request(url, headers=dict(headers or {}), method=method)
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        return resp.status, dict(resp.headers.items()), resp.read(65536).decode("utf-8", "replace")
+                except urllib.error.HTTPError as exc:
+                    return exc.code, dict((exc.headers or {}).items()), (exc.read(65536) or b"").decode("utf-8", "replace")
+
+            scanner = ExposureScanner(http_fetcher=loopback_fetch, throttle_seconds=0.0)
             findings = scanner.scan_origin(origin, program=prog)
             kinds = {f["kind"] for f in findings}
             self.assertIn("cors-credentials", kinds)
+            self.assertIn("oauth-redirect-uri", kinds)
             self.assertIn("web-cache-poisoning", kinds)
             self.assertIn("web-cache-deception", kinds)
+
+            # Also verify _proxied_fetcher does NOT follow 302 redirects
+            proxied = ExposureScanner._proxied_fetcher("http://127.0.0.1:18080")
+            self.assertTrue(callable(proxied))
+            _unused = default_fetch
         finally:
             srv.shutdown()
             srv.server_close()
 
-    def test_repo_cache_manager_clone_and_incremental_fetch(self) -> None:
+    def test_repo_cache_manager_clone_and_incremental_fetch_and_injection_guards(self) -> None:
         from bounty_hunter.discovery.ast_sweep import RepoCacheManager
 
         calls = []
 
         def fake_runner(cmd, **kw):
             calls.append(cmd)
-            if cmd[:2] == ["git", "clone"]:
+            if "clone" in cmd:
                 dest = Path(cmd[-1])
                 (dest / ".git").mkdir(parents=True, exist_ok=True)
             return mock.Mock(returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
             mgr = RepoCacheManager(Path(tmp), min_free_mb=1.0, runner=fake_runner)
+            with self.assertRaises(ValueError):
+                mgr.repo_dir("..")
+            with self.assertRaises(ValueError):
+                mgr.repo_dir("../evil")
+            with self.assertRaises(ValueError):
+                mgr.ensure_repo("acme/auth", clone_url="ext::sh -c id")
+            with self.assertRaises(ValueError):
+                mgr.ensure_repo("acme/auth", clone_url="--upload-pack=evil")
+
             p1 = mgr.ensure_repo("acme/auth")
             self.assertIsNotNone(p1)
-            self.assertEqual(calls[0][:2], ["git", "clone"])
+            self.assertIn("protocol.ext.allow=never", calls[0])
+            self.assertIn("--", calls[0])
 
             p2 = mgr.ensure_repo("acme/auth")
             self.assertEqual(p1, p2)

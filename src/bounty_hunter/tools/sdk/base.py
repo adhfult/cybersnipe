@@ -289,11 +289,13 @@ class BaseToolSDK:
 
     @staticmethod
     def _reject_forbidden_flags(args: Sequence[str], forbidden: Iterable[str]) -> None:
-        bad_set = {f.lower() for f in forbidden}
+        bad_opts = {str(f).strip().lower().lstrip("-") for f in forbidden if str(f).strip()}
         for raw in args:
-            token = str(raw).strip().lower()
-            head = token.split("=", 1)[0]
-            if token in bad_set or head in bad_set:
+            token = str(raw).strip()
+            if not token.startswith("-"):
+                continue
+            opt = token.lstrip("-").split("=", 1)[0].lower()
+            if opt in bad_opts:
                 raise ToolSafetyError(f"forbidden flag {raw!r} rejected")
 
     @staticmethod
