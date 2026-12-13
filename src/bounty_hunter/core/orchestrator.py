@@ -105,6 +105,12 @@ class Orchestrator:
                 if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE):
                     self.fsm.transition(task.task_id, TaskStatus.VALIDATING)
                 self.fsm.transition(task.task_id, outcome)
+            else:
+                self.fsm.transition(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    last_error=f"unexpected runner outcome: {outcome!r}",
+                )
         finally:
             self.notify()
 

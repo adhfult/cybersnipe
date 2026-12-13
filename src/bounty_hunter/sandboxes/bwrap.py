@@ -558,10 +558,16 @@ class StandaloneBaseEnvironment(abc.ABC):
         if self._persist_env and host_tmp is not None:
             host_cwd_file = Path(host_tmp) / f".bh_cwd.{self._session_token}"
             try:
-                if host_cwd_file.is_file():
-                    new_cwd = host_cwd_file.read_text(encoding="utf-8", errors="replace").strip()
-                    if new_cwd.startswith("/"):
-                        self.cwd = new_cwd
+                st = os.lstat(host_cwd_file)
+                if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size <= 4096:
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(host_cwd_file, flags)
+                    try:
+                        raw_cwd = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
+                    finally:
+                        os.close(fd)
+                    if raw_cwd.startswith("/") and "\x00" not in raw_cwd and "\n" not in raw_cwd:
+                        self.cwd = raw_cwd
             except OSError:
                 pass
         return result

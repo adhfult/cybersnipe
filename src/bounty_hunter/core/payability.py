@@ -197,6 +197,18 @@ def _check_slsa_and_asset_eligibility(
                 f"{handle}: covers source only under SLSA supply-chain row ({ident!r}); "
                 "build/dependency integrity, not application logic",
             )
+        return True, f"{handle}: covers source via {source_rows[0].get('asset_identifier') or source_rows[0].get('identifier')!r}"
+
+    non_wildcard = [
+        r for r in eligible_rows if str(r.get("asset_type") or "").upper() != "WILDCARD"
+    ]
+    if norm_hint or app_logic or not non_wildcard:
+        kinds = sorted({str(r.get("asset_type") or "unknown") for r in eligible_rows})
+        return (
+            False,
+            f"{handle}: has no bounty-eligible row naming {hint or 'non-wildcard asset'} "
+            f"(eligible rows: {kinds})",
+        )
     return True, f"{handle}: asset eligibility verified"
 
 
@@ -254,18 +266,16 @@ def screen_payability(
         )
 
     policy = str(record.get("policy") or record.get("policy_text") or "")
-    hit = policy_disclaims_cash(policy)
+    hit = _policy_disclaimer_blocks(policy)
     if hit:
-        scoped_family = re.search(r"not eligible for (a |an )?bount", hit, re.I)
-        if not (scoped_family and _POSITIVE_PAYOUT.search(policy)):
-            return PayabilityVerdict(
-                eligible=False,
-                reason=f"{handle}: policy disclaims cash ({hit!r})",
-                platform=platform,
-                handle=handle,
-                disclaimers=(hit,),
-                accepted_currency=currency,
-            )
+        return PayabilityVerdict(
+            eligible=False,
+            reason=f"{handle}: policy disclaims cash ({hit!r})",
+            platform=platform,
+            handle=handle,
+            disclaimers=(hit,),
+            accepted_currency=currency,
+        )
 
     resolved = record.get("resolved_report_count")
     if isinstance(resolved, int) and resolved <= 0:
@@ -304,6 +314,15 @@ def screen_payability(
     )
 
 
+def _policy_disclaimer_blocks(policy: str) -> Optional[str]:
+    """Return the disqualifying disclaimer phrase unless it is a narrow scoped exclusion with positive payout."""
+    hit = policy_disclaims_cash(policy)
+    if not hit:
+        return None
+    scoped_family = re.search(r"not eligible for (a |an )?bount", hit, re.I)
+    if scoped_family and _POSITIVE_PAYOUT.search(policy):
+        return None
+    return hit
 def verify_policy_quote(raw_page_text: str, quoted_evidence: str) -> bool:
     """Layer-3 anti-hallucination guard: quote must exist in raw page and not disclaim cash."""
     if not raw_page_text or not quoted_evidence or not quoted_evidence.strip():
@@ -312,6 +331,6 @@ def verify_policy_quote(raw_page_text: str, quoted_evidence: str) -> bool:
     norm_quote = " ".join(quoted_evidence.split())
     if norm_quote not in norm_raw:
         return False
-    if policy_disclaims_cash(raw_page_text) is not None and not _POSITIVE_PAYOUT.search(raw_page_text):
+    if _policy_disclaimer_blocks(raw_page_text) is not None:
         return False
     return True

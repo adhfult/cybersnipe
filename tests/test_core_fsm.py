@@ -325,6 +325,64 @@ class AtomicStateMachineTests(unittest.TestCase):
         self.assertTrue(self.store.consume_approval_atomic("apr-1", case_id="case-real-1", finding_id="F1", scope_hash="sh-1"))
         self.assertFalse(self.store.consume_approval_atomic("apr-1", case_id="case-real-1", finding_id="F1", scope_hash="sh-1"))
 
+        # Stale (>24h) or future approvals must be refused and left unconsumed
+        now = datetime.now(timezone.utc)
+        for bad_id, stamp in (
+            ("apr-stale", now - timedelta(hours=25)),
+            ("apr-future", now + timedelta(minutes=5)),
+        ):
+            self.store.save_approval(
+                ApprovalRecord(
+                    approval_id=bad_id,
+                    case_id="case-real-1",
+                    finding_id="F1",
+                    approver="owner",
+                    action="submit-public-report",
+                    approved=True,
+                    consumed=False,
+                    scope_hash="sh-1",
+                    approved_at=stamp,
+                )
+            )
+            self.assertFalse(
+                self.store.consume_approval_atomic(bad_id, case_id="case-real-1", finding_id="F1", scope_hash="sh-1", now=now)
+            )
+
+    def test_orphan_downstream_task_and_naive_timestamp_and_hash_mismatch_denied(self):
+        ws = str(Path(self.tmp.name) / "case-real-1")
+        with self.assertRaises(LineageError):
+            self.fsm.create_task(task_id="orphan-r", case_id="case-real-1", role=Role.RESEARCHER, workspace_path=ws)
+
+        s = self.fsm.create_task(task_id="s-ok", case_id="case-real-1", role=Role.SCOUT, workspace_path=ws)
+        with self.assertRaises(LineageError):
+            self.fsm.create_task(
+                task_id="r-wrong-assignee",
+                case_id="case-real-1",
+                role=Role.RESEARCHER,
+                workspace_path=ws,
+                parent_id=s.task_id,
+                assignee="bounty-reviewer",
+            )
+
+        # Case scope_hash mismatch fails pre_dispatch_barrier
+        self.store.upsert_case(
+            CaseRecord(
+                case_id="case-mismatch",
+                program_key="hackerone:acme",
+                workspace_path=ws,
+                scope_hash="wrong-hash",
+                status="active",
+            )
+        )
+        self.fsm.create_task(task_id="s-mis", case_id="case-mismatch", role=Role.SCOUT, workspace_path=ws)
+        with self.assertRaises(InvalidTransitionError):
+            self.fsm.pre_dispatch_barrier("s-mis")
+
+        # Naive verified_at fails closed
+        self.store.conn.execute("UPDATE programs SET verified_at = '2026-01-01T00:00:00' WHERE program_key = 'hackerone:acme'")
+        with self.assertRaises(InvalidTransitionError):
+            self.fsm.pre_dispatch_barrier("s-ok")
+
 
 class OrchestratorAndNotificationsTests(unittest.TestCase):
     def setUp(self):
@@ -390,6 +448,21 @@ class OrchestratorAndNotificationsTests(unittest.TestCase):
         t = self.store.get_task("t-crash")
         self.assertEqual(t.status, TaskStatus.FAILED)
         self.assertIn("RuntimeError: boom in worker", t.last_error or "")
+
+    def test_unexpected_runner_status_transitions_to_failed(self):
+        ws = str(Path(self.tmp.name) / "ws")
+        self.store.upsert_case(CaseRecord(case_id="case-weird", program_key="hackerone:acme", workspace_path=ws, scope_hash="sh-1", status="active"))
+        self.fsm.create_task(task_id="t-weird", case_id="case-weird", role=Role.SCOUT, workspace_path=ws)
+        self.fsm.transition("t-weird", TaskStatus.QUEUED)
+
+        async def weird_runner(_task: TaskRecord) -> TaskStatus:
+            return TaskStatus.PENDING  # invalid return status from running
+
+        orch = Orchestrator(self.store, self.fsm, runner=weird_runner, max_workers=1)
+        asyncio.run(orch.run_until_empty())
+        t = self.store.get_task("t-weird")
+        self.assertEqual(t.status, TaskStatus.FAILED)
+        self.assertIn("unexpected", (t.last_error or "").lower())
 
     def test_meminfo_concurrency_governor_scales_with_free_ram(self):
         sample = "MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:    3072000 kB\n"

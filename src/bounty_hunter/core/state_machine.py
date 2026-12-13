@@ -105,7 +105,9 @@ class StateMachine:
         if role in LINEAGE_PARENTS:
             if expected_parent_role is None and parent_id is not None:
                 raise LineageError(f"{role.value} task cannot have a parent ({parent_id})")
-            if expected_parent_role is not None and parent_id is not None:
+            if expected_parent_role is not None:
+                if parent_id is None:
+                    raise LineageError(f"{role.value} task requires a {expected_parent_role.value} parent")
                 parent = self.store.get_task(parent_id)
                 if parent is None:
                     raise LineageError(f"parent task {parent_id!r} does not exist")
@@ -115,6 +117,12 @@ class StateMachine:
                     raise LineageError(
                         f"{role.value} parent must be {expected_parent_role.value}, not {parent.role.value}"
                     )
+
+        resolved_assignee = assignee if assignee is not None else ROLE_ASSIGNEES.get(role, role.value)
+        if role in ROLE_ASSIGNEES and resolved_assignee != ROLE_ASSIGNEES[role]:
+            raise LineageError(
+                f"{role.value} task must be assigned to {ROLE_ASSIGNEES[role]!r}, not {resolved_assignee!r}"
+            )
 
         key = idempotency_key or f"{role.value}:{case_id}"
         existing = self.store.get_task_by_key(key)
@@ -126,7 +134,7 @@ class StateMachine:
             case_id=case_id,
             role=role,
             status=TaskStatus.PENDING,
-            assignee=assignee if assignee is not None else ROLE_ASSIGNEES.get(role, role.value),
+            assignee=resolved_assignee,
             idempotency_key=key,
             workspace_kind="dir",
             workspace_path=workspace_path,
@@ -182,6 +190,10 @@ class StateMachine:
         task = self.store.get_task(task_id)
         if task is None:
             raise InvalidTransitionError(f"unknown task {task_id!r}")
+        if task.role in ROLE_ASSIGNEES and task.assignee != ROLE_ASSIGNEES[task.role]:
+            raise InvalidTransitionError(
+                f"task {task_id!r} assignee {task.assignee!r} does not match role {ROLE_ASSIGNEES[task.role]!r}"
+            )
         case = self.store.get_case(task.case_id)
         if case is None:
             raise InvalidTransitionError(f"missing case {task.case_id!r}")
@@ -195,24 +207,37 @@ class StateMachine:
             raise InvalidTransitionError(f"missing program {case.program_key!r}")
         if not prog["cash_paying"] or not prog["cash_bounty_verified"]:
             raise InvalidTransitionError(f"program {case.program_key!r} is not verified cash-paying")
+        if not isinstance(prog["policy_evidence"], str) or not prog["policy_evidence"].strip():
+            raise InvalidTransitionError(f"program {case.program_key!r} is missing policy_evidence")
+        if not prog["scope_hash"] or case.scope_hash != prog["scope_hash"]:
+            raise InvalidTransitionError(f"case {task.case_id!r} scope_hash does not match program scope_hash")
         if str(prog["submission_state"]).lower() != "open":
             raise InvalidTransitionError(f"program {case.program_key!r} is not open")
         verified_raw = prog["verified_at"]
         if not verified_raw:
             raise InvalidTransitionError(f"program {case.program_key!r} has no verified_at timestamp")
-        verified_dt = datetime.fromisoformat(str(verified_raw))
+        raw_text = str(verified_raw).strip()
+        try:
+            verified_dt = datetime.fromisoformat(raw_text[:-1] + "+00:00" if raw_text.endswith("Z") else raw_text)
+        except ValueError as exc:
+            raise InvalidTransitionError(f"program {case.program_key!r} verified_at invalid: {exc}") from exc
         if verified_dt.tzinfo is None:
-            verified_dt = verified_dt.replace(tzinfo=timezone.utc)
+            raise InvalidTransitionError(f"program {case.program_key!r} verified_at must carry a timezone")
         age = (now or utc_now()) - verified_dt
         if age < timedelta(0) or age > MAX_SCOPE_AGE:
             raise InvalidTransitionError(f"program {case.program_key!r} scope verification is stale ({age})")
 
-        if task.parent_id is not None:
+        expected_parent_role = LINEAGE_PARENTS.get(task.role)
+        if expected_parent_role is not None:
+            if task.parent_id is None:
+                raise InvalidTransitionError(f"{task.role.value} task {task_id!r} has no parent_id")
             parent = self.store.get_task(task.parent_id)
-            if parent is None or parent.status not in (TaskStatus.DONE, TaskStatus.ARCHIVED):
-                raise InvalidTransitionError(
-                    f"parent task {task.parent_id!r} is not complete"
-                )
+            if parent is None or parent.case_id != task.case_id or parent.role != expected_parent_role:
+                raise InvalidTransitionError(f"parent task {task.parent_id!r} invalid for {task.role.value}")
+            if parent.status not in (TaskStatus.DONE, TaskStatus.ARCHIVED):
+                raise InvalidTransitionError(f"parent task {task.parent_id!r} is not complete")
+        elif task.parent_id is not None:
+            raise InvalidTransitionError(f"scout task {task_id!r} cannot have a parent")
         return task
 
     def post_run_barrier(self, task_id: str, *, artifacts_valid: bool, reason: str = "") -> TaskRecord:

@@ -105,6 +105,29 @@ class Wave0StandaloneTests(unittest.TestCase):
         parser = cli.build_parser()
         self.assertEqual(parser.prog, "bounty-hunter")
 
+    def test_host_cwd_file_symlink_is_ignored_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="bwrap-cwd-sym-") as tmp:
+            root = Path(tmp).resolve()
+            secret = root / "host_secret.txt"
+            secret.write_text("/etc/passwd\n", encoding="utf-8")
+
+            class _FakeEnv(bwrap.StandaloneBaseEnvironment):
+                def _run_bash(self, cmd_string, *, login=False, timeout=120, stdin_data=None):
+                    raise NotImplementedError
+
+                def cleanup(self) -> None:
+                    return None
+
+            env = _FakeEnv(cwd="/workspace", timeout=10, persist_env=True)
+            env.host_tmp = root / "tmp"
+            env.host_tmp.mkdir()
+            cwd_link = env.host_tmp / f".bh_cwd.{env._session_token}"
+            cwd_link.symlink_to(secret)
+            env._run_bash = lambda *a, **kw: None  # type: ignore[assignment]
+            env._wait_for_process = lambda *a, **kw: {"returncode": 0, "output": ""}  # type: ignore[assignment]
+            env.execute("true")
+            self.assertEqual(env.cwd, "/workspace")
+
 
 if __name__ == "__main__":
     unittest.main()

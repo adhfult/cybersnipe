@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -632,9 +632,41 @@ class Store:
         case_id: str,
         finding_id: str,
         scope_hash: str,
+        now: Optional[datetime] = None,
+        max_age: timedelta = timedelta(hours=24),
     ) -> bool:
-        """Atomically mark a matching, unconsumed owner approval as consumed."""
+        """Atomically verify freshness (<= 24h, non-future) and consume an owner approval."""
+        current = now or utc_now()
+        if current.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
         with self.write_txn():
+            row = self.conn.execute(
+                """
+                SELECT approved_at
+                FROM approvals
+                WHERE approval_id = ?
+                  AND case_id = ?
+                  AND finding_id = ?
+                  AND approver = 'owner'
+                  AND action = 'submit-public-report'
+                  AND approved = 1
+                  AND consumed = 0
+                  AND scope_hash = ?
+                """,
+                (approval_id, case_id, finding_id, scope_hash),
+            ).fetchone()
+            if row is None or not row["approved_at"]:
+                return False
+            try:
+                raw_ts = str(row["approved_at"]).strip()
+                approved_dt = datetime.fromisoformat(raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts)
+            except ValueError:
+                return False
+            if approved_dt.tzinfo is None:
+                return False
+            age = current - approved_dt
+            if age < timedelta(0) or age > max_age:
+                return False
             cur = self.conn.execute(
                 """
                 UPDATE approvals
@@ -648,7 +680,7 @@ class Store:
                   AND consumed = 0
                   AND scope_hash = ?
                 """,
-                (_iso(utc_now()), approval_id, case_id, finding_id, scope_hash),
+                (_iso(current), approval_id, case_id, finding_id, scope_hash),
             )
             return cur.rowcount == 1
 

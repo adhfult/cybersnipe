@@ -86,6 +86,27 @@ class PayabilityTests(unittest.TestCase):
         self.assertTrue(verify_policy_quote(raw, "Rewards range from $250 to $5,000 USD"))
         self.assertFalse(verify_policy_quote(raw, "We pay $50,000 for any bug"))
         self.assertFalse(verify_policy_quote("No monetary bounties offered.", "No monetary bounties offered."))
+        # Program-wide disclaimer must NOT be bypassed by a positive payout phrase elsewhere in text
+        suspended = (
+            "We have temporarily suspended our paid bounty program. "
+            "Previously our bounty amounts were $100-$5000."
+        )
+        self.assertFalse(verify_policy_quote(suspended, "bounty amounts were $100-$5000"))
+        # Narrow scoped asset exclusion WITH positive payout still passes
+        scoped = (
+            "Note: Fizzy is not eligible for a bounty. "
+            "Bounty amounts range from $100 to $10,000."
+        )
+        self.assertTrue(verify_policy_quote(scoped, "Bounty amounts range from $100 to $10,000."))
+
+    def test_wildcard_only_or_unmatched_hint_fails_closed(self):
+        wildcard_only = [
+            {"asset_type": "WILDCARD", "asset_identifier": "*.acme.test", "eligible_for_bounty": True},
+        ]
+        v = screen_payability(self._record(assets=wildcard_only), hint="connectors", app_logic=True)
+        self.assertFalse(v.eligible)
+        v2 = screen_payability(self._record(assets=wildcard_only))
+        self.assertFalse(v2.eligible)
 
     def test_auditable_repos_and_ranking_helpers(self):
         repos = auditable_repos(["acme/bug-bounty-profiles", "acme/core-api", "acme/core-docs"])
