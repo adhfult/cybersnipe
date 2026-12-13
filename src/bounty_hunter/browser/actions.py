@@ -58,6 +58,7 @@ class BrowserJob:
     proxy_socket: Optional[Path | str] = None
     proxy_url: Optional[str] = None
     allow_loopback_http: bool = False
+    allowed_loopback_ports: tuple[int, ...] = ()
     timeout_seconds: float = 20.0
     sink_expression: str = ""
 
@@ -241,6 +242,29 @@ def _page_to_result(job: BrowserJob, page: EnginePageResult) -> BrowserJobResult
             error=f"human action required ({wall.reason}: {wall.marker})",
         )
 
+    denied_doc = next(
+        (d for d in page.decisions if not d.allowed and d.resource_type == "Document"),
+        None,
+    )
+    if denied_doc is not None and not page.error:
+        return BrowserJobResult(
+            ok=False,
+            action=job.action,
+            url=job.url,
+            final_url=page.final_url or job.url,
+            status=403,
+            raw_text=page.raw_text,
+            title=page.title,
+            blocker=BrowserBlocker(
+                kind="scope_denied",
+                reason=f"scope denied: {denied_doc.reason}",
+                url=job.url,
+            ),
+            audit_events=audit_events,
+            engine_used=page.engine_name,
+            error=f"scope denied: {denied_doc.reason}",
+        )
+
     if page.error:
         kind = "scope_denied" if "scope denied" in page.error.lower() or "blocked" in page.error.lower() else "engine_error"
         return BrowserJobResult(
@@ -338,6 +362,7 @@ async def run_browser_job(
         proxy_socket=job.proxy_socket,
         proxy_url=job.proxy_url,
         allow_loopback_http=job.allow_loopback_http,
+        allowed_loopback_ports=job.allowed_loopback_ports,
     )
     page = await chosen.fetch_page(
         job.url,
@@ -347,6 +372,7 @@ async def run_browser_job(
         directory_paths=job.directory_paths,
         audit_path=job.audit_path,
         allow_loopback_http=job.allow_loopback_http,
+        allowed_loopback_ports=job.allowed_loopback_ports,
         timeout=job.timeout_seconds,
         capture_screenshot=job.require_visual,
         evaluate_js=_action_eval_js(job),

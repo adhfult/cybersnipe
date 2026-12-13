@@ -9,6 +9,8 @@ import re
 import resource
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -55,6 +57,112 @@ CHROMIUM_MINIMAL_FLAGS: tuple[str, ...] = (
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _DEVTOOLS_WS_RE = re.compile(r"DevTools listening on (ws://127\.0\.0\.1:\d+/[^\s]+)")
+
+
+def validate_loopback_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
+    """Validate that *proxy_url* is an explicit loopback ``http://<loopback>:<port>`` URL."""
+    if proxy_url is None:
+        return None
+    if not isinstance(proxy_url, str) or not proxy_url.strip():
+        raise ValueError("proxy_url must be a non-empty loopback URL or None")
+    raw = proxy_url.strip()
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw):
+        raise ValueError(f"proxy_url contains invalid characters: {proxy_url!r}")
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"proxy_url must use http:// on a loopback host, got {proxy_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("proxy_url must not carry credentials")
+    if parsed.port is None or not (1 <= int(parsed.port) <= 65535):
+        raise ValueError(f"proxy_url must specify a valid port, got {proxy_url!r}")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError(f"proxy_url must be a bare host:port origin, got {proxy_url!r}")
+    return raw
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow HTTP 30x redirects automatically on loopback fetches."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"redirect blocked by scope boundary -> {newurl}",
+            headers,
+            fp,
+        )
+
+
+def _unix_proxy_fetch(
+    sock_path: Path,
+    url: str,
+    *,
+    headers: Optional[Mapping[str, str]] = None,
+    timeout: float = 15.0,
+) -> tuple[int, str]:
+    """Perform one HTTPS GET through an explicit AF_UNIX scope_proxy socket without touching os.environ."""
+    u = urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError(f"only absolute https URLs are supported via scope proxy: {url!r}")
+    port = u.port or 443
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+
+    lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {u.hostname}",
+        "Connection: close",
+        "User-Agent: bounty-scope-client/1",
+    ]
+    scope_client._append_headers(lines, dict(headers or {}))
+    request_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(sock_path))
+    except OSError as exc:
+        sock.close()
+        raise scope_client.ProxyUnavailable(f"cannot reach the scope proxy at {sock_path}: {exc}") from exc
+
+    try:
+        sock.sendall(f"CONNECT {u.hostname}:{port} HTTP/1.1\r\nHost: {u.hostname}\r\n\r\n".encode("ascii"))
+        code, _hdrs = scope_client._read_head(sock)
+        if code == 403:
+            raise scope_client.Denied(f"scope proxy denied {u.hostname}:{port}")
+        if code != 200:
+            raise scope_client.ProxyUnavailable(f"scope proxy returned {code} for {u.hostname}:{port}")
+
+        ctx = ssl.create_default_context()
+        tls = ctx.wrap_socket(sock, server_hostname=u.hostname)
+        try:
+            tls.sendall(request_bytes)
+            data = bytearray()
+            while True:
+                chunk = tls.recv(65536)
+                if not chunk:
+                    break
+                data.extend(chunk)
+        finally:
+            tls.close()
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    head, _, payload = bytes(data).partition(b"\r\n\r\n")
+    status, resp_headers = scope_client._read_head_bytes(head)
+    if "chunked" in resp_headers.get("transfer-encoding", "").lower():
+        payload = scope_client._dechunk(payload)
+    return int(status), payload.decode("utf-8", errors="replace")
 
 
 class EngineError(RuntimeError):
@@ -195,6 +303,7 @@ class BrowserEngine(ABC):
         directory_paths: Sequence[str] = ("/",),
         audit_path: Optional[Path | str] = None,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
@@ -212,7 +321,7 @@ class LightHttpEngine(BrowserEngine):
         proxy_url: Optional[str] = None,
     ) -> None:
         self.proxy_socket = Path(proxy_socket) if proxy_socket is not None else None
-        self.proxy_url = proxy_url
+        self.proxy_url = validate_loopback_proxy_url(proxy_url)
 
     @property
     def name(self) -> str:
@@ -231,33 +340,29 @@ class LightHttpEngine(BrowserEngine):
         headers: Optional[Mapping[str, str]] = None,
         timeout: float = 15.0,
     ) -> tuple[int, str]:
-        """Fetch *url* through ``scope_client`` (or loopback HTTP in test mode)."""
+        """Fetch *url* through ``scope_client`` (or no-redirect loopback HTTP in test mode)."""
         parsed = urlsplit(url)
         is_loopback = parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
-        if self.proxy_socket is not None or os.environ.get(scope_client.BOUNTY_SOCKET_ENV) or os.environ.get(scope_client.SOCKET_ENV):
-            if self.proxy_socket is not None:
-                prev = os.environ.get(scope_client.BOUNTY_SOCKET_ENV)
-                os.environ[scope_client.BOUNTY_SOCKET_ENV] = str(self.proxy_socket)
-                try:
-                    status, _hdrs, body = await asyncio.to_thread(
-                        scope_client.fetch, url, headers=dict(headers or {}), timeout=timeout
-                    )
-                finally:
-                    if prev is None:
-                        os.environ.pop(scope_client.BOUNTY_SOCKET_ENV, None)
-                    else:
-                        os.environ[scope_client.BOUNTY_SOCKET_ENV] = prev
-            else:
-                status, _hdrs, body = await asyncio.to_thread(
-                    scope_client.fetch, url, headers=dict(headers or {}), timeout=timeout
-                )
+        if self.proxy_socket is not None:
+            return await asyncio.to_thread(
+                _unix_proxy_fetch,
+                self.proxy_socket,
+                url,
+                headers=headers,
+                timeout=timeout,
+            )
+        if os.environ.get(scope_client.BOUNTY_SOCKET_ENV) or os.environ.get(scope_client.SOCKET_ENV):
+            status, _hdrs, body = await asyncio.to_thread(
+                scope_client.fetch, url, headers=dict(headers or {}), timeout=timeout
+            )
             return int(status), body.decode("utf-8", errors="replace")
 
         if is_loopback:
             def _do_loopback() -> tuple[int, str]:
+                opener = urllib.request.build_opener(_NoRedirectHandler())
                 req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    with opener.open(req, timeout=timeout) as resp:
                         return int(resp.status), resp.read().decode("utf-8", errors="replace")
                 except urllib.error.HTTPError as exc:
                     body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
@@ -279,6 +384,7 @@ class LightHttpEngine(BrowserEngine):
         directory_paths: Sequence[str] = ("/",),
         audit_path: Optional[Path | str] = None,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
@@ -293,6 +399,7 @@ class LightHttpEngine(BrowserEngine):
             audit_path=audit_path,
             block_images=True,
             allow_loopback_http=allow_loopback_http,
+            allowed_loopback_ports=allowed_loopback_ports,
         )
         decision = gate.evaluate(url=url, method="GET", resource_type="Document")
         gate._write_audit(decision)
@@ -347,6 +454,7 @@ class _CDPBrowserBase(BrowserEngine):
         audit_path: Optional[Path | str],
         block_images: bool,
         allow_loopback_http: bool,
+        allowed_loopback_ports: Sequence[int],
         timeout: float,
         capture_screenshot: bool,
         evaluate_js: Optional[str],
@@ -362,7 +470,20 @@ class _CDPBrowserBase(BrowserEngine):
             audit_path=audit_path,
             block_images=block_images,
             allow_loopback_http=allow_loopback_http,
+            allowed_loopback_ports=allowed_loopback_ports,
         )
+        initial_decision = interceptor.evaluate(url=url, method="GET", resource_type="Document")
+        if not initial_decision.allowed:
+            interceptor.decisions.append(initial_decision)
+            interceptor._write_audit(initial_decision)
+            return EnginePageResult(
+                url=url,
+                final_url=url,
+                status=403,
+                decisions=tuple(interceptor.decisions),
+                engine_name=self.name,
+                error=f"scope denied: {initial_decision.reason}",
+            )
         await interceptor.enable()
 
         doc_status = 0
@@ -393,6 +514,18 @@ class _CDPBrowserBase(BrowserEngine):
             await client.send("Page.enable", {}, session_id=session_id, timeout=timeout)
             await client.send("Network.enable", {}, session_id=session_id, timeout=timeout)
             nav_res = await client.send("Page.navigate", {"url": url}, session_id=session_id, timeout=timeout)
+            denied_docs = [
+                d for d in interceptor.decisions if not d.allowed and d.resource_type == "Document"
+            ]
+            if denied_docs:
+                return EnginePageResult(
+                    url=url,
+                    final_url=final_url,
+                    status=403,
+                    decisions=tuple(interceptor.decisions),
+                    engine_name=self.name,
+                    error=f"scope denied: {denied_docs[0].reason}",
+                )
             if nav_res.get("errorText"):
                 return EnginePageResult(
                     url=url,
@@ -408,6 +541,19 @@ class _CDPBrowserBase(BrowserEngine):
                 pass
             # Small settle window for inline fetch/XHR subresources to hit Fetch.requestPaused
             await asyncio.sleep(0.1)
+
+            denied_after = [
+                d for d in interceptor.decisions if not d.allowed and d.resource_type == "Document"
+            ]
+            if denied_after:
+                return EnginePageResult(
+                    url=url,
+                    final_url=final_url,
+                    status=403,
+                    decisions=tuple(interceptor.decisions),
+                    engine_name=self.name,
+                    error=f"scope denied: {denied_after[0].reason}",
+                )
 
             async def _eval(expr: str) -> Any:
                 res = await client.send(
@@ -476,16 +622,18 @@ class LightpandaEngine(_CDPBrowserBase):
         watchdog_ms: int = 30000,
         http_nav_delay_ms: int = 200,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         ca_cert: Optional[Path | str] = None,
     ) -> None:
         self.case_name = case_name
         self.state_dir = Path(state_dir) if state_dir is not None else None
         self._explicit_bin = lightpanda_bin
-        self.proxy_url = proxy_url
+        self.proxy_url = validate_loopback_proxy_url(proxy_url)
         self.v8_max_heap_mb = int(v8_max_heap_mb)
         self.watchdog_ms = int(watchdog_ms)
         self.http_nav_delay_ms = int(http_nav_delay_ms)
         self.allow_loopback_http = bool(allow_loopback_http)
+        self.allowed_loopback_ports = tuple(int(p) for p in allowed_loopback_ports)
         self.ca_cert = Path(ca_cert) if ca_cert is not None else None
         self.cdp_socket: Optional[Path] = None
         self._temp_state: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -527,6 +675,10 @@ class LightpandaEngine(_CDPBrowserBase):
     async def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None and self._client is not None:
             return
+        if not self.proxy_url and not self.allow_loopback_http:
+            raise EngineUnavailableError(
+                "LightpandaEngine requires a validated loopback proxy_url (Layer 1 scope_proxy)"
+            )
         if self.state_dir is None:
             self._temp_state = tempfile.TemporaryDirectory(prefix="lp-cdp-")
             state = Path(self._temp_state.name)
@@ -620,10 +772,21 @@ class LightpandaEngine(_CDPBrowserBase):
         directory_paths: Sequence[str] = ("/",),
         audit_path: Optional[Path | str] = None,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
     ) -> EnginePageResult:
+        eff_loopback = allow_loopback_http or self.allow_loopback_http
+        if not self.proxy_url and not (eff_loopback and _is_loopback_url(url)):
+            return EnginePageResult(
+                url=url,
+                final_url=url,
+                status=403,
+                engine_name=self.name,
+                error="scope denied: proxy_url (loopback scope proxy relay) is required for non-loopback navigation",
+            )
+        eff_ports = tuple(allowed_loopback_ports) or self.allowed_loopback_ports
         try:
             await self.start()
             assert self._client is not None
@@ -636,7 +799,8 @@ class LightpandaEngine(_CDPBrowserBase):
                 directory_paths=directory_paths,
                 audit_path=audit_path,
                 block_images=not capture_screenshot,
-                allow_loopback_http=allow_loopback_http or self.allow_loopback_http,
+                allow_loopback_http=eff_loopback,
+                allowed_loopback_ports=eff_ports,
                 timeout=timeout,
                 capture_screenshot=capture_screenshot,
                 evaluate_js=evaluate_js,
@@ -659,6 +823,8 @@ class ChromiumEngine(_CDPBrowserBase):
         proxy_url: Optional[str] = None,
         use_systemd_scope: bool = True,
         memory_max_bytes: int = CHROMIUM_MEMORY_MAX_BYTES,
+        allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
     ) -> None:
         if not (require_visual or require_chromium_parser):
             raise ValueError(
@@ -667,9 +833,11 @@ class ChromiumEngine(_CDPBrowserBase):
         self.require_visual = bool(require_visual)
         self.require_chromium_parser = bool(require_chromium_parser)
         self._explicit_bin = chromium_bin
-        self.proxy_url = proxy_url
+        self.proxy_url = validate_loopback_proxy_url(proxy_url)
         self.use_systemd_scope = bool(use_systemd_scope)
         self.memory_max_bytes = int(memory_max_bytes)
+        self.allow_loopback_http = bool(allow_loopback_http)
+        self.allowed_loopback_ports = tuple(int(p) for p in allowed_loopback_ports)
         self._profile_dir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._client: Optional[CDPClient] = None
@@ -728,6 +896,10 @@ class ChromiumEngine(_CDPBrowserBase):
     async def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None and self._client is not None:
             return
+        if not self.proxy_url and not self.allow_loopback_http:
+            raise EngineUnavailableError(
+                "ChromiumEngine requires a validated loopback proxy_url (Layer 1 scope_proxy)"
+            )
         self._profile_dir = tempfile.TemporaryDirectory(prefix="bh-chromium-")
         profile = Path(self._profile_dir.name)
         inner_argv = self.build_launch_argv(profile)
@@ -808,10 +980,21 @@ class ChromiumEngine(_CDPBrowserBase):
         directory_paths: Sequence[str] = ("/",),
         audit_path: Optional[Path | str] = None,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
     ) -> EnginePageResult:
+        eff_loopback = allow_loopback_http or self.allow_loopback_http
+        if not self.proxy_url and not (eff_loopback and _is_loopback_url(url)):
+            return EnginePageResult(
+                url=url,
+                final_url=url,
+                status=403,
+                engine_name=self.name,
+                error="scope denied: proxy_url (loopback scope proxy relay) is required for non-loopback navigation",
+            )
+        eff_ports = tuple(allowed_loopback_ports) or self.allowed_loopback_ports
         async with self.semaphore:
             try:
                 await self.start()
@@ -825,7 +1008,8 @@ class ChromiumEngine(_CDPBrowserBase):
                     directory_paths=directory_paths,
                     audit_path=audit_path,
                     block_images=not (self.require_visual or capture_screenshot),
-                    allow_loopback_http=allow_loopback_http,
+                    allow_loopback_http=eff_loopback,
+                    allowed_loopback_ports=eff_ports,
                     timeout=timeout,
                     capture_screenshot=capture_screenshot or self.require_visual,
                     evaluate_js=evaluate_js,
@@ -844,19 +1028,24 @@ def select_engine(
     proxy_socket: Optional[Path | str] = None,
     proxy_url: Optional[str] = None,
     allow_loopback_http: bool = False,
+    allowed_loopback_ports: Sequence[int] = (),
 ) -> BrowserEngine:
     """Select the lightest compliant ``BrowserEngine`` for a job."""
+    validated_proxy = validate_loopback_proxy_url(proxy_url)
     if require_visual or require_chromium_parser:
         return ChromiumEngine(
             require_visual=require_visual,
             require_chromium_parser=require_chromium_parser,
-            proxy_url=proxy_url,
+            proxy_url=validated_proxy,
+            allow_loopback_http=allow_loopback_http,
+            allowed_loopback_ports=allowed_loopback_ports,
         )
     if zero_js:
-        return LightHttpEngine(proxy_socket=proxy_socket, proxy_url=proxy_url)
+        return LightHttpEngine(proxy_socket=proxy_socket, proxy_url=validated_proxy)
     return LightpandaEngine(
         case_name=case_name,
         state_dir=state_dir,
-        proxy_url=proxy_url,
+        proxy_url=validated_proxy,
         allow_loopback_http=allow_loopback_http,
+        allowed_loopback_ports=allowed_loopback_ports,
     )

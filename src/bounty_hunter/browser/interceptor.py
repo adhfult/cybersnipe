@@ -124,9 +124,9 @@ def _is_tracker_host(host: str) -> bool:
 
 
 def _sanitize_header_pair(name: str, value: str) -> tuple[str, str]:
-    if not name or any(ch in name for ch in ":\r\n\x00 ") or len(name) > 128:
+    if not name or any(ch in name for ch in ":\r\n\x00 ") or len(name) > 64:
         raise ValueError(f"invalid header name: {name!r}")
-    if any(ch in value for ch in "\r\n\x00") or len(value) > 4096:
+    if any(ch in value for ch in "\r\n\x00") or len(value) > 256:
         raise ValueError(f"invalid header value for {name!r}")
     return name, value
 
@@ -146,6 +146,7 @@ class CDPScopeInterceptor:
         audit_path: Optional[Path | str] = None,
         block_images: bool = True,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         now: Optional[datetime] = None,
     ) -> None:
         self.client = client
@@ -157,6 +158,7 @@ class CDPScopeInterceptor:
         self.audit_path = Path(audit_path) if audit_path is not None else None
         self.block_images = bool(block_images)
         self.allow_loopback_http = bool(allow_loopback_http)
+        self.allowed_loopback_ports = frozenset(int(p) for p in allowed_loopback_ports)
         self._now = now
         self._audit_lock = threading.Lock()
         self.decisions: list[InterceptDecision] = []
@@ -257,6 +259,10 @@ class CDPScopeInterceptor:
             and parsed.scheme == "http"
             and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
         ):
+            if parsed.port is not None and parsed.port not in self.allowed_loopback_ports:
+                raise ValueError(
+                    f"loopback port {parsed.port} is not in allowed_loopback_ports"
+                )
             path = parsed.path or "/"
             rebuilt = f"https://{parsed.hostname.lower()}{path}"
             if parsed.query:
@@ -306,14 +312,15 @@ class CDPScopeInterceptor:
                 resource_type=rtype,
                 reason="URL credentials or fragment disallowed",
             )
-        if parsed.port is not None and not is_loopback:
-            return InterceptDecision(
-                allowed=False,
-                url=url,
-                method=method,
-                resource_type=rtype,
-                reason="explicit port disallowed",
-            )
+        if parsed.port is not None:
+            if not is_loopback or parsed.port not in self.allowed_loopback_ports:
+                return InterceptDecision(
+                    allowed=False,
+                    url=url,
+                    method=method,
+                    resource_type=rtype,
+                    reason=f"port {parsed.port} is not permitted",
+                )
         if not any(scope_guard.matches(host, pat) for pat in self.directory_hosts):
             return InterceptDecision(
                 allowed=False,
@@ -365,8 +372,8 @@ class CDPScopeInterceptor:
                 resource_type=rtype,
                 reason="missing scope (fail closed)",
             )
-        auth_url = self._normalize_url_for_scope_guard(url, parsed)
         try:
+            auth_url = self._normalize_url_for_scope_guard(url, parsed)
             scope_guard.authorize(
                 self.scope,
                 auth_url,
@@ -397,8 +404,13 @@ class CDPScopeInterceptor:
             in_scope = self.scope.get("in_scope") or []
             if any(scope_guard.matches(host, entry) for entry in in_scope):
                 for k, v in req_headers.items():
-                    if isinstance(k, str) and isinstance(v, str) and k.strip():
-                        injected.append(k.strip())
+                    if not isinstance(k, str) or not isinstance(v, str):
+                        continue
+                    try:
+                        clean_k, _clean_v = _sanitize_header_pair(k.strip(), v)
+                    except ValueError:
+                        continue
+                    injected.append(clean_k)
 
         return InterceptDecision(
             allowed=True,

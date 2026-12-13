@@ -1144,5 +1144,187 @@ ext.close()
                 up.server_close()
 
 
+class TestFailClosedHardeningRegressions(unittest.TestCase):
+    def test_cdp_navigation_pre_evaluates_and_blocks_unintercepted_schemes_and_denied_docs(self) -> None:
+        from bounty_hunter.browser.actions import BrowserJob, _page_to_result, run_browser_job
+        from bounty_hunter.browser.cdp import CDPClient
+        from bounty_hunter.browser.engine import EnginePageResult, LightpandaEngine
+        from bounty_hunter.browser.interceptor import InterceptDecision
+
+        scope = _active_scope()
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "cdp.sock"
+            srv = _MockCDPServer(unix_path=sock_path).start()
+            try:
+                async def _run() -> None:
+                    engine = LightpandaEngine(proxy_url="http://127.0.0.1:8888")
+                    async with await CDPClient.connect_unix(sock_path) as client:
+                        for bad_url in (
+                            "file:///etc/passwd",
+                            "data:text/html,<script>alert(1)</script>",
+                            "about:blank",
+                            "https://evil.attacker.test/steal",
+                        ):
+                            res = await engine._run_cdp_navigation(
+                                client,
+                                bad_url,
+                                mode="inspect_and_draft",
+                                scope=scope,
+                                directory_hosts=(),
+                                directory_paths=("/",),
+                                audit_path=None,
+                                block_images=True,
+                                allow_loopback_http=False,
+                                allowed_loopback_ports=(),
+                                timeout=5.0,
+                                capture_screenshot=False,
+                                evaluate_js=None,
+                            )
+                            self.assertEqual(res.status, 403)
+                            self.assertIn("scope denied:", res.error)
+                        self.assertFalse(any(c.get("method") == "Page.navigate" for c in srv.commands))
+
+                asyncio.run(_run())
+            finally:
+                srv.stop()
+
+        # Defense in depth: _page_to_result must also fail closed if a top-level Document was denied
+        denied_page = EnginePageResult(
+            url="https://app.acme.test/api/v1",
+            status=200,
+            decisions=(
+                InterceptDecision(
+                    allowed=False,
+                    url="https://app.acme.test/api/v1",
+                    method="GET",
+                    resource_type="Document",
+                    reason="redirected to excluded path",
+                ),
+            ),
+            engine_name="lightpanda",
+            error="",
+        )
+        job_res = _page_to_result(
+            BrowserJob(action="extract_policy", url="https://app.acme.test/api/v1", scope=scope),
+            denied_page,
+        )
+        self.assertFalse(job_res.ok)
+        self.assertIsNotNone(job_res.blocker)
+        self.assertEqual(job_res.blocker.kind, "scope_denied")
+
+    def test_engines_and_observer_require_validated_loopback_proxy_url(self) -> None:
+        from bounty_hunter.browser.engine import ChromiumEngine, LightpandaEngine
+        from bounty_hunter.browser.worker import LightpandaPageObserver
+
+        scope = _active_scope()
+        for bad_proxy in (
+            "",
+            "http://evil.example:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/path",
+        ):
+            with self.assertRaises(ValueError, msg=f"accepted bad proxy_url {bad_proxy!r}"):
+                LightpandaEngine(proxy_url=bad_proxy)
+            with self.assertRaises(ValueError, msg=f"accepted bad proxy_url {bad_proxy!r}"):
+                ChromiumEngine(require_visual=True, proxy_url=bad_proxy)
+            with self.assertRaises(ValueError, msg=f"accepted bad proxy_url {bad_proxy!r}"):
+                LightpandaPageObserver(proxy_url=bad_proxy)
+
+        # Missing proxy_url for non-loopback targets must fail closed BEFORE spawning
+        lp = LightpandaEngine(proxy_url=None)
+        lp_res = asyncio.run(lp.fetch_page("https://app.acme.test/api/v1", scope=scope))
+        self.assertEqual(lp_res.status, 403)
+        self.assertIn("proxy_url", lp_res.error)
+
+        ch = ChromiumEngine(require_visual=True, proxy_url=None)
+        ch_res = asyncio.run(ch.fetch_page("https://app.acme.test/api/v1", scope=scope))
+        self.assertEqual(ch_res.status, 403)
+        self.assertIn("proxy_url", ch_res.error)
+
+        obs = LightpandaPageObserver(directory_hosts=("hackerone.com",), proxy_url=None)
+        obs_res = obs.observe("https://hackerone.com/acme", platform_id="hackerone", handle="acme")
+        self.assertIn("proxy_url", obs_res.error)
+
+    def test_lighthttp_blocks_loopback_redirects_and_avoids_env_mutation(self) -> None:
+        from bounty_hunter.browser.engine import LightHttpEngine
+        from bounty_hunter.security import scope_client
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", "https://evil.attacker.test/leak")
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"REDIRECT")
+
+            def log_message(self, *args) -> None:
+                return None
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            eng = LightHttpEngine()
+            status, body = asyncio.run(eng.fetch_html(f"http://127.0.0.1:{port}/start"))
+            self.assertEqual(status, 302)
+            self.assertEqual(body, "REDIRECT")
+
+            # Passing proxy_socket must NOT mutate process-global os.environ
+            prev_env = os.environ.get(scope_client.BOUNTY_SOCKET_ENV)
+            os.environ[scope_client.BOUNTY_SOCKET_ENV] = "/tmp/sentinel-should-not-change.sock"
+            try:
+                eng_sock = LightHttpEngine(proxy_socket="/tmp/nonexistent-test.sock")
+                with self.assertRaises(scope_client.ProxyUnavailable):
+                    asyncio.run(eng_sock.fetch_html("https://app.acme.test/api/v1"))
+                self.assertEqual(
+                    os.environ.get(scope_client.BOUNTY_SOCKET_ENV),
+                    "/tmp/sentinel-should-not-change.sock",
+                )
+            finally:
+                if prev_env is None:
+                    os.environ.pop(scope_client.BOUNTY_SOCKET_ENV, None)
+                else:
+                    os.environ[scope_client.BOUNTY_SOCKET_ENV] = prev_env
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_interceptor_loopback_port_allowlist_and_header_sanitization(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient
+        from bounty_hunter.browser.interceptor import CDPScopeInterceptor
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "cdp.sock"
+            srv = _MockCDPServer(unix_path=sock_path).start()
+            try:
+                async def _go() -> None:
+                    async with await CDPClient.connect_unix(sock_path) as client:
+                        # 1. Loopback port not in allowed_loopback_ports must be denied
+                        scout_ic = CDPScopeInterceptor(
+                            client,
+                            directory_hosts=("localhost",),
+                            mode="scout",
+                            allow_loopback_http=True,
+                            allowed_loopback_ports=(8111,),
+                        )
+                        d_bad_port = scout_ic.evaluate(url="http://localhost:9222/json", method="GET")
+                        self.assertFalse(d_bad_port.allowed)
+                        d_ok_port = scout_ic.evaluate(url="http://localhost:8111/policy", method="GET")
+                        self.assertTrue(d_ok_port.allowed)
+
+                        # 2. Invalid required_headers value (e.g. NUL byte) must NOT be reported in headers_injected
+                        bad_hdr_scope = _active_scope(required_headers={"X-Good": "val", "X-Nul": "a\x00b"})
+                        ic = CDPScopeInterceptor(client, scope=bad_hdr_scope, mode="inspect_and_draft")
+                        d_hdr = ic.evaluate(url="https://app.acme.test/api/v1", method="GET")
+                        self.assertTrue(d_hdr.allowed)
+                        self.assertEqual(d_hdr.headers_injected, ("X-Good",))
+
+                asyncio.run(_go())
+            finally:
+                srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

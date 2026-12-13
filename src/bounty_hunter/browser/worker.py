@@ -12,7 +12,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 from bounty_hunter.browser.actions import BrowserJob, BrowserJobResult, run_browser_job
-from bounty_hunter.browser.engine import BrowserEngine
+from bounty_hunter.browser.engine import BrowserEngine, validate_loopback_proxy_url
 from bounty_hunter.core.payability import max_payout, verify_policy_quote
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
@@ -158,6 +158,7 @@ class LightpandaPageObserver:
         proxy_url: Optional[str] = None,
         audit_path: Optional[Path | str] = None,
         allow_loopback_http: bool = False,
+        allowed_loopback_ports: Sequence[int] = (),
         job_runner: Optional[JobRunner] = None,
     ) -> None:
         self.worker = BrowserWorker(router=router, engine=engine, job_runner=job_runner)
@@ -165,9 +166,11 @@ class LightpandaPageObserver:
         self.case_name = case_name
         self.state_dir = state_dir
         self.proxy_socket = proxy_socket
-        self.proxy_url = proxy_url
+        self.proxy_url = validate_loopback_proxy_url(proxy_url)
         self.audit_path = audit_path
         self.allow_loopback_http = bool(allow_loopback_http)
+        self.allowed_loopback_ports = tuple(int(p) for p in allowed_loopback_ports)
+        self._has_custom_runner = job_runner is not None or engine is not None
 
     async def observe_async(
         self,
@@ -181,6 +184,12 @@ class LightpandaPageObserver:
             host = (urlsplit(url).hostname or "").lower()
             hosts = (host,) if host else ()
 
+        if not self._has_custom_runner and not self.proxy_url and not self.allow_loopback_http:
+            return ObservedPage(
+                url=url,
+                error="scope_denied: LightpandaPageObserver requires a validated loopback proxy_url",
+            )
+
         job = BrowserJob(
             action="extract_policy",
             url=url,
@@ -192,6 +201,7 @@ class LightpandaPageObserver:
             proxy_url=self.proxy_url,
             audit_path=self.audit_path,
             allow_loopback_http=self.allow_loopback_http,
+            allowed_loopback_ports=self.allowed_loopback_ports,
         )
         res = await self.worker.run_job(job)
         if res.blocker is not None:
