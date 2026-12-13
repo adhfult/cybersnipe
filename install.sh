@@ -97,8 +97,8 @@ if [ "$APPLY" = 1 ]; then
 
   if [ "$(realpath "$REPO")" != "$(realpath "$WS")" ]; then
     echo "DO:    copy pipeline code into $WS"
-    cp "$REPO"/*.py "$REPO"/*.md "$REPO"/*.sh "$WS"/ 2>/dev/null || true
-    for dir in scripts tests sandbox_backend ops; do
+    cp "$REPO"/*.py "$REPO"/*.md "$REPO"/*.sh "$REPO"/pyproject.toml "$WS"/ 2>/dev/null || true
+    for dir in src config adapters scripts tests sandbox_backend ops; do
       [ -d "$REPO/$dir" ] && { rm -rf "$WS/$dir"; cp -r "$REPO/$dir" "$WS/$dir"; }
     done
     chmod +x "$WS"/*.sh 2>/dev/null || true

@@ -1,43 +1,56 @@
-# Architecture & Commissioning Guide
+# Architecture & Commissioning Guide (v3)
 
-## Components
+## Overview
 
-1. **Scheduler & Coordinator (`profiles/crew`)**
-   - Runs 9 lightweight `--no-agent` cron scripts (no LLM cost for polling/bookkeeping):
-     - `bounty_scout_tick.py` (`0 * * * *`): creates idempotent hourly Scout cards (`bounty-scout:YYYY-MM-DDTHH`), reaps stale infra blocks, relays lead settlements, and invokes `dispatch_with_scopes.py`.
-     - `bounty_progress_watch.py` (`*/5 * * * *`): enforces the live-surface gate, drains triage (`scripts/triage_sweep.py`), and emits deduplicated structured submission-blocker alerts using Hermes's cron delivery ledger (`executions.db`).
-     - `provision_scopes.py` (`*/2 * * * *`): keeps per-case scope files and proxies ready for running/ready research cards.
-     - `bounty_hourly_review.py` (`5 * * * *`): checks completed research packets for independent review promotion.
-     - `bounty_phone_status.py` (`30 * * * *`): generates concise plain-language progress digests.
-     - `finding_alert.py` (`*/30 * * * *`): silent watchdog that prints one line only when a new `finding/finding.json` appears.
-     - `miner_tick.py` (`15 6,18 * * *`): mines advisories for fix-bypass leads.
-     - `exposure_tick.py` (`40 */4 * * *`): rotating subdomain exposure check across eligible wildcards.
-     - `discovery_pass.py` (`20 6,18 * * *`): periodic program catalog refresh (paused by default).
+`bounty-hunter` (`src/bounty_hunter/`) is a portable, fail-closed, multi-platform bug-bounty research engine designed to run standalone on stock Python >= 3.11 (`NativeHarness` + SQLite WAL + `bwrap` + `Lightpanda`) while maintaining full compatibility with Hermes Agent profiles (`HermesHarness`, `adapters/hermes_plugin/`, `sandbox_backend/`, `scripts/`).
 
-2. **Worker Isolation (`sandbox_backend/__init__.py`)**
-   - Registered as Hermes terminal backend `bwrap_sandbox` on all five worker profiles (`bounty`, `bounty-scout`, `bounty-researcher`, `bounty-reviewer`, `bounty-submitter`).
-   - Uses `--unshare-all` (without `--share-net`), `--clearenv`, `--cap-drop ALL`, `--disable-userns`, and `--new-session`.
-   - Binds only `/usr` (ro), usr-merge symlinks, a minimal `/etc` allowlist (ld.so + public CA roots), the card's durable host case dir at `/workspace`, and the scope proxy socket dir at `/run/scope-proxy`.
-   - Runs a live in-sandbox preflight before returning control to the agent, raising `SandboxIsolationError` if any network route, non-loopback interface, or protected host path is visible.
+---
 
-3. **Network Enforcement (`scripts/scope_proxy.py` + `scripts/scope_client.py`)**
-   - Host-side HTTP/HTTPS proxy listening on a `0600` Unix domain socket (`proxy.sock`).
-   - Enforces `scope_guard.authorize` on every request (no automatic redirect following), restricts `CONNECT` to ports `80`/`443`, enforces per-host pacing (`RateLimiter`), and logs every decision to `audit.jsonl`.
-   - Two baseline systemd user services:
-     - `hermes-scope-proxy.service`: Scout read-only directory mode (`hackerone.com`, `github.com`, `api.github.com`, `raw.githubusercontent.com`).
-     - `hermes-researcher-proxy.service`: Researcher source-only + build-time package registry mode (`--registry`).
-   - `dispatch_with_scopes.py` + `scripts/researcher_proxies.py` also spawn dedicated per-case proxies when multiple research cases run concurrently, preventing cross-program scope overlap.
+## Subsystem Map
 
-4. **Optional Model Shim (`ops/bin/opencode_go_shim.py`)**
-   - Localhost-only (`127.0.0.1:18787`) HTTP forwarder that injects a persistent `x-opencode-session` header when routing Hermes through `opencode-go`. Not needed if you use another Hermes provider directly.
+### 1. Core Orchestration & Safety State (`src/bounty_hunter/core/`)
+- `models.py`: Canonical dataclasses and enums (`ProgramSummary`, `ProgramDetail`, `ScopeAsset`, `PayabilityVerdict`, `CaseRecord`, `TaskRecord`, `TaskStatus`, `Role`, `Hypothesis`, `StrategyBranch`, `FindingRecord`, `ReviewRecord`, `ApprovalRecord`, `WatchdogEvent`, `BudgetTier`, `CostEntry`, `NotificationEvent`).
+- `store.py`: SQLite WAL store enforcing `PRAGMA foreign_keys=ON` and `PRAGMA database_list` dedicated-file binding (`verify_binding`). Stores `programs`, `scope_assets`, `scope_diffs`, `cases`, `tasks`, `task_edges`, `task_events`, `checklists`, `approvals`, `cost_ledger`, and `notifications_outbox`.
+- `state_machine.py`: Atomic CAS transitions (`pending -> queued -> provisioning -> ready -> running -> validating -> done|triage|needs_pivot|blocked|failed -> archived`), strict `scout -> researcher -> reviewer -> submitter` lineage enforcement, `synthetic-` inactivity refusal, `pre_dispatch_barrier` / `post_run_barrier`, and `recover_dead_workers()`.
+- `payability.py`: Platform-neutral cash-paying, policy-disclaimer, scoped-exclusion (`Elastic` pattern), SLSA vs app-logic, and `accepted_payout_currencies` (`USD`, `EUR`, `GBP`, `USDC`, `USDT`) screening, plus `verify_policy_quote()` for Layer-3 quote verification.
+- `checklist.py`: `checklist.json` source of truth with deterministic `ledger.md` rendering, legacy `ledger.md` importer, and context-pruned `pivot_branch()`.
+- `budget_scaler.py`: Mechanical evidence-gated time/turn progression (`TIER_0` 7m -> `TIER_1` +15m -> `TIER_2` +35m -> `TIER_3` +30m).
+- `watchdog.py`: 3-Layer Watchdog:
+  1. Action-loop fingerprint detector (`warn@2`, `kill@3`).
+  2. Mechanical stagnation & wall-clock monitor (`max_idle_turns=6`).
+  3. Typed error matrix (`TRANSIENT` capped backoff up to 3; `PERMANENT_POLICY` / `PERMANENT_ENV` = 0 retries).
+- `orchestrator.py`: Async event-driven work-stealing loop with `< 1s` next-lead wakeup on `NO FINDING` settlement and `/proc/meminfo` dynamic concurrency governor.
+- `notifications.py`: Receipt-acked `inflight` outbox (`delivered` receipts only) and strict canonical submission URL verification.
 
-## Commissioning Checklist (for a new machine)
+### 2. Security Boundary & Contract Plane (`src/bounty_hunter/security/`)
+- `scope_guard.py`: Fail-closed v2 scope validation (`platform:handle`, `ends_at`, 24h `MAX_SCOPE_AGE`, exact HTTPS origins + path prefixes + `excluded_paths`, `RateLimiter`, `source_hosts` for GitHub/GitLab/Codeberg/Bitbucket, `scope_hash`).
+- `scope_proxy.py` & `scope_client.py`: `0600` per-case AF_UNIX proxy with `_relay_body_once` anti-smuggling framing, dynamic multi-platform `directory_hosts`, `registry_guard.py` mode, pinned-repo prefix locks, host-side safe-harbor & auth header injection, and dependency-free in-sandbox `LoopbackRelay`.
+- `proxy_manager.py`: Exclusive single-socket-per-directory lifecycle and `<= 96`-byte AF_UNIX SHA-1 path shortening for both `proxy.sock` and `cdp.sock`.
+- `active_grant.py`: Two-tier `AUTHORIZATION.json` ceiling + expiring per-program grants (`<platform>__<handle>.json`), narrowing-only HTTP methods, `CONNECT` disallowed.
+- `fix_guard.py`: Mechanical `fix.patch` + `fix-test/` before/after verification (`unfixed` fails, `patched` passes) + multi-language fixability scoring across Python, Node, Go, Ruby, Rust, Solidity/Foundry, PHP, and Java.
+- `contracts.py`: Unified gates for `verify_scout_handoff`, `check_cash`, `check_pipeline`, `check_review` (distinct model family), `check_second_opinion` (`>= 2` distinct non-reviewer families), and `submit_gate` (`scope_hash`-bound single-use owner approval).
+- `board_store.py`: Standalone Hermes-schema-compatible SQLite board store used automatically when Hermes `kanban_db` is not installed.
 
-Run these in order before unpausing cron or creating `state/scout_dispatch.enabled`:
+### 3. Sandboxes & Multi-Harness Layer (`src/bounty_hunter/sandboxes/`, `src/bounty_hunter/harnesses/`)
+- `sandboxes/bwrap.py`: Standalone Bubblewrap engine with zero Hermes imports (`--unshare-all`, `--unshare-user`, `--disable-userns`, `--die-with-parent`, `--new-session`, `--cap-drop ALL`, `--clearenv`, `PYTHONSAFEPATH=1`, optional `/sandbox/helpers:ro`, netns-identity preflight).
+- `sandboxes/profiles.py`, `workspace.py`, `container.py`: Task profiles (`scout_ro`, `source_<lang>`, `web3_foundry`, `browser_lp`, `reviewer_ro` with `/workspace/case:ro` + `/workspace/review:rw`, `submitter_ro`), arch-aware toolchain paths, atomic case workspace staging, and optional rootless Podman/Docker `ContainerSandbox`.
+- `harnesses/`: `NativeHarness` (default), `MCPServer` (pure-stdlib JSON-RPC 2.0 confinement boundary), `HermesHarness`, `OpenCodeHarness`, `ACPHarness`, and `GenericCLIHarness`, all wired to live `Watchdog` & `BudgetScaler` telemetry.
+
+### 4. Multi-Platform Adapters, LLM Router, Discovery & Browser
+- `platforms/`: `PlatformAdapter` ABC, 8 concrete adapters (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `huntr`, `immunefi`, `hackenproof`, `direct_vendor`), community mirror parsers + Day-0 `compute_scope_diffs`, async `DuplicateSearchService` (platform + GHSA + GitHub + OSV.dev), and `ProgramRegistry`.
+- `llm/`: `LLMRouter` (`llama.cpp` `llama-server` first-class, generic OpenAI-compat, Anthropic, Gemini, optional LiteLLM), `CostTracker`, per-`(provider, model)` `CircuitBreaker`, `exclude_families`, and fail-closed `parallel_second_opinion`.
+- `intel/`, `tools/sdk/`, `discovery/`: Passive intel feeds, optional typed CLI SDKs (`AstGrepSDK` explicitly checking `ast-grep --version` and rejecting `/usr/bin/sg` `newgrp`, `FoundrySDK` local-fork-only, proxy-gated active SDKs with `NucleiSDK` safe allowlist), Day-0 sniper, diff-enriched fix-bypass miner, AST/secret sweeper, JS/Wayback miner, exposure scanner, and `LeadQueue`.
+- `browser/`: Pure-stdlib RFC 6455 AF_UNIX/TCP `CDPClient`, `CDPScopeInterceptor` (`Fetch.requestPaused`), `LightpandaEngine` (`1.0.3` primary), `LightHttpEngine`, RAM-capped `ChromiumEngine`, and `BrowserWorker` / `LightpandaPageObserver`.
+- `roles/` & `cli.py`: All 9 pipeline roles (`ScoutRole` -> `SubmitterRole`) + `PipelineRunner` + `bounty-hunter` CLI (`doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`).
+
+---
+
+## Commissioning Checklist (for a New Machine)
+
+Run these offline checks before enabling live dispatch (`state/scout_dispatch.enabled`) or starting systemd timers:
 1. Confirm `bwrap --ro-bind / / --unshare-net true` exits `0`.
-2. Run `./install.sh --apply` and `./sync_profiles.sh`.
-3. Run the offline unit test suite with Hermes's venv Python:
-   `"$PY" -m unittest discover -s tests -p 'test_*.py'`.
-4. Run `scripts/verify_sandbox_isolation.py` and `scripts/verify_scope_proxy_e2e.py` to confirm zero host credential exposure and 403 refusal on out-of-scope hosts/ports.
-5. Verify provider authentication (`hermes auth status`) on each profile.
-6. Confirm alert delivery targets (`hermes -p crew cron list`) before resuming jobs.
+2. Run `PYTHONPATH=src python3 -m bounty_hunter.cli doctor` and resolve any missing core tools or directory permissions (`0700` on proxy runtime dirs).
+3. Copy `config/*.example.yaml` to `config/*.yaml` and configure your local `llama.cpp` server or API provider key env vars (never commit keys).
+4. Run `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'` and verify 0 failures / 0 errors.
+5. Run `python3 -m py_compile *.py scripts/*.py sandbox_backend/*.py ops/bin/*.py adapters/hermes_plugin/*.py tests/*.py src/bounty_hunter/*.py src/bounty_hunter/*/*.py src/bounty_hunter/*/*/*.py`.
+6. If using Hermes profiles, run `./install.sh --apply` and `./sync_profiles.sh`, then verify with `scripts/verify_sandbox_isolation.py` and `scripts/verify_scope_proxy_e2e.py`.

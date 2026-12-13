@@ -1,193 +1,98 @@
-# Hermes Bug Bounty Hunter
+# Multi-Platform, Harness-Agnostic Bug Bounty Pipeline (v3)
 
-A fail-closed, multi-agent bug-bounty research pipeline built on [Hermes Agent](https://hermes-agent.nousresearch.com), Bubblewrap (`bwrap`) sandboxing, a scope-enforcing Unix-socket egress proxy, and a durable SQLite Kanban board (`bug-bounty`).
+A fail-closed, multi-platform, yield-optimized bug-bounty research engine built in clean Python (`src/bounty_hunter/`), with Bubblewrap (`bwrap`) sandboxing, a `0600` Unix-socket scope proxy, SQLite WAL state orchestration, Lightpanda CDP dual-layer browser enforcement, and first-class Hermes Agent compatibility.
 
-> **Safety first:** This pipeline is strictly for **authorized, cash-paying bug bounty programs**. By default, it runs **source-only** with live dispatch **off**, all cron jobs **paused**, and zero direct network access inside worker sandboxes. Report submission is **never autonomous** — every public report requires independent review plus explicit per-report owner approval.
+> **Safety first:** This pipeline is strictly for **authorized, cash-paying bug bounty programs**. By default, it runs **source-only** with live dispatch **off**, all timers/cron jobs **paused**, and zero direct network access inside worker sandboxes. Report submission is **never autonomous** — every public report requires verified cash eligibility, `fix_guard` verification (when patched), independent review, `>= 2`-family second opinion, and fresh, unconsumed, `scope_hash`-bound per-report owner approval. CAPTCHA/login/2FA walls always fail closed with `submission_only_human_action` and are never bypassed.
 
-> **New here?** Follow the step-by-step **[Complete Setup Guide (docs/SETUP.md)](docs/SETUP.md)** — covers Ubuntu Linux, Windows PowerShell + WSL2, and Native Windows PowerShell from scratch, plus provider setup and troubleshooting.
-
----
-
-## How it works
-
-```
-  bounty-scout  ──(link)──▶  bounty / bounty-researcher  ──(link)──▶  bounty-reviewer  ──▶  owner approval
-  (public H1 dir             (hypothesis-led source                   (independent          (manual submit
-   & policy only)             review & local PoCs)                     verification)         only)
-```
-
-- **6 isolated Hermes profiles** (`profiles/`):
-  - `crew`: coordinator profile running 9 no-agent cron jobs (scouting, scope provisioning, triage sweep, progress watcher, alerts).
-  - `bounty-scout`: public HackerOne directory and official policy research only (never contacts target assets).
-  - `bounty` & `bounty-researcher`: sandboxed research workers (`bwrap_sandbox` terminal backend, empty network namespace).
-  - `bounty-reviewer`: independent verification profile (self-review is refused by `handoff_guard.py`).
-  - `bounty-submitter`: packet validation and owner-gated submission checklist (never submits autonomously).
-- **Hard network boundary (`sandbox_backend/` + `scripts/scope_proxy.py`):**
-  - Workers run inside Bubblewrap with `--unshare-all` (no `--share-net`), `--clearenv`, `--cap-drop ALL`, and `--disable-userns`.
-  - The only way out is a host-side Unix socket (`/run/scope-proxy/proxy.sock`) enforced by `scripts/scope_proxy.py`, which checks every host, path prefix, port (`80`/`443` only), rate limit (`<= 1 req/s` default), and 24-hour scope freshness window.
-- **Mechanical contract guards (`scripts/`):**
-  - `scope_guard.py`: fail-closed scope, redirect-chain, and rate-limit enforcement.
-  - `handoff_guard.py`: board binding (`bug-bounty` only), exact lineage, cash-paying gate, and owner approval gate.
-  - `pipeline_guard.py`: finding packet, evidence hygiene, duplicate check, and independent review gate.
-
-See [PIPELINE.md](PIPELINE.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full contract.
+> **Hermes / Legacy Setup Guide:** [docs/SETUP.md](docs/SETUP.md) covers Ubuntu Linux, WSL2, and Windows installation with Hermes profiles (`profiles/`, `install.sh`, `sync_profiles.sh`).
 
 ---
 
-## Quick Start (Ubuntu Linux)
+## Core Architecture (v3)
+
+```text
+  Multi-Platform Sync (8 adapters, 3-layer free waterfall)
+        │
+        ▼
+  Pre-LLM Discovery (L1 Day-0 Diffs, L2 Fix-Bypass + Caller Context, L3 AST/Semgrep/Secrets/Slither, L4 JS/Wayback, L5 Active Grants)
+        │
+        ▼
+  SQLite WAL Orchestrator (< 1s zero-idle dispatch, /proc/meminfo RAM governor, Tier 0→1→2→3 evidence-scaled budgets, 3-Layer Watchdog)
+        │
+        ▼
+  Fixer (fix_guard before/after proof) → ReportWriter (OSV/GHSA/platform dup check) → Reviewer (ro case, distinct family) → 2nd Opinion (>=2 distinct families) → Owner Approval Gate
+```
+
+### Key Capabilities
+- **8 Platform Adapters (`src/bounty_hunter/platforms/`):**
+  - `hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `huntr` (AI/ML OSV & MFV), `immunefi` (local Foundry/Anvil fork only, zero live tx), `hackenproof`, and declarative `direct_vendor` (`config/direct_programs/*.yaml`).
+  - **Free 3-layer acquisition waterfall:** (1) free public JSON/GraphQL/researcher PATs, (2) free community mirrors (`bounty-targets-data` / Immunefi JSON) for catalog diffing only (never sole cash authorization), (3) `LightpandaPageObserver` fallback with `payability.verify_policy_quote()` anti-hallucination verification against raw rendered text.
+  - Canonical `platform:handle` program keys and cross-platform deduplication routing shared repos/origins to the highest-paying verified cash program.
+- **Provider-Agnostic Model Routing (`src/bounty_hunter/llm/`):**
+  - Configured via `config/routing.yaml` (`config/routing.example.yaml`).
+  - **Zero Ollama lock-in:** treats local `llama.cpp` (`llama-server` `/v1` + `/health`, `$0.00` cost tracking) as the primary local example, alongside OpenAI-compatible APIs (OpenRouter, DeepSeek, Qwen, OpenCode Go native `x-opencode-session`, vLLM, LM Studio), direct `AnthropicProvider`, `GeminiProvider`, and optional `LiteLLMProvider` (`[litellm]` extra).
+  - Flexible per-role model assignment, per-`(provider, model)` circuit breakers, hard stage/case/daily USD & token caps, and strict cross-family exclusion (`reviewer.family != researcher.family`; `second_opinion` requires `>= 2` distinct non-reviewer families).
+- **Open & Hermes-Compatible Harnesses (`src/bounty_hunter/harnesses/`):**
+  - `NativeHarness` (default standalone async tool loop over `LLMRouter` + `bwrap` + live 3-Layer Watchdog + context-pruned branch pivoting), `HermesHarness` + `adapters/hermes_plugin/`, `OpenCodeHarness`, `ACPHarness` (T3 Code & ACP), and `GenericCLIHarness` (Goose/Aider/custom CLIs) confined inside our pure-stdlib `MCPServer`.
+- **Dynamic Evidence-Scaled Budgets & 3-Layer Watchdog (`src/bounty_hunter/core/`):**
+  - Tier 0 quick screen (`420s` / 12 turns) expands mechanically only on verified evidence: Tier 1 (`+900s` on reachable sink + hypothesis), Tier 2 (`+2100s` on executable PoC signal), Tier 3 (`+1800s` on reliable PoC + completed duplicate check + cash eligibility).
+  - Layer 1 rolling action-loop detector (`warn@2`, `kill@3`), Layer 2 mechanical stagnation monitor (`max_idle_turns=6`), Layer 3 typed error matrix (0 retries on permanent policy/env denials), plus concise context-pruned pivoting via `checklist.json` -> `ledger.md`.
+- **Browser Plane (`src/bounty_hunter/browser/`):**
+  - Pure-stdlib RFC 6455 async CDP client over `AF_UNIX` and `127.0.0.1` TCP.
+  - `LightpandaEngine` (`1.0.3` `--unix-socket` primary), `LightHttpEngine` (zero-JS fast path), and on-demand RAM-capped `ChromiumEngine` (`Semaphore(1)`, `MemoryMax=650M`, immediate kill on exit).
+  - Dual-layer scope enforcement: host `scope_proxy` (`0600` AF_UNIX) + CDP `Fetch.requestPaused` header/method/prefix/tracker enforcement + `inspect_and_draft` default.
+- **Unified CLI (`bounty-hunter`) & Portable Ops (`ops/systemd/`):**
+  - `doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`.
+  - Portable systemd user units in `ops/systemd/` (`bounty-hunter.service`, `bounty-hunter-sync.service`, `bounty-hunter-sync.timer`), disabled/paused by default.
+
+---
+
+## Quick Start (Linux / WSL2, Stock Python >= 3.11)
 
 ### 1. Prerequisites
-Install system packages and [Hermes Agent](https://hermes-agent.nousresearch.com):
-
 ```bash
-sudo apt update && sudo apt install -y bubblewrap git curl python3
-```
-
-**Recommended (dedicated service user for isolation):**
-Create a separate `hermes` user so autonomous workers have OS-level separation from your personal files:
-```bash
-sudo useradd -r -m -d /var/lib/hermes -s /bin/bash hermes
-sudo loginctl enable-linger hermes
-```
-*(You can also run under your regular Linux user; all scripts default to `$HOME/bounty-workspace` and `$HOME/.hermes`.)*
-
-### 2. Ubuntu 24.04+ AppArmor fix for Bubblewrap (`bwrap`)
-Ubuntu 24.04 restricts unprivileged user namespaces by default, which blocks `bwrap --unshare-net`. Test it as the user who will run Hermes:
-```bash
+sudo apt update && sudo apt install -y bubblewrap git curl python3 ripgrep
+# Verify unprivileged network namespace support (see docs/SETUP.md for Ubuntu 24.04 AppArmor profile)
 bwrap --ro-bind / / --unshare-net true
 ```
-If you get `Operation not permitted`, add an AppArmor profile for `bwrap`:
-```bash
-sudo tee /etc/apparmor.d/bwrap <<'EOF'
-abi <abi/4.0>,
-include <tunables/global>
 
-profile bwrap /usr/bin/bwrap flags=(unconfined) {
-  userns,
-  include if exists <local/bwrap>
-}
-EOF
-sudo systemctl reload apparmor
-```
-Re-run `bwrap --ro-bind / / --unshare-net true` to confirm it exits `0`.
-
-### 3. Install the pipeline (dry-run first)
+### 2. Install & Run `doctor`
 ```bash
-git clone <your-repo-url> ~/bounty-workspace   # or unzip the downloaded archive here
+git clone <your-repo-url> ~/bounty-workspace
 cd ~/bounty-workspace
+
+# Optional editable install (extras: [litellm], [browser], [hermes], [dev])
+python3 -m pip install -e ".[dev]"
+
+# Or run directly from source with stock Python 3.12+
+PYTHONPATH=src python3 -m bounty_hunter.cli doctor
+```
+
+Copy the example configs you want to customize:
+```bash
+cp config/pipeline.example.yaml config/pipeline.yaml
+cp config/routing.example.yaml config/routing.yaml
+cp config/platforms.example.yaml config/platforms.yaml
+cp config/harnesses.example.yaml config/harnesses.yaml
+cp config/sandboxes.example.yaml config/sandboxes.yaml
+```
+
+### 3. Run the Full Offline Test Suite (Zero Hermes Venv Required)
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m py_compile *.py scripts/*.py sandbox_backend/*.py ops/bin/*.py adapters/hermes_plugin/*.py tests/*.py src/bounty_hunter/*.py src/bounty_hunter/*/*.py src/bounty_hunter/*/*/*.py
+```
+
+### 4. Legacy Hermes Profile Sync (Optional)
+If running with Hermes Agent profiles (`install.sh --apply`), keep worker plugins and `crew` cron scripts synchronized after edits:
+```bash
 chmod +x install.sh sync_profiles.sh export_bundle.sh
-
-# Preview everything first (changes nothing)
-./install.sh
-
-# Apply installation (cron jobs are created PAUSED and live dispatch stays OFF)
-./install.sh --apply
-```
-
-### 4. Configure your AI model provider
-The profile templates default to `opencode-go` (`deepseek-v4.1-flash`) with `openai-codex` fallback, but you can switch them to **any** Hermes-supported provider (e.g., Anthropic, OpenAI Codex, Mistral, Alibaba, or Google AI Ultra):
-
-```bash
-# Authenticate with your chosen provider(s)
-hermes auth status
-
-# Optional: switch models per profile
-for p in crew bounty bounty-scout bounty-researcher bounty-reviewer bounty-submitter; do
-  hermes -p "$p" model
-done
-```
-*(If you use `opencode-go`, `install.sh` also installs the local `opencode-go-shim.service` on `127.0.0.1:18787` that adds the required `x-opencode-session` header.)*
-
-### 5. Start the proxies & verify offline tests before going live
-```bash
-# Start the two scope-enforcing proxies
-systemctl --user enable --now hermes-scope-proxy.service hermes-researcher-proxy.service
-# Optional (only if using opencode-go):
-# systemctl --user enable --now opencode-go-shim.service
-
-# Run the offline test suite using Hermes's Python venv
-PY=$(find "${HERMES_ROOT:-$HOME/.hermes}/installs" -maxdepth 4 -path '*/venv/bin/python3' | head -n 1)
-cd ~/bounty-workspace
-"$PY" -m unittest discover -s tests -p 'test_*.py'
-
-# End-to-end Bubblewrap + scope-proxy proof (offline loopback test)
-"$PY" scripts/verify_scope_proxy_e2e.py
-```
-
-### 6. Start the host Hermes gateway & resume cron jobs
-Modern Hermes runs **one multiplexed host gateway** (from the default profile) that serves `crew` and all `bounty*` profiles:
-```bash
-hermes gateway install
-hermes gateway status
-hermes -p crew cron list
-
-# Resume the core jobs once tests pass and auth works
-hermes -p crew cron resume bounty-scope-provision
-hermes -p crew cron resume bounty-progress-watch
-hermes -p crew cron resume bounty-scout-hourly
-hermes -p crew cron resume bounty-hourly-review
-hermes -p crew cron resume bounty-finding-alert
-```
-Live card dispatch stays **disabled** (`--initial-status blocked`) until you explicitly enable it:
-```bash
-printf 'enabled\n' > ~/bounty-workspace/state/scout_dispatch.enabled
-```
-
----
-
-## Windows PowerShell (Two Options)
-
-Hermes Agent supports both **WSL2** and **Native Windows PowerShell**, so this repo includes PowerShell installers for both — with an important security distinction:
-
-| Mode | Script | Network & FS Isolation | Best For |
-|---|---|---|---|
-| **Option A: PowerShell → WSL2 (Recommended)** | `.\windows\Install-Windows.ps1` + `.\windows\Bounty-WSL.ps1` | **Full Bubblewrap (`bwrap --unshare-all`) + Unix-socket `scope_proxy`** | Autonomous hunting on Windows with full safety boundaries intact |
-| **Option B: Native Windows PowerShell** | `.\windows\Install-NativeWindows.ps1` | **None (`terminal.backend: local`)** — `bwrap` and Unix-socket bind-mounts are Linux-kernel-only | Source-only review, offline guards/tests, and supervised runs without WSL2 |
-
-### Option A: Windows PowerShell + WSL2 Ubuntu (Recommended)
-1. Install WSL2 Ubuntu (once, in Administrator PowerShell) and reboot if prompted:
-   ```powershell
-   wsl --install -d Ubuntu-24.04
-   ```
-2. Inside WSL Ubuntu, install `bubblewrap` and Hermes Agent (`curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`) and enable systemd in `/etc/wsl.conf` (`[boot]` + `systemd=true`, then `wsl --shutdown`).
-3. From **Windows PowerShell** inside the unzipped repo folder:
-   ```powershell
-   # Preview first (changes nothing)
-   .\windows\Install-Windows.ps1
-
-   # Copy onto WSL Linux ext4 (never runs from /mnt/c), normalize line endings, and install
-   .\windows\Install-Windows.ps1 -Apply
-   ```
-4. Control everything day-to-day right from **Windows PowerShell**:
-   ```powershell
-   .\windows\Bounty-WSL.ps1 -Action Start     # start scope proxies + crew gateway
-   .\windows\Bounty-WSL.ps1 -Action Test      # run offline test suite inside WSL
-   .\windows\Bounty-WSL.ps1 -Action Status    # check proxies, gateway & board stats
-   .\windows\Bounty-WSL.ps1 -Action Cron      # list crew cron jobs
-   .\windows\Bounty-WSL.ps1 -Action Stop      # stop gateway & proxies
-   ```
-   *(WSL2 note: Windows sleeps pause WSL2; for 24/7 unattended automation, set `vmIdleTimeout=-1` in `%UserProfile%\.wslconfig` or run on an always-on Ubuntu machine / Raspberry Pi.)*
-
-### Option B: Native Windows PowerShell + Native Windows Hermes (Source-Only, Unsandboxed)
-If you want to run directly with native Windows Hermes (installed via `iex (irm https://hermes-agent.nousresearch.com/install.ps1)`) without WSL2:
-```powershell
-# Preview first (changes nothing)
-.\windows\Install-NativeWindows.ps1
-
-# Install profiles (with terminal.backend: local), crew scripts, bug-bounty board, and paused cron jobs
-.\windows\Install-NativeWindows.ps1 -Apply
-```
-> **Warning:** Native Windows cannot enforce Linux Bubblewrap (`bwrap`) network namespaces or Unix-socket scope proxies. Keep native Windows runs strictly **source-only and supervised**, and use Option A (WSL2) or Ubuntu Linux for unattended autonomous runs.
-
----
-
-## Keeping profiles in sync after code edits
-
-Whenever you modify any Python script or `sandbox_backend/__init__.py`, run:
-```bash
 ./sync_profiles.sh
 ```
-This copies the flat `bwrap-sandbox` plugin into all 5 worker profiles and syncs all workspace + `scripts/*.py` modules into `profiles/crew/scripts/` so cron never hits `ModuleNotFoundError`.
+Live card dispatch stays disabled until explicitly opted in:
+```bash
+printf 'enabled\n' > "${BOUNTY_WORKSPACE:-$HOME/bounty-workspace}/state/scout_dispatch.enabled"
+```
 
 ---
 
@@ -195,19 +100,24 @@ This copies the flat `bwrap-sandbox` plugin into all 5 worker profiles and syncs
 
 | Path | Purpose |
 |---|---|
-| `install.sh` | Portable dry-run/apply installer for Ubuntu & WSL2 |
-| `sync_profiles.sh` | Syncs `sandbox_backend/` and all cron scripts into Hermes profiles |
-| `export_bundle.sh` | Packages a clean, secret-free tarball (excludes cases/toolchains/secrets) |
-| `bounty_scout_tick.py` | Hourly no-agent Scout scheduler & stale-block reaper |
-| `bounty_progress_watch.py` | 5-minute watcher (structured blockers, live-surface gate, triage sweep) |
-| `dispatch_with_scopes.py` | Per-case scope provisioning, proxy orchestration & Kanban dispatch |
-| `bounty_hourly_review.py` | Hourly review-stage promotion check |
-| `sandbox_backend/` | Hermes Bubblewrap (`bwrap_sandbox`) terminal plugin (single source of truth) |
-| `scripts/` | Scope guard, scope proxy, handoff guard, pipeline guard, triage & e2e verifiers |
-| `profiles/` | Clean role configs, `SOUL.md`, and custom bug-bounty skills (no secrets) |
-| `ops/` | Systemd user unit templates, proxy launcher scripts, baseline scopes, OpenCode shim |
-| `windows/` | PowerShell installers & controller (`Install-Windows.ps1`, `Bounty-WSL.ps1`, `Install-NativeWindows.ps1`) |
-| `tests/` | Offline unit test suite (`700+` tests, isolated throwaway Kanban homes) |
-| `PIPELINE.md` | Normative Scout → Researcher → Reviewer → Owner-gated Submission contract |
-| `docs/SETUP.md` | Complete zero-to-running setup guide (Ubuntu, Windows PowerShell + WSL2, Native Windows) |
-| `docs/ARCHITECTURE.md` | Component map, threat model, and commissioning checklist |
+| `pyproject.toml` | Core `bounty-hunter` package (`src/` layout, extras `[litellm, browser, hermes, dev]`, `bounty-hunter` CLI) |
+| `config/` | Portable example YAML configs (`pipeline`, `routing`, `platforms`, `harnesses`, `sandboxes`, `direct_programs/`) |
+| `src/bounty_hunter/core/` | Models, SQLite WAL store (`PRAGMA database_list` bound), atomic FSM, payability, checklist, budget scaler, 3-layer watchdog, orchestrator, receipt-acked outbox |
+| `src/bounty_hunter/security/` | Scope guard v2, `scope_proxy`, `scope_client`, `registry_guard`, `active_grant`, `fix_guard`, `contracts`, `proxy_manager`, `board_store` |
+| `src/bounty_hunter/llm/` | Normalized types, `LLMRouter` (circuit breakers, family exclusion, `>=2`-family 2nd opinion), `CostTracker`, `llama.cpp`/OpenAI-compat, Anthropic, Gemini, LiteLLM |
+| `src/bounty_hunter/platforms/` | 8 platform adapters, community mirrors, Day-0 diffs, async OSV/GHSA/platform duplicate search, `ProgramRegistry` |
+| `src/bounty_hunter/intel/` | Passive intel (`osv`, `nvd_epss`, `crtsh`, `wayback`, `github_gitlab`, `sourcify_defillama`, optional BYOK enrichers) |
+| `src/bounty_hunter/tools/sdk/` | Optional typed CLI SDKs (`ast-grep` rejecting `/usr/bin/sg`, `semgrep`, `ripgrep`, `gitleaks`, `slither`, local `foundry`, `js_endpoints`, proxy-gated `httpx`/`katana`/`nuclei`/`ffuf`) |
+| `src/bounty_hunter/discovery/` | Day-0 sniper, diff-enriched fix-bypass miner, AST & credential-leak sweeper, historical JS miner, exposure scanner, `LeadQueue` |
+| `src/bounty_hunter/browser/` | Pure-stdlib RFC 6455 CDP client, `CDPScopeInterceptor`, `LightpandaEngine`, `LightHttpEngine`, RAM-capped `ChromiumEngine`, `BrowserWorker` |
+| `src/bounty_hunter/sandboxes/` | Standalone `bwrap.py` (`PYTHONSAFEPATH=1`, `/sandbox/helpers:ro`), task profiles (`reviewer_ro` RO/RW split), `WorkspaceManager`, `ContainerSandbox` |
+| `src/bounty_hunter/harnesses/` | `NativeHarness`, `MCPServer`, `HermesHarness`, `OpenCodeHarness`, `ACPHarness`, `GenericCLIHarness` |
+| `src/bounty_hunter/roles/` | All 9 pipeline roles, `PipelineRunner`, and neutral Markdown role prompts (`roles/prompts/`) |
+| `src/bounty_hunter/cli.py` | Unified CLI (`doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`) |
+| `adapters/hermes_plugin/` | Thin Hermes `bwrap-sandbox` plugin wrapper delegating to `bounty_hunter.sandboxes.bwrap` |
+| `sandbox_backend/` & `scripts/` | Legacy Hermes compatibility shims and cron/guard utilities |
+| `ops/systemd/` | Portable systemd user units (`%h`, `BOUNTY_WORKSPACE`, safe-by-default) |
+| `tests/` | Full offline unit, contract, mock-HTTP, and real `bwrap` + `lightpanda` E2E test suites |
+| `PIPELINE.md` | Normative multi-platform pipeline safety & evidence contract |
+| `docs/ARCHITECTURE.md` | Detailed v3 component map, security invariants, and commissioning checklist |
+| `docs/SETUP.md` | Step-by-step Hermes & WSL2/Windows installer walkthrough |
