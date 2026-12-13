@@ -1,0 +1,127 @@
+"""Async event-driven work-stealing orchestrator with /proc/meminfo RAM governor."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Awaitable, Callable, Optional
+
+from bounty_hunter.core.models import TaskRecord, TaskStatus
+from bounty_hunter.core.state_machine import StateMachine
+from bounty_hunter.core.store import Store
+
+TaskRunner = Callable[[TaskRecord], Awaitable[TaskStatus]]
+
+
+def parse_meminfo_available_mb(text: str) -> Optional[int]:
+    """Parse ``MemAvailable`` (or fallback ``MemFree``) in MiB from ``/proc/meminfo`` text."""
+    avail_kb: Optional[int] = None
+    free_kb: Optional[int] = None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                avail_kb = int(parts[1])
+                break
+        elif line.startswith("MemFree:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                free_kb = int(parts[1])
+    chosen = avail_kb if avail_kb is not None else free_kb
+    return chosen // 1024 if chosen is not None else None
+
+
+def read_available_ram_mb(meminfo_path: Path = Path("/proc/meminfo")) -> Optional[int]:
+    try:
+        return parse_meminfo_available_mb(meminfo_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+
+
+class Orchestrator:
+    """Zero-idle async work-stealing dispatcher backed by SQLite WAL."""
+
+    def __init__(
+        self,
+        store: Store,
+        fsm: StateMachine,
+        *,
+        runner: Optional[TaskRunner] = None,
+        max_workers: int = 4,
+        min_free_ram_mb_per_worker: int = 768,
+    ) -> None:
+        self.store = store
+        self.fsm = fsm
+        self.runner = runner
+        self.max_workers = max(1, int(max_workers))
+        self.min_free_ram_mb_per_worker = max(128, int(min_free_ram_mb_per_worker))
+        self._wakeup = asyncio.Event()
+        self._active: set[asyncio.Task[None]] = set()
+
+    def notify(self) -> None:
+        """Wake the dispatch loop immediately when a lead is queued or settles."""
+        self._wakeup.set()
+
+    def effective_concurrency(self, *, available_mb: Optional[int] = None) -> int:
+        avail = available_mb if available_mb is not None else read_available_ram_mb()
+        if avail is None:
+            return self.max_workers
+        by_ram = max(1, avail // self.min_free_ram_mb_per_worker)
+        return min(self.max_workers, by_ram)
+
+    def _next_dispatchable_tasks(self, limit: int) -> list[TaskRecord]:
+        if limit <= 0:
+            return []
+        queued = self.store.list_tasks(status=TaskStatus.QUEUED)
+        picked: list[TaskRecord] = []
+        for task in queued:
+            if len(picked) >= limit:
+                break
+            try:
+                self.fsm.pre_dispatch_barrier(task.task_id)
+            except Exception:  # noqa: BLE001 — park ineligible queued tasks in blocked/skip
+                continue
+            picked.append(task)
+        return picked
+
+    async def _execute_one(self, task: TaskRecord) -> None:
+        try:
+            self.fsm.transition(task.task_id, TaskStatus.PROVISIONING)
+            self.fsm.transition(task.task_id, TaskStatus.READY)
+            running_task = self.fsm.transition(task.task_id, TaskStatus.RUNNING)
+            try:
+                if self.runner is None:
+                    outcome = TaskStatus.DONE
+                else:
+                    outcome = await self.runner(running_task)
+            except Exception as exc:  # noqa: BLE001 — fail closed and transition running -> failed
+                self.fsm.transition(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    last_error=f"{type(exc).__name__}: {exc}",
+                )
+                return
+            if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE, TaskStatus.NEEDS_PIVOT, TaskStatus.BLOCKED, TaskStatus.FAILED):
+                if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE):
+                    self.fsm.transition(task.task_id, TaskStatus.VALIDATING)
+                self.fsm.transition(task.task_id, outcome)
+        finally:
+            self.notify()
+
+    async def run_until_empty(self) -> None:
+        """Drain all currently queued dispatchable leads with zero-idle wakeup."""
+        while True:
+            self._wakeup.clear()
+            capacity = self.effective_concurrency() - len(self._active)
+            batch = self._next_dispatchable_tasks(capacity)
+            for task in batch:
+                coro = self._execute_one(task)
+                t = asyncio.create_task(coro)
+                self._active.add(t)
+                t.add_done_callback(self._active.discard)
+                t.add_done_callback(lambda _fut: self.notify())
+            if not self._active:
+                if not self._next_dispatchable_tasks(1):
+                    break
+                continue
+            await self._wakeup.wait()
