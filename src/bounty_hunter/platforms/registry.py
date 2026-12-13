@@ -112,6 +112,8 @@ class ProgramRegistry:
         self.verdicts[key] = evaluated
 
         for asset in detail.assets:
+            if asset.bounty_eligible is not True:
+                continue
             if asset.asset_type in ("source", "contract"):
                 slug = normalize_repo_slug(asset.identifier)
                 if slug:

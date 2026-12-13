@@ -6,17 +6,20 @@ import re
 from typing import Any, Optional
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import max_payout, policy_disclaims_cash
+from bounty_hunter.core.payability import max_payout
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
     PlatformError,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
+    evaluate_live_cash_status,
     infer_live_surface,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 
 _HUNTR_REPORT_URL_RE = re.compile(r"^https://huntr\.com/bounties/([0-9a-f-]{36})\Z")
@@ -116,9 +119,7 @@ class HuntrAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle)
 
         raw: Optional[dict[str, Any]] = None
         try:
@@ -149,13 +150,17 @@ class HuntrAdapter(PlatformAdapter):
         state = str(raw.get("status") or "open").lower()
         currency = str(raw.get("currency") or "USD").strip().upper()
         max_amt = int(raw.get("max_bounty") or raw.get("max_payout") or 0) or max_payout({"policy": policy_text})
-        resolved = int(raw.get("resolved_report_count") or 1)
-        cash_ok = (
-            offers
-            and state in ("open", "active")
-            and resolved > 0
-            and policy_disclaims_cash(policy_text) is None
-            and currency in self.accepted_payout_currencies
+        resolved = coerce_resolved_count(raw, "resolved_report_count", "resolvedCount", default=1)
+        cash_ok, cash_verified, evidence = evaluate_live_cash_status(
+            platform=self.platform_id,
+            handle=clean_handle,
+            submission_state=state,
+            offers_bounties=offers,
+            payout_currency=currency,
+            resolved_report_count=resolved,
+            max_payout_amount=max_amt,
+            policy_text=policy_text,
+            accepted_currencies=self.accepted_payout_currencies,
         )
         assets = self._build_assets(clean_handle, raw, eligible=cash_ok)
         now = utc_now()
@@ -164,7 +169,7 @@ class HuntrAdapter(PlatformAdapter):
             handle=clean_handle,
             submission_state=state,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             assets=assets,
@@ -187,13 +192,13 @@ class HuntrAdapter(PlatformAdapter):
         return ProgramDetail(
             summary=summary,
             policy_text=policy_text,
-            policy_evidence=policy_text[:280],
+            policy_evidence=evidence,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             assets=assets,
-            verified_at=now,
+            verified_at=now if cash_verified else None,
             scope_hash=scope_hash,
         )
 

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Optional
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, max_payout, policy_disclaims_cash
+from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, max_payout
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
@@ -16,10 +16,13 @@ from bounty_hunter.platforms.base import (
     PlatformIdentity,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
+    evaluate_live_cash_status,
     infer_live_surface,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 from bounty_hunter.platforms.mirrors import BOUNTY_TARGETS_MIRROR_URLS, parse_bounty_targets_mirror
 
@@ -41,13 +44,13 @@ _CATALOG_QUERY = (
     "eligible_for_bounty max_severity archived_at instruction } } } } } }"
 )
 _TEAM_QUERY_WITH_INST = (
-    '{ team(handle: "%s") { handle name state submission_state offers_bounties '
+    "{ team(handle: %s) { handle name state submission_state offers_bounties "
     "resolved_report_count policy structured_scopes(archived: false, first: 200) { "
     "edges { node { asset_type asset_identifier eligible_for_bounty max_severity "
     "archived_at instruction } } } } }"
 )
 _TEAM_QUERY_NO_INST = (
-    '{ team(handle: "%s") { handle name state submission_state offers_bounties '
+    "{ team(handle: %s) { handle name state submission_state offers_bounties "
     "resolved_report_count structured_scopes(archived: false, first: 200) { "
     "edges { node { asset_type asset_identifier eligible_for_bounty max_severity } } } } }"
 )
@@ -180,16 +183,14 @@ class HackerOneAdapter(PlatformAdapter):
             return []
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
-        safe_handle = clean_handle.replace('"', '\\"')
+        clean_handle = validate_handle(handle)
+        encoded_handle = json.dumps(clean_handle)
         team: Optional[dict[str, Any]] = None
         try:
             try:
-                data = self._gql(_TEAM_QUERY_WITH_INST % safe_handle)
+                data = self._gql(_TEAM_QUERY_WITH_INST % encoded_handle)
             except PlatformError:
-                data = self._gql(_TEAM_QUERY_NO_INST % safe_handle)
+                data = self._gql(_TEAM_QUERY_NO_INST % encoded_handle)
             team = data.get("team")
         except PlatformError:
             team = None
@@ -240,17 +241,20 @@ class HackerOneAdapter(PlatformAdapter):
         offers = merged.get("offers_bounties") is True
         state = str(merged.get("submission_state") or "open").lower()
         rejecting = bool(merged.get("rejecting_submissions"))
-        resolved = int(merged.get("resolved_report_count") or 0)
+        resolved = coerce_resolved_count(merged, "resolved_report_count", default=0)
         currency = str(merged.get("payout_currency") or "USD").upper()
         max_amt = int(merged.get("max_payout") or 0) or max_payout({"policy": policy_text})
-        disclaimed = policy_disclaims_cash(policy_text)
-        cash_ok = (
-            offers
-            and state in ("open", "active")
-            and not rejecting
-            and resolved > 0
-            and disclaimed is None
-            and currency in self.accepted_payout_currencies
+        cash_ok, cash_verified, evidence = evaluate_live_cash_status(
+            platform=self.platform_id,
+            handle=clean_handle,
+            submission_state=state,
+            offers_bounties=offers,
+            payout_currency=currency,
+            resolved_report_count=resolved,
+            max_payout_amount=max_amt,
+            policy_text=policy_text,
+            accepted_currencies=self.accepted_payout_currencies,
+            rejecting_submissions=rejecting,
         )
         req_headers = self.required_headers()
         now = utc_now()
@@ -259,7 +263,7 @@ class HackerOneAdapter(PlatformAdapter):
             handle=clean_handle,
             submission_state=state,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies,
             assets=assets,
@@ -283,14 +287,14 @@ class HackerOneAdapter(PlatformAdapter):
         return ProgramDetail(
             summary=summary,
             policy_text=policy_text,
-            policy_evidence=policy_text[:280],
+            policy_evidence=evidence,
             cash_paying=cash_ok,
-            cash_bounty_verified=True,
+            cash_bounty_verified=cash_verified,
             allow_active_testing=False,
             accepted_payout_currencies=self.accepted_payout_currencies or DEFAULT_ACCEPTED_CURRENCIES,
             required_headers=req_headers,
             assets=assets,
-            verified_at=now,
+            verified_at=now if cash_verified else None,
             scope_hash=scope_hash,
         )
 
@@ -314,11 +318,12 @@ class HackerOneAdapter(PlatformAdapter):
             for t in (re.split(r"\s+AND\s+", raw) if " AND " in f" {raw} " else raw.split())
             if t.strip()
         ]
-        parts = ([f"team_handle:{handle}"] if handle else []) + tokens
-        query_string = " AND ".join(parts).replace('"', '\\"')
+        clean_handle = validate_handle(handle) if handle else ""
+        parts = ([f"team_handle:{clean_handle}"] if clean_handle else []) + tokens
+        query_string = json.dumps(" AND ".join(parts))
         bounded = max(1, min(int(limit), 50))
         gql_query = (
-            '{ search(index: CompleteHacktivityReportIndex, query_string: "%s", first: %d) { '
+            "{ search(index: CompleteHacktivityReportIndex, query_string: %s, first: %d) { "
             "total_count nodes { ... on HacktivityDocument { report { title url } "
             "team { handle } severity_rating total_awarded_amount cwe } } } }"
         ) % (query_string, bounded)

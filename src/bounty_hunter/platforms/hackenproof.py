@@ -13,6 +13,7 @@ from bounty_hunter.platforms.base import (
     PlatformSubmissionSchema,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 from bounty_hunter.platforms.mirrors import BOUNTY_TARGETS_MIRROR_URLS, MirrorProgram, parse_bounty_targets_mirror
 
@@ -47,9 +48,7 @@ class HackenProofAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle)
 
         mirror_entry: Optional[MirrorProgram] = None
         for entry in self._load_mirror():

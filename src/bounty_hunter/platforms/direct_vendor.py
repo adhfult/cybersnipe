@@ -9,16 +9,18 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset, utc_now
-from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, policy_disclaims_cash, verify_policy_quote
+from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES, screen_payability, verify_policy_quote
 from bounty_hunter.platforms.base import (
     DuplicateHit,
     PlatformAdapter,
     PlatformSubmissionSchema,
     build_scope_asset,
+    coerce_resolved_count,
     compute_scope_hash,
     infer_live_surface,
     match_canonical_url,
     unverified_detail,
+    validate_handle,
 )
 
 try:
@@ -294,9 +296,7 @@ class DirectVendorAdapter(PlatformAdapter):
         return summaries
 
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
-        clean_handle = str(handle or "").strip()
-        if not clean_handle:
-            raise ValueError("handle must be non-empty")
+        clean_handle = validate_handle(handle)
         spec = self._load_specs().get(clean_handle)
         if spec is None:
             return unverified_detail(
@@ -340,22 +340,35 @@ class DirectVendorAdapter(PlatformAdapter):
             verified_flag = True
             policy_text = observed.raw_text
 
-        if not verified_flag or policy_disclaims_cash(policy_text) is not None:
+        raw_currencies = tuple(
+            str(c).strip().upper()
+            for c in (spec.get("accepted_payout_currencies") or DEFAULT_ACCEPTED_CURRENCIES)
+            if str(c).strip()
+        )
+        resolved = coerce_resolved_count(spec, "resolved_report_count", "resolvedCount", default=1)
+        pay_verdict = screen_payability(
+            {
+                "platform": self.platform_id,
+                "handle": clean_handle,
+                "submission_state": "open",
+                "offers_bounties": True,
+                "payout_currency": raw_currencies[0] if raw_currencies else "USD",
+                "resolved_report_count": resolved,
+                "max_payout": int(spec.get("max_payout") or 0),
+                "policy": policy_text,
+            },
+            accepted_currencies=raw_currencies,
+        )
+        if not verified_flag or not pay_verdict.eligible:
             return unverified_detail(
                 platform=self.platform_id,
                 handle=clean_handle,
                 name=str(spec.get("program_name") or clean_handle),
                 program_url=program_url,
                 policy_url=policy_url,
-                reason=f"{clean_handle}: cash_bounty_verified=false or policy disclaims cash",
+                reason=f"{clean_handle}: {pay_verdict.reason if verified_flag else 'cash_bounty_verified=false'}",
                 accepted_payout_currencies=self.accepted_payout_currencies,
             )
-
-        raw_currencies = tuple(
-            str(c).strip().upper()
-            for c in (spec.get("accepted_payout_currencies") or DEFAULT_ACCEPTED_CURRENCIES)
-            if str(c).strip()
-        )
         assets = self._build_assets(clean_handle, spec, eligible=True)
         exclusions = tuple(str(x) for x in (spec.get("out_of_scope") or []) if str(x).strip())
         req_headers = {str(k): str(v) for k, v in (spec.get("required_headers") or {}).items()}
@@ -383,7 +396,7 @@ class DirectVendorAdapter(PlatformAdapter):
             policy_url=policy_url,
             submission_state="open",
             offers_bounties=True,
-            resolved_report_count=int(spec.get("resolved_report_count") or 1),
+            resolved_report_count=resolved,
             max_payout=int(spec.get("max_payout") or 0),
             payout_currency=raw_currencies[0] if raw_currencies else "USD",
             has_live_surface=infer_live_surface(policy_text, assets),

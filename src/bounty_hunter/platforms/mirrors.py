@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from bounty_hunter.core.models import ProgramSummary, ScopeAsset, ScopeDiff, utc_now
 from bounty_hunter.core.payability import DEFAULT_ACCEPTED_CURRENCIES
-from bounty_hunter.platforms.base import build_scope_asset
+from bounty_hunter.platforms.base import build_scope_asset, coerce_resolved_count
 
 BOUNTY_TARGETS_MIRROR_URLS: dict[str, str] = {
     "hackerone": "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data/hackerone_data.json",
@@ -337,7 +337,7 @@ def parse_immunefi_feed(payload: Any, *, accepted_currencies: Iterable[str] = DE
             policy_url=f"https://immunefi.com/bug-bounty/{handle}/information/",
             submission_state=state,
             offers_bounties=max_bounty > 0,
-            resolved_report_count=int(item.get("resolvedCount") or item.get("resolved_report_count") or 1),
+            resolved_report_count=coerce_resolved_count(item, "resolvedCount", "resolved_report_count", default=1),
             max_payout=max_bounty,
             payout_currency=chosen_currency,
             has_live_surface=any(a.asset_type == "http" for a in assets),

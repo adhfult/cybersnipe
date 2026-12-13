@@ -39,6 +39,8 @@ HttpFetcher = Callable[..., tuple[int, str]]
 
 _DEFAULT_USER_AGENT = "BountyHunter/3.0 (Authorized Security Research; Free-First)"
 
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+
 _CAPTCHA_OR_WALL_MARKERS = (
     "cf-chl",
     "cloudflare turnstile",
@@ -144,6 +146,66 @@ class PageObserver(Protocol):
         ...
 
 
+def validate_handle(handle: str) -> str:
+    """Validate and return a safe platform program handle (rejecting path/query/GQL chars)."""
+    if not isinstance(handle, str) or "\n" in handle or "\r" in handle:
+        raise ValueError(f"invalid program handle: {handle!r}")
+    clean = handle.strip()
+    if not _HANDLE_RE.fullmatch(clean):
+        raise ValueError(f"invalid program handle: {handle!r}")
+    return clean
+
+
+def coerce_resolved_count(raw: Mapping[str, Any], *keys: str, default: int = 1) -> int:
+    """Extract resolved report count preserving explicit 0 values when any key is present."""
+    for key in keys:
+        val = raw.get(key)
+        if val is not None:
+            return int(val)
+    return int(default)
+
+
+def evaluate_live_cash_status(
+    *,
+    platform: str,
+    handle: str,
+    submission_state: str,
+    offers_bounties: bool,
+    payout_currency: str,
+    resolved_report_count: int,
+    max_payout_amount: int,
+    policy_text: str,
+    accepted_currencies: Iterable[str],
+    rejecting_submissions: bool = False,
+    archived: bool = False,
+    disabled: bool = False,
+) -> tuple[bool, bool, str]:
+    """Screen live program policy using core/payability.py and enforce non-empty policy_evidence.
+
+    Returns ``(cash_paying, cash_bounty_verified, policy_evidence)``.
+    """
+    evidence = str(policy_text or "").strip()[:280]
+    if not evidence:
+        return False, False, ""
+    verdict = screen_payability(
+        {
+            "platform": platform,
+            "handle": handle,
+            "submission_state": submission_state,
+            "offers_bounties": bool(offers_bounties),
+            "rejecting_submissions": bool(rejecting_submissions),
+            "archived": bool(archived),
+            "disabled": bool(disabled),
+            "payout_currency": payout_currency,
+            "resolved_report_count": int(resolved_report_count),
+            "max_payout": int(max_payout_amount),
+            "policy": policy_text,
+        },
+        accepted_currencies=accepted_currencies,
+    )
+    return bool(verdict.eligible), True, evidence
+
+
 def detect_captcha_or_wall(text: str) -> Optional[str]:
     """Return the matched CAPTCHA/WAF/login-wall marker if present, else None."""
     if not text:
@@ -172,7 +234,14 @@ def default_http_fetch(
 
     req_headers: dict[str, str] = {"User-Agent": _DEFAULT_USER_AGENT}
     if headers:
-        req_headers.update({str(k): str(v) for k, v in headers.items()})
+        for k, v in headers.items():
+            k_str = str(k)
+            v_str = str(v)
+            if not k_str or any(ch.isspace() or ch in "\r\n\x00:" for ch in k_str):
+                raise ValueError(f"invalid HTTP header name: {k_str!r}")
+            if any(ch in v_str for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"invalid HTTP header value for {k_str!r}")
+            req_headers[k_str] = v_str
     body_bytes: Optional[bytes] = None
     if json_body is not None:
         req_headers.setdefault("Content-Type", "application/json")
@@ -489,6 +558,14 @@ class PlatformAdapter(ABC):
                 handle=detail.summary.handle,
                 accepted_currency=detail.summary.payout_currency,
             )
+        if not isinstance(detail.policy_evidence, str) or not detail.policy_evidence.strip():
+            return PayabilityVerdict(
+                eligible=False,
+                reason=f"{detail.summary.handle}: missing policy_evidence",
+                platform=self.platform_id,
+                handle=detail.summary.handle,
+                accepted_currency=detail.summary.payout_currency,
+            )
         currencies = tuple(accepted_currencies or detail.accepted_payout_currencies or self.accepted_payout_currencies)
         raw_assets = [
             {
@@ -663,7 +740,7 @@ class PlatformAdapter(ABC):
         ) or fallback_assets
 
         currency = str(ext.get("payout_currency") or "USD").strip().upper()
-        resolved_count = int(ext.get("resolved_report_count") or 1)
+        resolved_count = coerce_resolved_count(ext, "resolved_report_count", "resolvedCount", default=1)
         offers = bool(ext.get("offers_bounties", True))
         state = str(ext.get("submission_state") or "open").lower()
         max_amt = int(ext.get("max_payout") or 0) or max_payout({"policy": observed.raw_text})
