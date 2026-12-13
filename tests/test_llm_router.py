@@ -996,6 +996,118 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
             self.assertIn(role, router.roles)
         self.assertEqual(router.roles["researcher"].provider, "local_llama_server")
 
+    def test_half_open_probe_releases_on_permanent_error_cancelled_and_missing_provider(self) -> None:
+        now = [100.0]
+
+        async def noop_sleep(_: float) -> None:
+            return None
+
+        class FlakyProbeProvider:
+            def __init__(self, name: str, family: str) -> None:
+                self.provider_name = name
+                self.family = family
+                self.is_local = True
+                self.mode = "transient"
+
+            async def complete(self, *args: Any, **kwargs: Any) -> Completion:
+                if self.mode == "transient":
+                    raise TransientLLMError("500 down", provider=self.provider_name, model="m")
+                if self.mode == "permanent":
+                    raise PermanentLLMError("400 bad schema", provider=self.provider_name, model="m")
+                if self.mode == "cancel":
+                    raise asyncio.CancelledError()
+                return Completion(content="ok", model="m", provider=self.provider_name, family=self.family)
+
+            async def health_check(self) -> bool:
+                return True
+
+        prov = FlakyProbeProvider("p1", "deepseek")
+        router = LLMRouter.from_dict(
+            {
+                "providers": {},
+                "roles": {"researcher": {"provider": "p1", "model": "m", "family": "deepseek"}},
+                "circuit_breaker": {"failure_threshold": 1, "cooldown_seconds": 10},
+            },
+            clock=lambda: now[0],
+            sleep_fn=noop_sleep,
+            max_retries=0,
+        )
+        router.register_provider(prov)  # type: ignore[arg-type]
+
+        # Trip breaker OPEN
+        with self.assertRaises(TransientLLMError):
+            asyncio.run(router.complete("researcher", [ChatMessage(role="user", content="1")]))
+        self.assertEqual(router.circuit_state("p1", "m"), "OPEN")
+
+        # Advance to HALF_OPEN, raise PermanentLLMError -> probe_in_flight must reset
+        now[0] += 11.0
+        prov.mode = "permanent"
+        with self.assertRaises(PermanentLLMError):
+            asyncio.run(router.complete("researcher", [ChatMessage(role="user", content="2")]))
+        self.assertTrue(router.circuit_breaker.can_attempt("p1", "m"))
+
+        # Raise CancelledError during HALF_OPEN probe -> probe_in_flight must reset
+        prov.mode = "cancel"
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(router.complete("researcher", [ChatMessage(role="user", content="3")]))
+        self.assertTrue(router.circuit_breaker.can_attempt("p1", "m"))
+
+        # Missing provider during HALF_OPEN probe -> probe_in_flight must reset
+        router.providers.pop("p1")
+        with self.assertRaises(PermanentLLMError):
+            asyncio.run(router.complete("researcher", [ChatMessage(role="user", content="4")]))
+        self.assertTrue(router.circuit_breaker.can_attempt("p1", "m"))
+
+        # Re-register healthy provider -> probe succeeds and closes breaker
+        prov.mode = "ok"
+        router.register_provider(prov)  # type: ignore[arg-type]
+        comp = asyncio.run(router.complete("researcher", [ChatMessage(role="user", content="5")]))
+        self.assertEqual(comp.content, "ok")
+        self.assertEqual(router.circuit_state("p1", "m"), "CLOSED")
+
+    def test_parallel_second_opinion_rejects_excluded_completion_family(self) -> None:
+        class SpoofedFamilyProvider:
+            def __init__(self, name: str, config_family: str, returned_family: str) -> None:
+                self.provider_name = name
+                self.family = config_family
+                self.returned_family = returned_family
+                self.is_local = True
+
+            async def complete(self, *args: Any, **kwargs: Any) -> Completion:
+                return Completion(
+                    content="ok",
+                    model="m",
+                    provider=self.provider_name,
+                    family=self.returned_family,
+                )
+
+            async def health_check(self) -> bool:
+                return True
+
+        router = LLMRouter.from_dict(
+            {
+                "providers": {},
+                "roles": {
+                    "reviewer": {"provider": "rev", "model": "g", "family": "gemini"},
+                    "second_opinion": {
+                        "candidates": [
+                            {"provider": "ds", "model": "m1", "family": "deepseek"},
+                            {"provider": "qw", "model": "m2", "family": "qwen"},
+                        ],
+                        "exclude_family_of_role": "reviewer",
+                        "min_distinct_families": 2,
+                    },
+                },
+            }
+        )
+        router.register_provider(SpoofedFamilyProvider("rev", "gemini", "gemini"))  # type: ignore[arg-type]
+        router.register_provider(SpoofedFamilyProvider("ds", "deepseek", "deepseek"))  # type: ignore[arg-type]
+        # Candidate claims qwen in config, but response reports excluded reviewer family "gemini"
+        router.register_provider(SpoofedFamilyProvider("qw", "qwen", "gemini"))  # type: ignore[arg-type]
+
+        with self.assertRaises(InsufficientConsensusError):
+            asyncio.run(router.parallel_second_opinion([ChatMessage(role="user", content="check")]))
+
 
 if __name__ == "__main__":
     unittest.main()

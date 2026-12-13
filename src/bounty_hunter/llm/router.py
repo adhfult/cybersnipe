@@ -118,6 +118,12 @@ class CircuitBreaker:
         slot.cooldown_seconds = 0.0
         slot.probe_in_flight = False
 
+    def release_probe(self, provider: str, model: str) -> None:
+        """Release an in-flight HALF_OPEN probe if it aborted without recording outcome."""
+        slot = self._slot(provider, model)
+        if slot.state == "HALF_OPEN":
+            slot.probe_in_flight = False
+
     def record_failure(self, provider: str, model: str) -> None:
         slot = self._slot(provider, model)
         if slot.state == "HALF_OPEN":
@@ -449,8 +455,6 @@ class LLMRouter:
                 )
                 continue
             try:
-                # Re-sync breaker state: allow_request above only checked/claimed HALF_OPEN;
-                # invoke directly inside a single attempt loop without double-claiming HALF_OPEN.
                 provider = self.providers.get(cand.provider)
                 if provider is None:
                     raise PermanentLLMError(f"Provider {cand.provider!r} is not registered")
@@ -477,6 +481,8 @@ class LLMRouter:
             except LLMError as exc:
                 last_err = exc
                 continue
+            finally:
+                self.circuit_breaker.release_probe(cand.provider, cand.model)
 
         if last_err is not None:
             raise last_err
@@ -592,20 +598,23 @@ class LLMRouter:
                     provider=cand.provider,
                     model=cand.model,
                 )
-            provider = self.providers.get(cand.provider)
-            if provider is None:
-                raise PermanentLLMError(f"Provider {cand.provider!r} is not registered")
-            return await self._run_with_retries(
-                provider,
-                cand,
-                messages,
-                tools,
-                temperature=temp,
-                max_tokens=mtok,
-                response_format=response_format,
-                extra_headers=extra_headers,
-                metadata=metadata,
-            )
+            try:
+                provider = self.providers.get(cand.provider)
+                if provider is None:
+                    raise PermanentLLMError(f"Provider {cand.provider!r} is not registered")
+                return await self._run_with_retries(
+                    provider,
+                    cand,
+                    messages,
+                    tools,
+                    temperature=temp,
+                    max_tokens=mtok,
+                    response_format=response_format,
+                    extra_headers=extra_headers,
+                    metadata=metadata,
+                )
+            finally:
+                self.circuit_breaker.release_probe(cand.provider, cand.model)
 
         selected = list(selected_by_family.values())
         outcomes = await asyncio.gather(*(_call(c) for c in selected), return_exceptions=True)
@@ -615,6 +624,12 @@ class LLMRouter:
         for cand, outcome in zip(selected, outcomes):
             if isinstance(outcome, BaseException):
                 errors.append(f"{cand.provider}/{cand.model}: {outcome}")
+                continue
+            outcome_family = outcome.family.strip().lower()
+            if outcome_family in excluded:
+                errors.append(
+                    f"{cand.provider}/{cand.model}: returned excluded family {outcome.family!r}"
+                )
                 continue
             provider = self.providers[cand.provider]
             self.cost_tracker.record(
@@ -627,7 +642,11 @@ class LLMRouter:
             )
             successes.append(outcome)
 
-        distinct_answered = {c.family.strip().lower() for c in successes if c.family.strip()}
+        distinct_answered = {
+            c.family.strip().lower()
+            for c in successes
+            if c.family.strip() and c.family.strip().lower() not in excluded
+        }
         if len(distinct_answered) < required_families:
             raise InsufficientConsensusError(
                 f"Second opinion failed closed: {len(distinct_answered)}/{required_families} "
