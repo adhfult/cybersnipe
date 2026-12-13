@@ -1,5 +1,16 @@
 """Security gates, board binding, and sandboxed proxy helpers."""
 
+from bounty_hunter.security import (
+    active_grant,
+    board_store,
+    contracts,
+    fix_guard,
+    proxy_manager,
+    registry_guard,
+    scope_client,
+    scope_guard,
+    scope_proxy,
+)
 from bounty_hunter.security.board_store import (
     DEDICATED_BOARD,
     DEFAULT_BOARD,
@@ -23,6 +34,15 @@ from bounty_hunter.security.board_store import (
 )
 
 __all__ = [
+    "active_grant",
+    "board_store",
+    "contracts",
+    "fix_guard",
+    "proxy_manager",
+    "registry_guard",
+    "scope_client",
+    "scope_guard",
+    "scope_proxy",
     "DEDICATED_BOARD",
     "DEFAULT_BOARD",
     "SCHEMA_SQL",
