@@ -1,0 +1,44 @@
+# Pipeline runtime, dynamic time tiers, watchdog, and RAM governor settings.
+# Safe by default: dispatch_enabled is false and cron jobs start paused.
+
+pipeline:
+  dispatch_enabled: false
+  cron_paused: true
+  allow_active_testing_default: false
+  dedicated_board: bug-bounty
+  max_scope_age_hours: 24
+  max_review_age_hours: 24
+  max_approval_age_hours: 24
+
+budget_tiers:
+  tier_0_quick_screen:
+    duration_seconds: 420      # 7 min initial screen (5-8m target)
+    max_turns: 12
+  tier_1_deep_exploration:
+    extension_seconds: 900     # +15 min unlocked on reachable hypothesis + sink
+    max_turns: 30
+  tier_2_poc_confirmation:
+    extension_seconds: 2100    # +35 min (30-45m) unlocked on executable PoC signal
+    max_turns: 50
+  tier_3_fix_and_report:
+    extension_seconds: 1800    # +30 min unlocked on reliable PoC + non-dup + cash-eligible
+    max_turns: 40
+
+watchdog:
+  action_loop_warn_repeats: 2
+  action_loop_kill_repeats: 3
+  max_idle_turns: 6
+  transient_max_retries: 3
+  transient_backoff_base_seconds: 2.0
+  permanent_max_retries: 0
+
+concurrency:
+  ram_governor_enabled: true
+  min_free_ram_mb_per_worker: 768
+  max_concurrent_workers: 4
+  max_chromium_concurrent: 1
+
+storage:
+  cache_dir: state/cache
+  repo_cache_dir: state/repo-cache
+  db_filename: pipeline.db

@@ -1,0 +1,61 @@
+# Platform adapters, free community mirrors, and payability currency rules.
+# Safe by default: optional PAT env vars are referenced by name only (never store secrets here).
+
+payability:
+  require_cash_paying: true
+  require_policy_evidence: true
+  accepted_payout_currencies:
+    - USD
+    - EUR
+    - GBP
+    - USDC
+    - USDT
+
+mirrors:
+  bounty_targets_data:
+    enabled: true
+    repo_url: https://github.com/arkadiyt/bounty-targets-data
+    sync_interval_minutes: 60
+
+platforms:
+  hackerone:
+    enabled: true
+    free_sources: [graphql_anon, format_json, sitemap, bounty_targets_data, lightpanda]
+    api_token_env: H1_API_TOKEN
+    safe_harbor_header: X-Bug-Bounty
+
+  bugcrowd:
+    enabled: true
+    free_sources: [engagements_json, bounty_targets_data, lightpanda]
+    api_token_env: BUGCROWD_API_TOKEN
+    safe_harbor_header: X-Bug-Bounty
+
+  intigriti:
+    enabled: true
+    free_sources: [researcher_pat_api, bounty_targets_data, lightpanda]
+    pat_env: INTIGRITI_PAT
+    safe_harbor_header: X-Intigriti-Username
+
+  yeswehack:
+    enabled: true
+    free_sources: [public_rest, bounty_targets_data, lightpanda]
+    pat_env: YESWEHACK_PAT
+    safe_harbor_header: X-YesWeHack
+
+  huntr:
+    enabled: true
+    free_sources: [public_catalog, github_repo, lightpanda]
+
+  immunefi:
+    enabled: true
+    free_sources: [public_json, github_repo, lightpanda]
+    allow_live_chain_tx: false
+    local_fork_only: true
+
+  hackenproof:
+    enabled: true
+    free_sources: [bounty_targets_data, lightpanda]
+
+  direct_vendor:
+    enabled: true
+    programs_dir: config/direct_programs

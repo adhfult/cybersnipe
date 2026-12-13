@@ -73,22 +73,34 @@ def deny(message):
 
 # --- kanban layer ---------------------------------------------------------
 
+def _ensure_src_on_path():
+    src = Path(__file__).resolve().parents[1] / 'src'
+    if src.is_dir():
+        text = str(src)
+        if text not in sys.path:
+            sys.path.insert(0, text)
+
+
 def load_kanban():
-    """Return ``(kanban_db, connect)`` from the Hermes installation.
+    """Return ``(kanban_db, connect)`` from Hermes, or fall back to ``board_store``.
 
     ``hermes_bootstrap`` is deliberately NOT imported: it takes dependency
     leases and can write under the installation, so a read-only install could
-    not run the offline suite. The kanban layer itself imports cleanly from the
-    agent directory. A missing layer raises, and callers must treat that as a
-    failure rather than skipping the check.
+    not run the offline suite. When Hermes ``kanban_db`` cannot be imported
+    (e.g. stock Python without ``ruamel.yaml``), falls back seamlessly to the
+    decoupled SQLite store in ``bounty_hunter.security.board_store``.
     """
     agent_dir = os.environ.get('HERMES_AGENT_DIR', DEFAULT_HERMES_AGENT_DIR)
     if agent_dir not in sys.path:
         sys.path.insert(0, agent_dir)
-    from hermes_cli import kanban_db
-    from hermes_cli.kanban_db_connect import connect
-
-    return kanban_db, connect
+    try:
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect
+        return kanban_db, connect
+    except ImportError:
+        _ensure_src_on_path()
+        from bounty_hunter.security import board_store
+        return board_store, board_store.connect
 
 
 # --- 1. board -------------------------------------------------------------

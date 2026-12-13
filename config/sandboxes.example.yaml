@@ -1,0 +1,72 @@
+# Bubblewrap sandbox profiles (fail-closed, zero direct egress).
+# PYTHONSAFEPATH=1 and --clearenv are always enforced on every profile.
+
+defaults:
+  network_namespace: unshared
+  egress_mode: scope_proxy_only
+  python_safe_path: true
+  helpers_mount: /sandbox/helpers
+  readonly_helpers: true
+
+profiles:
+  scout_ro:
+    workspace_mode: ro
+    allow_proxy: true
+    proxy_role: directory_readonly
+    description: Public directory & policy screening only; never contacts targets
+
+  source_python:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [python]
+
+  source_go:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [go]
+
+  source_node:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [node]
+
+  source_ruby:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [ruby]
+
+  source_rust:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [rust]
+
+  web3_foundry:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: source_readonly
+    toolchains: [foundry, slither]
+    allow_live_chain_tx: false
+
+  browser_lp:
+    workspace_mode: rw
+    allow_proxy: true
+    proxy_role: active_or_directory
+    browser_engine: lightpanda
+    v8_max_heap_mb: 384
+    watchdog_ms: 30000
+
+  reviewer_ro:
+    workspace_mode: ro_case
+    allow_proxy: true
+    proxy_role: verification_readonly
+    description: Independent reproduction & fix verification with read-only case access
+
+  submitter_ro:
+    workspace_mode: ro_case
+    allow_proxy: false
+    description: Pre-submission packet check & draft staging; never submits autonomously

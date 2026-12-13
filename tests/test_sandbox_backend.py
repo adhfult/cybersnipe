@@ -24,13 +24,28 @@ HERMES_AGENT_DIR = os.environ.get("HERMES_AGENT_DIR", str(Path.home() / ".hermes
 if HERMES_AGENT_DIR not in sys.path:
     sys.path.insert(0, HERMES_AGENT_DIR)
 WORKSPACE = Path(__file__).resolve().parents[1]
-if str(WORKSPACE) not in sys.path:
-    sys.path.insert(0, str(WORKSPACE))
+TESTS_DIR = Path(__file__).resolve().parent
+for _p in (str(TESTS_DIR), str(WORKSPACE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import sandbox_backend as sb  # noqa: E402
 backend = sb
-from agent.terminal_env_provider import TerminalEnvironmentProvider  # noqa: E402
-from tools.environments.base import BaseEnvironment, env_uses_host_filesystem  # noqa: E402
+from _hermes_compat import (  # noqa: E402
+    BaseEnvironment,
+    PluginManager,
+    TerminalEnvironmentProvider,
+    _get_disabled_plugins,
+    _get_enabled_plugins,
+    env_uses_host_filesystem,
+    gate_manifest,
+    parse_manifest_file,
+    reg,
+    requires_hermes_error,
+    scan_directory,
+    terminal_tool_backends,
+)
+_create_environment = terminal_tool_backends._create_environment
 
 
 class Fixture:
@@ -139,8 +154,6 @@ class ApiCompatibilityTests(FixtureCase):
         self.assertFalse(env_uses_host_filesystem(env))
 
     def test_hermes_factory_builds_and_runs_registered_backend(self):
-        import agent.terminal_env_registry as reg
-        from tools.terminal_tool_backends import _create_environment
         provider = self.fx.provider()
         previous = reg.snapshot_registration(provider.name)
         reg.register_provider(provider)  # in-process registry of this test only
@@ -148,7 +161,7 @@ class ApiCompatibilityTests(FixtureCase):
             # _build_plugin_env prefers the *plugin* registry over an in-process registration,
             # so a real installed bwrap-sandbox plugin would win over this fixture. Neutralize
             # it for the duration so the test exercises the fixture, not the host's plugin.
-            with mock.patch("tools.terminal_tool_backends._get_plugin_env_provider",
+            with mock.patch.object(terminal_tool_backends, "_get_plugin_env_provider",
                             side_effect=lambda name: provider if name == provider.name else None):
                 env = _create_environment(provider.name, image="", cwd="/workspace", timeout=30,
                                           container_config={}, task_id="factory")
@@ -565,7 +578,6 @@ class PluginManifestTests(unittest.TestCase):
         self.assertTrue((self.pkg / "__init__.py").is_file())
 
     def test_manifest_parses_through_hermes_parser_as_backend_kind(self):
-        from hermes_cli.plugins_manifest import parse_manifest_file
         manifest = parse_manifest_file(self.manifest_path, self.pkg, "user", "")
         self.assertIsNotNone(manifest, "Hermes could not parse plugin.yaml")
         self.assertEqual(manifest.name, "bwrap-sandbox")
@@ -577,14 +589,12 @@ class PluginManifestTests(unittest.TestCase):
 
     def test_manifest_declares_no_tools_or_hooks_it_does_not_register(self):
         # declared-vs-registered drift is what `hermes plugins validate` fails on.
-        from hermes_cli.plugins_manifest import parse_manifest_file
         manifest = parse_manifest_file(self.manifest_path, self.pkg, "user", "")
         self.assertEqual(manifest.provides_tools, [])
         self.assertEqual(manifest.provides_hooks, [])
         self.assertEqual(manifest.capabilities, [])
 
     def test_manifest_satisfies_requires_hermes_if_declared(self):
-        from hermes_cli.plugins_manifest import parse_manifest_file, requires_hermes_error
         manifest = parse_manifest_file(self.manifest_path, self.pkg, "user", "")
         self.assertIsNone(requires_hermes_error(manifest),
                           f"manifest requires_hermes rejects the running Hermes: {manifest.requires_hermes}")
@@ -628,23 +638,18 @@ class PluginDiscoveryTests(FixtureCase):
         }
 
     def test_discovery_finds_the_installed_plugin_as_a_backend(self):
-        from hermes_cli.plugins_discovery import scan_directory
         manifests = scan_directory(self.plugins_root, "user")
         self.assertEqual([m.name for m in manifests], ["bwrap-sandbox"])
         self.assertEqual(manifests[0].kind, "backend")
         self.assertEqual(manifests[0].key, "bwrap-sandbox")
 
     def test_enable_gate_loads_it_and_registers_the_backend(self):
-        from hermes_cli.plugins_discovery import gate_manifest, _get_enabled_plugins, _get_disabled_plugins
-        from hermes_cli.plugins_discovery import scan_directory
         manifest = scan_directory(self.plugins_root, "user")[0]
         with mock.patch.dict(os.environ, self._env()):
             gate = gate_manifest(manifest, _get_disabled_plugins(), _get_enabled_plugins())
         self.assertEqual(gate.action, "load", f"plugin not enabled: {gate.error}")
 
     def test_not_enabled_plugin_is_discovered_but_not_loaded(self):
-        from hermes_cli.plugins_discovery import gate_manifest
-        from hermes_cli.plugins_discovery import scan_directory
         manifest = scan_directory(self.plugins_root, "user")[0]
         (self.home / "config.yaml").write_text("plugins:\n  enabled: []\n", encoding="utf-8")
         with mock.patch.dict(os.environ, self._env()):
@@ -654,8 +659,6 @@ class PluginDiscoveryTests(FixtureCase):
 
     def test_real_manager_load_registers_provider_in_registry(self):
         """End-to-end: real PluginManager discovery -> import -> register(ctx) -> registry."""
-        import agent.terminal_env_registry as reg
-        from hermes_cli.plugins import PluginManager
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -681,9 +684,6 @@ class PluginDiscoveryTests(FixtureCase):
     def test_hermes_factory_refuses_ephemeral_workspace_from_the_plugin(self):
         """The real factory path (`terminal.backend: bwrap_sandbox`) must not silently create an
         empty ephemeral workspace for a registered plugin: with no configured workspace it refuses."""
-        import agent.terminal_env_registry as reg
-        from hermes_cli.plugins import PluginManager
-        from tools.terminal_tool_backends import _create_environment
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -706,9 +706,6 @@ class PluginDiscoveryTests(FixtureCase):
 
     def test_hermes_factory_builds_a_working_environment_from_a_configured_workspace(self):
         """With an explicit workspace in plugin settings the real factory path builds a usable sandbox."""
-        import agent.terminal_env_registry as reg
-        from hermes_cli.plugins import PluginManager
-        from tools.terminal_tool_backends import _create_environment
         real_ws = self.fx.root / "configured-ws"
         real_ws.mkdir()
         (self.home / "config.yaml").write_text(
@@ -780,8 +777,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
 
     def _load(self):
         """Discover + load the copied plugin through the real manager; return (manager, provider)."""
-        import agent.terminal_env_registry as reg
-        from hermes_cli.plugins import PluginManager
         manager = PluginManager()
         manager.discover_and_load()
         loaded = manager._plugins.get("bwrap-sandbox")
@@ -793,7 +788,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
 
     def _factory(self, provider):
         """Create through the real factory exactly as Hermes does for a plugin backend."""
-        from tools.terminal_tool_backends import _create_environment
         return _create_environment(provider.name, image="", cwd="/workspace", timeout=30,
                                    container_config={}, task_id="registered")
 
@@ -810,7 +804,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
         return self_module.SandboxPolicyError
 
     def test_registered_provider_without_workspace_refuses_creation(self):
-        import agent.terminal_env_registry as reg
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -832,7 +825,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
             reg.restore_registration(sb.BACKEND_NAME, None, previous)
 
     def test_registered_provider_refusal_is_not_a_retryable_unavailable(self):
-        import agent.terminal_env_registry as reg
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -852,8 +844,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
     def test_registered_provider_refuses_host_cwd_passed_to_factory(self):
         # Even if a future Hermes version forwards host_cwd, the plugin factory path must not
         # treat it as a bound workspace: it is a host path the caller never validated.
-        import agent.terminal_env_registry as reg
-        from tools.terminal_tool_backends import _create_environment
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -871,7 +861,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
     def test_registered_provider_uses_synthetic_bound_workspace_from_settings(self):
         # A deliberate synthetic directory supplied through real plugin settings is accepted:
         # the workspace is validated by the same protected-path policy and reported as bound.
-        import agent.terminal_env_registry as reg
         real_ws = self.fx.root / "synthetic-bound-ws"
         real_ws.mkdir()
         (real_ws / "seed.txt").write_text("synthetic-seed\n")
@@ -898,7 +887,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
 
     def test_registered_provider_refuses_protected_workspace_from_settings(self):
         self._write_config(f"        workspace: {self.fx.hermes}\n")
-        import agent.terminal_env_registry as reg
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -913,7 +901,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
 
     def test_registered_provider_refuses_missing_workspace_from_settings(self):
         self._write_config(f"        workspace: {self.fx.root / 'does-not-exist'}\n")
-        import agent.terminal_env_registry as reg
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -927,7 +914,6 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
             reg.restore_registration(sb.BACKEND_NAME, None, previous)
 
     def test_registered_provider_requirements_reflect_missing_workspace(self):
-        import agent.terminal_env_registry as reg
         previous = reg.snapshot_registration(sb.BACKEND_NAME)
         try:
             with mock.patch.dict(os.environ, self._env()):
@@ -1191,9 +1177,6 @@ class PerTaskWorkspaceRootTests(FixtureCase):
         self.assertEqual(Path(env.host_workspace_source), fixed.resolve())
 
     def test_registered_provider_reads_the_root_setting(self):
-        from hermes_cli.plugins import PluginManager
-        import agent.terminal_env_registry as reg
-        from tools.terminal_tool_backends import _create_environment
         case = self.case_dir("synthetic-via-plugin")
         home = self.fx.root / "hermes-home"
         (home / "plugins").mkdir(parents=True)
@@ -1514,7 +1497,9 @@ class RubyToolchainTests(unittest.TestCase):
         self.assertNotIn('/var/lib/hermes', backend.RUBY_LIB)
 
     def test_rubylib_covers_version_and_site_dirs(self):
-        for part in ('3.3.0', 'aarch64-linux', 'site_ruby'):
+        import platform
+        arch_dir = f'{platform.machine()}-linux'
+        for part in ('3.3.0', arch_dir, 'site_ruby'):
             self.assertIn(part, backend.RUBY_LIB)
 
     def test_gem_home_is_in_sandbox_terms(self):

@@ -1,0 +1,102 @@
+# Model routing configuration (provider-agnostic: local llama.cpp or cloud APIs).
+# Copy to config/routing.yaml and set API keys via environment variables (never commit secrets).
+
+providers:
+  local_llama_server:
+    type: openai_compat
+    base_url: http://127.0.0.1:8080/v1
+    health_url: http://127.0.0.1:8080/health
+    api_key_env: ""
+    family: llama_cpp
+    local: true
+    timeout_seconds: 120
+
+  openrouter:
+    type: openai_compat
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    family: openrouter
+    local: false
+    timeout_seconds: 120
+
+  deepseek:
+    type: openai_compat
+    base_url: https://api.deepseek.com/v1
+    api_key_env: DEEPSEEK_API_KEY
+    family: deepseek
+    local: false
+    timeout_seconds: 120
+
+  anthropic:
+    type: anthropic
+    base_url: https://api.anthropic.com
+    api_key_env: ANTHROPIC_API_KEY
+    family: anthropic
+    local: false
+    timeout_seconds: 120
+
+  gemini:
+    type: gemini
+    base_url: https://generativelanguage.googleapis.com
+    api_key_env: GEMINI_API_KEY
+    family: gemini
+    local: false
+    timeout_seconds: 120
+
+roles:
+  scout:
+    provider: local_llama_server
+    model: default
+    temperature: 0.1
+  browser_worker:
+    provider: local_llama_server
+    model: default
+    temperature: 0.1
+  lead_analyst:
+    provider: local_llama_server
+    model: default
+    escalate_to: deepseek_reasoner
+    temperature: 0.1
+  planner:
+    provider: deepseek
+    model: deepseek-reasoner
+    temperature: 0.2
+  researcher:
+    provider: local_llama_server
+    model: default
+    escalate_to: researcher_escalate
+    temperature: 0.1
+  researcher_escalate:
+    provider: anthropic
+    model: claude-sonnet-4-5
+    temperature: 0.1
+  fixer:
+    provider: anthropic
+    model: claude-sonnet-4-5
+    temperature: 0.1
+  report_writer:
+    provider: anthropic
+    model: claude-sonnet-4-5
+    temperature: 0.2
+  reviewer:
+    provider: gemini
+    model: gemini-2.5-pro
+    exclude_family_of_role: researcher
+    temperature: 0.1
+  second_opinion:
+    candidates:
+      - provider: deepseek
+        model: deepseek-reasoner
+      - provider: openrouter
+        model: qwen/qwen3-coder
+    exclude_family_of_role: reviewer
+    min_distinct_families: 2
+    temperature: 0.1
+
+circuit_breaker:
+  failure_threshold: 3
+  cooldown_seconds: 60
+
+cost_caps:
+  per_case_usd: 5.00
+  daily_usd: 25.00

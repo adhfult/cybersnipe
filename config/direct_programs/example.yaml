@@ -1,0 +1,32 @@
+# Example declarative direct-vendor VRP specification.
+# Copy and customize for explicit cash-paying direct programs (Google VRP, Meta, GitHub, Mozilla, etc.).
+# Safe by default: status is inactive and cash_paying is false in the example template.
+
+platform: direct_vendor
+handle: example-vendor
+program_name: Example Vendor Security VRP
+status: inactive
+cash_paying: false
+cash_bounty_verified: false
+allow_active_testing: false
+
+program_url: https://example.test/security
+policy_url: https://example.test/security/bounty
+policy_evidence: ""
+accepted_payout_currencies:
+  - USD
+  - EUR
+  - GBP
+  - USDC
+  - USDT
+
+report_url_regex: "^https://example\\.test/bounty/reports/([0-9]+)$"
+
+rate_limits:
+  requests_per_second: 1
+
+in_scope: []
+out_of_scope: []
+eligible_http_assets: []
+source_assets: []
+notes: "Example template only — replace with verified live policy before enabling."

@@ -1,0 +1,49 @@
+# Agent harness configuration (open, indie, and Hermes-compatible).
+# All harnesses execute inside the bwrap + scope_proxy + MCP confinement boundary.
+
+default_harness: native
+
+harnesses:
+  native:
+    enabled: true
+    max_turns_per_branch: 30
+    context_pruning_on_pivot: true
+
+  hermes:
+    enabled: false
+    agent_dir_env: HERMES_AGENT_DIR
+    backend: bwrap_sandbox
+
+  opencode:
+    enabled: false
+    command: opencode
+    args: ["run", "--format", "json"]
+
+  acp_t3:
+    enabled: false
+    command: t3
+    protocol: acp
+
+  generic_cli:
+    enabled: false
+    examples:
+      goose:
+        command: goose
+        args: ["run", "--no-session"]
+      aider:
+        command: aider
+        args: ["--yes-always", "--no-auto-commits"]
+      llama_agent:
+        command: python3
+        args: ["-m", "bounty_hunter.harnesses.native"]
+
+mcp_server:
+  enabled: true
+  tools:
+    - sandbox_exec
+    - scope_fetch
+    - browser_job
+    - sdk_tool
+    - checklist_update
+    - fix_verify
+    - submit_gate
