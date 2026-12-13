@@ -257,10 +257,18 @@ class ScopeProxy:
             raise ProxyDenied(f"port {port} is not permitted (only 443/80)")
         url = f"https://{host}/"
         try:
-            scope_guard.authorize(self.scope, url, now=self._now, max_age=self._max_age)
+            norm_host = scope_guard.authorize(self.scope, url, now=self._now, max_age=self._max_age)
+            origin = f"https://{norm_host}"
+            for asset in scope_guard.eligible_assets(self.scope):
+                if asset["origin"] == origin and "/" in asset["paths"] and asset["excluded_paths"]:
+                    raise ProxyDenied(
+                        f"CONNECT is not permitted when {origin} has excluded_paths"
+                    )
+        except ProxyDenied:
+            raise
         except (ValueError, TypeError) as exc:
             raise ProxyDenied(str(exc)) from exc
-        return host
+        return norm_host
 
     def authorize_request(self, target: str, method: str = "GET") -> str:
         """Authorize an absolute-URI HTTP(S) request; return host or raise ProxyDenied."""
@@ -312,22 +320,28 @@ class ScopeProxy:
         if not any(scope_guard.matches(host, entry) for entry in self._directory_hosts):
             return None
         path = u.path or "/"
+        if not _safe_directory_path(path):
+            return None
+        decoded_path = unquote(path)
         if method == "POST" and not path.endswith("/git-upload-pack"):
             return None
-        if not any(path.startswith(prefix) for prefix in self._directory_paths):
+        if not any(path.startswith(prefix) and decoded_path.startswith(prefix) for prefix in self._directory_paths):
             return None
 
         public_search = (
             method == "GET"
             and (
-                (host == "api.github.com" and path.startswith("/search/"))
+                (host == "api.github.com" and path.startswith("/search/") and decoded_path.startswith("/search/"))
                 or (host == "gitlab.com" and path == "/api/v4/search")
                 or (host == "codeberg.org" and path == "/api/v1/repos/search")
             )
         )
         allowed = _pinned_repo_prefixes(self.scope)
         if allowed and host in _FORGE_CODE_HOSTS and not public_search:
-            if not any(_prefix_matches(path, prefix) for prefix in allowed):
+            if not any(
+                _prefix_matches(path, prefix) and _prefix_matches(decoded_path, unquote(prefix))
+                for prefix in allowed
+            ):
                 return None
 
         if u.query:
@@ -346,6 +360,28 @@ class ScopeProxy:
 
     def connect(self, host: str, port: int) -> socket.socket:
         return self._connect((host, port), timeout=CONNECT_TIMEOUT_S)
+
+
+def _safe_directory_path(path: str) -> bool:
+    """Reject traversal, double-encoding, backslashes, empty segments, and control chars."""
+    if not path.startswith("/"):
+        return False
+    if "%25" in path.lower():
+        return False
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in path):
+        return False
+    if "\\" in path or ";" in path or "//" in path:
+        return False
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return False
+    decoded = unquote(path)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+        return False
+    if "\\" in decoded or ";" in decoded or "//" in decoded:
+        return False
+    if any(seg in (".", "..") for seg in decoded.split("/")):
+        return False
+    return True
 
 
 def _prefix_matches(path: str, prefix: str) -> bool:

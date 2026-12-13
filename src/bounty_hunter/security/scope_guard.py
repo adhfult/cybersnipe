@@ -455,17 +455,18 @@ def authorize(
         raise ValueError(f"destination is not an eligible asset: {origin}{path}")
     if any(path.startswith(p) for a in candidates for p in a["excluded_paths"]):
         raise ValueError(f"destination is an excluded path: {origin}{path}")
-    if isinstance(method, str) and method.strip():
-        wanted = method.strip().upper()
-        permitted: set[str] = set()
-        for asset in candidates:
-            allowed = asset.get("methods")
-            permitted.update(allowed if isinstance(allowed, list) and allowed else ("GET", "HEAD"))
-        if wanted not in permitted:
-            raise ValueError(
-                f"method {wanted} is not authorized for {origin}{path} "
-                f"(permitted: {', '.join(sorted(permitted))})"
-            )
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("HTTP method must be a nonempty string")
+    wanted = method.strip().upper()
+    permitted: set[str] = set()
+    for asset in candidates:
+        allowed = asset.get("methods")
+        permitted.update(allowed if isinstance(allowed, list) and allowed else ("GET", "HEAD"))
+    if wanted not in permitted:
+        raise ValueError(
+            f"method {wanted} is not authorized for {origin}{path} "
+            f"(permitted: {', '.join(sorted(permitted))})"
+        )
     return host
 
 

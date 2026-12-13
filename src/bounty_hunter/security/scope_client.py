@@ -111,6 +111,13 @@ def _read_message(s: socket.socket) -> tuple[int, dict[str, str], bytes]:
     return code, headers, body
 
 
+def _append_headers(lines: list[str], headers: dict[str, str] | None) -> None:
+    for name, value in (headers or {}).items():
+        if any(c in name for c in "\r\n:") or any(c in value for c in "\r\n"):
+            raise ValueError(f"invalid header {name!r}")
+        lines.append(f"{name}: {value}")
+
+
 def get(
     url: str,
     *,
@@ -123,6 +130,13 @@ def get(
         raise ValueError(f"only absolute https URLs are supported: {url!r}")
     if u.port is not None or u.fragment:
         raise ValueError(f"directory reads take no port or fragment: {url!r}")
+    lines = [
+        f"GET {url} HTTP/1.1",
+        f"Host: {u.hostname}",
+        "Connection: close",
+        "User-Agent: bounty-scope-client/1",
+    ]
+    _append_headers(lines, headers)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     sock_target = socket_path()
@@ -132,16 +146,6 @@ def get(
         s.close()
         raise ProxyUnavailable(f"cannot reach the scope proxy at {sock_target}: {exc}") from exc
     try:
-        lines = [
-            f"GET {url} HTTP/1.1",
-            f"Host: {u.hostname}",
-            "Connection: close",
-            "User-Agent: bounty-scope-client/1",
-        ]
-        for name, value in (headers or {}).items():
-            if any(c in name for c in "\r\n:") or any(c in value for c in "\r\n"):
-                raise ValueError(f"invalid header {name!r}")
-            lines.append(f"{name}: {value}")
         s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1"))
         return _read_message(s)
     finally:
@@ -183,25 +187,24 @@ def fetch(
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname:
         raise ValueError(f"only absolute https URLs are supported: {url!r}")
+    path = u.path or "/"
+    if u.query:
+        path += "?" + u.query
+    lines = [
+        f"{method} {path} HTTP/1.1",
+        f"Host: {u.hostname}",
+        "Connection: close",
+        "User-Agent: bounty-scope-client/1",
+    ]
+    _append_headers(lines, headers)
+    if body is not None:
+        lines.append(f"Content-Length: {len(body)}")
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
     raw = connect_tunnel(u.hostname, u.port or 443, timeout)
     try:
         ctx = ssl.create_default_context()
         tls = ctx.wrap_socket(raw, server_hostname=u.hostname)
         try:
-            path = u.path or "/"
-            if u.query:
-                path += "?" + u.query
-            lines = [
-                f"{method} {path} HTTP/1.1",
-                f"Host: {u.hostname}",
-                "Connection: close",
-                "User-Agent: bounty-scope-client/1",
-            ]
-            for name, value in (headers or {}).items():
-                lines.append(f"{name}: {value}")
-            if body is not None:
-                lines.append(f"Content-Length: {len(body)}")
-            request = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
             tls.sendall(request + (body or b""))
             data = b""
             while True:
@@ -257,23 +260,33 @@ def _handle_loopback(client: socket.socket) -> None:
             return
         method, target = parts[0].upper(), parts[1]
         if method == "CONNECT":
-            host, _, port = target.rpartition(":")
-            upstream = connect_tunnel(host, int(port) if port.isdigit() else 443)
+            host, sep, port_str = target.rpartition(":")
+            if not sep or not host or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            upstream = connect_tunnel(host, int(port_str))
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if leftover:
                 upstream.sendall(leftover)
+            t = threading.Thread(target=_relay, args=(client, upstream), daemon=True)
+            t.start()
+            _relay(upstream, client)
+            t.join(120)
+            upstream.close()
         else:
             u = urlsplit(target)
-            if u.scheme != "https" or not u.hostname:
+            if u.scheme not in ("http", "https") or not u.hostname:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
-            upstream = connect_tunnel(u.hostname, u.port or 443)
-            upstream.sendall(head)
-        t = threading.Thread(target=_relay, args=(client, upstream), daemon=True)
-        t.start()
-        _relay(upstream, client)
-        t.join(120)
-        upstream.close()
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.settimeout(120)
+            upstream.connect(socket_path())
+            try:
+                upstream.sendall(head)
+                threading.Thread(target=_relay, args=(client, upstream), daemon=True).start()
+                _relay(upstream, client)
+            finally:
+                upstream.close()
     except Denied:
         try:
             client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")

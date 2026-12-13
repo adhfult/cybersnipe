@@ -581,7 +581,7 @@ def _parse_second_opinion_md(text: str) -> list[dict[str, str]]:
                 "model": current_model,
                 "family": family,
                 "verdict": verdict,
-                "unavailable": "UNAVAILABLE" in current_hint.upper() or body.strip().startswith("("),
+                "unavailable": ("UNAVAILABLE" in current_hint.upper()) or (not verdict and not body.strip()),
             }
         )
 
@@ -608,9 +608,9 @@ def check_second_opinion(
     """Verify second-opinion exists, is newer than the review, has no DISSENT, and >= 2 distinct families concur."""
     cdir = Path(case_dir)
     review_candidates = [cdir / name for name in VERDICT_NAMES if (cdir / name).exists()]
-    if not review_candidates and finding_dir is not None:
+    if finding_dir is not None:
         fdir = Path(finding_dir)
-        review_candidates = [fdir / name for name in VERDICT_NAMES if (fdir / name).exists()]
+        review_candidates.extend(fdir / name for name in VERDICT_NAMES if (fdir / name).exists())
     review = _newest(review_candidates)
     if review is None:
         _deny("no review.md or review.json to second-guess")
@@ -736,7 +736,7 @@ def submit_gate(
     now: datetime | None = None,
     second_opinion_required: bool = True,
     researcher_family: str | None = None,
-    require_distinct_family: bool = False,
+    require_distinct_family: bool = True,
 ) -> tuple[str, str]:
     """Full fail-closed submission gate. Returns ``(finding_id, approval_id)``; never submits."""
     cdir = Path(case_dir)
@@ -752,10 +752,13 @@ def submit_gate(
         require_distinct_family=require_distinct_family,
     )
     if second_opinion_required:
+        rev_fam = review.get("reviewer_family")
+        if not _nonempty(rev_fam):
+            _deny("review.reviewer_family is required when second_opinion_required=True")
         check_second_opinion(
             cdir,
             finding_dir=finding_dir,
-            reviewer_family=review.get("reviewer_family"),
+            reviewer_family=rev_fam,
         )
     expected_hash = scope_hash(scope)
     approval_id = check_submission_approval(
@@ -877,6 +880,45 @@ def check_inactive_synthetic(case_id: str, statuses: list[str] | tuple[str, ...]
     return True
 
 
+def _independent_cases(parsed: list[tuple[dict[str, Any], str, str]]) -> set[str]:
+    exact = {key_case for _, _, key_case in parsed}
+    return {
+        key_case
+        for key_case in exact
+        if not any(key_case != other and key_case.startswith(other + "-") for other in exact)
+    }
+
+
+def _linked_to(card_id: str, member_ids: list[str], links: list[tuple[str, str]]) -> bool:
+    others = set(member_ids) - {card_id}
+    return any((card_id, other) in links or (other, card_id) in links for other in others)
+
+
+def _belongs_to_case(
+    card: dict[str, Any],
+    key_case: str,
+    case_id: str,
+    other_cases: set[str],
+    links: list[tuple[str, str]],
+    members: list[dict[str, Any]],
+) -> bool:
+    if key_case == case_id or not key_case.startswith(case_id + "-") or key_case in other_cases:
+        return False
+    workspace = card.get("workspace_path")
+    if _nonempty(workspace):
+        try:
+            name = Path(workspace).name
+        except (TypeError, ValueError):
+            name = ""
+        if name == key_case:
+            return False
+    if _linked_to(card["id"], [other["id"] for other in members], links):
+        return True
+    if not members:
+        return True
+    return any(_nonempty(workspace) and workspace == other.get("workspace_path") for other in members)
+
+
 def check_handoff(
     conn: sqlite3.Connection,
     case_id: str,
@@ -899,19 +941,33 @@ def check_handoff(
     if not _nonempty(case_id) or not CASE_ID_RE.fullmatch(case_id):
         _deny(f"case id must be a safe identifier, not {case_id!r}")
 
-    found: dict[str, dict[str, Any]] = {}
+    parsed: list[tuple[dict[str, Any], str, str]] = []
     for card in cards:
         key = card.get("idempotency_key")
         if not key:
             continue
         try:
-            role, key_case = parse_key(key)
+            parsed.append((card, *parse_key(key)))
         except ContractDenied:
             continue
+
+    other_cases = _independent_cases(parsed) - {case_id}
+    found: dict[str, dict[str, Any]] = {}
+    for card, role, key_case in parsed:
         if key_case == case_id:
             if role in found:
                 _deny(f"case {case_id} has more than one {role} card; lineage is ambiguous")
             found[role] = card
+
+    members = list(found.values())
+    for card, role, key_case in parsed:
+        if key_case == case_id:
+            continue
+        if not _belongs_to_case(card, key_case, case_id, other_cases, links, members):
+            continue
+        if role in found:
+            _deny(f"case {case_id} has more than one {role} card; lineage is ambiguous")
+        found[role] = card
 
     missing = [r for r in ROLES if r not in found]
     if missing:
