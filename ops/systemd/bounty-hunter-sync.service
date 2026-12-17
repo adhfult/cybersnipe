@@ -5,4 +5,6 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment=BOUNTY_WORKSPACE=%h/bounty-workspace
-ExecStart=%h/.local/bin/bounty-hunter sync
+Environment=BOUNTY_JOB_NAME=scout_hourly
+EnvironmentFile=-%h/bounty-workspace/.env
+ExecStart=%h/.local/bin/bounty-hunter sync --job scout_hourly

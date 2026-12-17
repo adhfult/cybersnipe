@@ -9,6 +9,27 @@ pipeline:
   max_scope_age_hours: 24
   max_review_age_hours: 24
   max_approval_age_hours: 24
+  poll_interval_seconds: 5.0
+
+# Standing per-cron / per-job prompt overlays.
+# Pass `--job <name>` or set `BOUNTY_JOB_NAME=<name>` so every role running under that
+# scheduled job automatically loads its optimization instructions on top of the base contract.
+jobs:
+  scout_hourly:
+    prompt_files:
+      - jobs/scout_hourly.md
+  day0_sniper:
+    prompt_files:
+      - jobs/day0_sniper.md
+  fix_bypass_miner:
+    prompt_files:
+      - jobs/fix_bypass_miner.md
+
+notifications:
+  alerts_log: state/alerts.jsonl
+  # Optional host-side webhook URL env var (e.g. ntfy/Discord/Telegram; https:// only, never in sandbox)
+  webhook_url_env: BOUNTY_ALERT_WEBHOOK_URL
+  webhook_token_env: BOUNTY_ALERT_WEBHOOK_TOKEN
 
 budget_tiers:
   tier_0_quick_screen:

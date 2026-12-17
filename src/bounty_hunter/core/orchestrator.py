@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from bounty_hunter.core.models import TaskRecord, TaskStatus
 from bounty_hunter.core.state_machine import StateMachine
@@ -131,3 +131,51 @@ class Orchestrator:
                     break
                 continue
             await self._wakeup.wait()
+
+    async def run_forever(
+        self,
+        *,
+        poll_interval_seconds: float = 5.0,
+        stop_event: Optional[asyncio.Event] = None,
+        on_cycle: Optional[Callable[[], Any]] = None,
+        on_shutdown: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        """Run continuously until *stop_event* is set, draining active workers gracefully."""
+        interval = max(0.05, float(poll_interval_seconds))
+        stop = stop_event or asyncio.Event()
+        try:
+            while not stop.is_set():
+                self._wakeup.clear()
+                if on_cycle is not None:
+                    res = on_cycle()
+                    if asyncio.iscoroutine(res):
+                        await res
+                capacity = self.effective_concurrency() - len(self._active)
+                batch = self._next_dispatchable_tasks(capacity)
+                for task in batch:
+                    coro = self._execute_one(task)
+                    t = asyncio.create_task(coro)
+                    self._active.add(t)
+                    t.add_done_callback(self._active.discard)
+                    t.add_done_callback(lambda _fut: self.notify())
+                if stop.is_set():
+                    break
+                wait_wake = asyncio.create_task(self._wakeup.wait())
+                wait_stop = asyncio.create_task(stop.wait())
+                try:
+                    await asyncio.wait(
+                        {wait_wake, wait_stop},
+                        timeout=interval,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for pending in (wait_wake, wait_stop):
+                        if not pending.done():
+                            pending.cancel()
+            if self._active:
+                await asyncio.gather(*list(self._active), return_exceptions=True)
+        finally:
+            if on_shutdown is not None:
+                res = on_shutdown()
+                if asyncio.iscoroutine(res):
+                    await res

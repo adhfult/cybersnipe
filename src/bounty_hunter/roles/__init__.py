@@ -58,19 +58,24 @@ class PipelineRunner:
         reviewer: Optional[ReviewerRole] = None,
         second_opinion: Optional[SecondOpinionRole] = None,
         submitter: Optional[SubmitterRole] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.registry = registry
         self.router = router
         self.store = store
-        self.scout = scout or ScoutRole(registry, store=store, router=router)
-        self.lead_analyst = lead_analyst or LeadAnalystRole(router)
-        self.planner = planner or PlannerRole(router)
-        self.researcher = researcher or ResearcherRole(router=router, store=store)
-        self.fixer = fixer or FixerRole(router)
-        self.report_writer = report_writer or ReportWriterRole(registry, router=router)
-        self.reviewer = reviewer or ReviewerRole(router)
-        self.second_opinion = second_opinion or SecondOpinionRole(router)
-        self.submitter = submitter or SubmitterRole(registry, store=store)
+        self.job_name = job_name
+        prompt_kw: dict[str, Any] = {"job_name": job_name, "workspace": workspace, "config": config}
+        self.scout = scout or ScoutRole(registry, store=store, router=router, **prompt_kw)
+        self.lead_analyst = lead_analyst or LeadAnalystRole(router, **prompt_kw)
+        self.planner = planner or PlannerRole(router, **prompt_kw)
+        self.researcher = researcher or ResearcherRole(router=router, store=store, **prompt_kw)
+        self.fixer = fixer or FixerRole(router, **prompt_kw)
+        self.report_writer = report_writer or ReportWriterRole(registry, router=router, **prompt_kw)
+        self.reviewer = reviewer or ReviewerRole(router, **prompt_kw)
+        self.second_opinion = second_opinion or SecondOpinionRole(router, **prompt_kw)
+        self.submitter = submitter or SubmitterRole(registry, store=store, **prompt_kw)
 
     async def run_case(
         self,

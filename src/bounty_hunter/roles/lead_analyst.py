@@ -13,7 +13,7 @@ from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
 from bounty_hunter.platforms.base import PlatformAdapter
 from bounty_hunter.platforms.duplicates import DuplicateSearchService
-from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.roles._common import parse_json_object, resolve_role_prompt
 
 
 @dataclass(frozen=True)
@@ -57,11 +57,21 @@ class LeadAnalystRole:
         *,
         role_name: str = "lead_analyst",
         duplicate_service: Optional[DuplicateSearchService] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.role_name = role_name
         self.duplicate_service = duplicate_service
-        self.system_prompt = load_role_prompt("lead_analyst")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def analyze_lead(
         self,

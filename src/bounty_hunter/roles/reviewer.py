@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 from bounty_hunter.core.models import utc_now
 from bounty_hunter.llm.router import FamilyExclusionError, LLMRouter
 from bounty_hunter.llm.types import ChatMessage
-from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.roles._common import parse_json_object, resolve_role_prompt
 from bounty_hunter.sandboxes import create_sandbox
 from bounty_hunter.sandboxes.base import ExecutionSandbox, SandboxSpec
 from bounty_hunter.security import contracts, fix_guard
@@ -43,11 +43,21 @@ class ReviewerRole:
         *,
         sandbox_factory: Optional[Callable[[SandboxSpec], ExecutionSandbox]] = None,
         role_name: str = "reviewer",
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.sandbox_factory = sandbox_factory or _default_sandbox_factory
         self.role_name = role_name
-        self.system_prompt = load_role_prompt("reviewer")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def run(
         self,

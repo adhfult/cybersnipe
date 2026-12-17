@@ -11,7 +11,7 @@ from typing import Any
 
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage, Completion
-from bounty_hunter.roles._common import load_role_prompt
+from bounty_hunter.roles._common import resolve_role_prompt
 from bounty_hunter.security import contracts
 
 
@@ -45,11 +45,21 @@ class SecondOpinionRole:
         *,
         role_name: str = "second_opinion",
         min_families: int = 2,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.role_name = role_name
         self.min_families = max(2, int(min_families))
-        self.system_prompt = load_role_prompt("second_opinion")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def run(
         self,

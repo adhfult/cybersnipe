@@ -5,6 +5,8 @@ After=network.target
 [Service]
 Type=simple
 Environment=BOUNTY_WORKSPACE=%h/bounty-workspace
+Environment=BOUNTY_JOB_NAME=daemon
+EnvironmentFile=-%h/bounty-workspace/.env
 ExecStart=%h/.local/bin/bounty-hunter run
 Restart=on-failure
 RestartSec=10

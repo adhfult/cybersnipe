@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import secrets
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Mapping, Optional
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import urlsplit
 
 from bounty_hunter.core.models import NotificationEvent, utc_now
 from bounty_hunter.core.store import Store, _iso
@@ -97,3 +104,121 @@ class NotificationOutbox:
                     )
                     requeued += 1
         return acked, requeued
+
+
+@dataclass(frozen=True)
+class DeliverySummary:
+    """Result of one ``NotificationDispatcher.flush()`` run."""
+
+    delivered: int
+    failed: int
+    requeued: int
+    alerts_log: Optional[str] = None
+
+
+def validate_webhook_url(url: str) -> str:
+    """Validate an alert webhook URL: https:// only, or http:// strictly on loopback."""
+    raw = str(url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError("invalid webhook URL")
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host:
+        return raw
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return raw
+    raise ValueError(f"webhook URL must be https:// (or loopback http://), got {raw!r}")
+
+
+def _post_webhook_json(url: str, payload: Mapping[str, Any], *, token: str = "", timeout: float = 10.0) -> bool:
+    clean_url = validate_webhook_url(url)
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": "bounty-hunter-alerts/0.3"}
+    if token:
+        if any(ch in token for ch in ("\r", "\n", "\x00")):
+            raise ValueError("webhook token contains forbidden control characters")
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(clean_url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 300
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
+class NotificationDispatcher:
+    """Host-side receipt-acked delivery sink (0600 JSONL log + optional HTTPS webhook)."""
+
+    def __init__(
+        self,
+        outbox: NotificationOutbox,
+        *,
+        alerts_log: Optional[Path | str] = None,
+        webhook_url: Optional[str] = None,
+        webhook_token: str = "",
+        webhook_sender: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        self.outbox = outbox
+        self.alerts_log = Path(alerts_log).expanduser().resolve() if alerts_log is not None else None
+        self.webhook_url = validate_webhook_url(webhook_url) if (webhook_url and webhook_url.strip()) else None
+        self.webhook_token = str(webhook_token or "").strip()
+        self._webhook_sender = webhook_sender
+        self.timeout_seconds = float(timeout_seconds)
+
+    def _append_log(self, record: Mapping[str, Any]) -> None:
+        if self.alerts_log is None:
+            return
+        if self.alerts_log.is_symlink():
+            raise ValueError(f"refusing symlink alerts log: {self.alerts_log}")
+        self.alerts_log.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            str(self.alerts_log),
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def flush(self, *, now=None) -> DeliverySummary:
+        """Reconcile expired inflight events and deliver all pending outbox alerts."""
+        _, requeued = self.outbox.reconcile({}, now=now)
+        pending = self.outbox.list_pending()
+        delivered = 0
+        failed = 0
+        for ev in pending:
+            exec_id = f"deliver_{secrets.token_hex(6)}"
+            self.outbox.mark_inflight(ev.event_id, execution_id=exec_id)
+            record = {
+                "event_id": ev.event_id,
+                "kind": ev.kind,
+                "fingerprint": ev.fingerprint,
+                "payload": ev.payload,
+                "at": _iso(now or utc_now()),
+            }
+            ok = True
+            try:
+                self._append_log(record)
+                if self.webhook_url is not None:
+                    if self._webhook_sender is not None:
+                        ok = bool(self._webhook_sender(self.webhook_url, record))
+                    else:
+                        ok = _post_webhook_json(
+                            self.webhook_url,
+                            record,
+                            token=self.webhook_token,
+                            timeout=self.timeout_seconds,
+                        )
+            except Exception:  # noqa: BLE001
+                ok = False
+            acked, req2 = self.outbox.reconcile({exec_id: "delivered" if ok else "failed"}, now=now)
+            delivered += acked
+            requeued += req2
+            if not ok:
+                failed += 1
+        return DeliverySummary(
+            delivered=delivered,
+            failed=failed,
+            requeued=requeued,
+            alerts_log=str(self.alerts_log) if self.alerts_log is not None else None,
+        )

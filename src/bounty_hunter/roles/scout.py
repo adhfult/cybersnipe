@@ -21,7 +21,7 @@ from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.platforms.base import PageObserver
 from bounty_hunter.platforms.mirrors import compute_scope_diffs
 from bounty_hunter.platforms.registry import ProgramRegistry
-from bounty_hunter.roles._common import build_scope_dict, load_role_prompt
+from bounty_hunter.roles._common import build_scope_dict, resolve_role_prompt
 from bounty_hunter.sandboxes.workspace import WorkspaceManager
 from bounty_hunter.security import contracts
 
@@ -52,13 +52,23 @@ class ScoutRole:
         router: Optional[LLMRouter] = None,
         page_observer: Optional[PageObserver] = None,
         workspace_manager: Optional[WorkspaceManager] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.registry = registry
         self.store = store
         self.router = router
         self.page_observer = page_observer
         self.workspace_manager = workspace_manager
-        self.system_prompt = load_role_prompt("scout")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            "scout",
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def sync_and_diff(
         self,

@@ -41,9 +41,11 @@ A fail-closed, multi-platform, yield-optimized bug-bounty research engine built 
   - Pure-stdlib RFC 6455 async CDP client over `AF_UNIX` and `127.0.0.1` TCP.
   - `LightpandaEngine` (`1.0.3` `--unix-socket` primary), `LightHttpEngine` (zero-JS fast path), and on-demand RAM-capped `ChromiumEngine` (`Semaphore(1)`, `MemoryMax=650M`, immediate kill on exit).
   - Dual-layer scope enforcement: host `scope_proxy` (`0600` AF_UNIX) + CDP `Fetch.requestPaused` header/method/prefix/tracker enforcement + `inspect_and_draft` default.
+- **Layered Per-Job & Per-Model Prompt Overlays (`src/bounty_hunter/core/prompts.py`, `config/prompts/`):**
+  - Automatically composes prompts in cache-friendly order: base fail-closed role contract → model-family prompt (`config/prompts/families/<family>.md`, e.g. `deepseek.md`, `llama_cpp.md`) → exact model prompt → per-cron/per-job playbook (`config/prompts/jobs/<job>.md` via `--job` or `BOUNTY_JOB_NAME`) → `$BOUNTY_WORKSPACE/prompts/` local overrides. Preview anytime with `bounty-hunter prompt show`.
 - **Unified CLI (`bounty-hunter`) & Portable Ops (`ops/systemd/`):**
-  - `doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`.
-  - Portable systemd user units in `ops/systemd/` (`bounty-hunter.service`, `bounty-hunter-sync.service`, `bounty-hunter-sync.timer`), disabled/paused by default.
+  - `doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`, `prompt show`, `notify flush`.
+  - Exclusive `flock` locking across `sync`/`tick`/`run`, graceful `SIGTERM`/`SIGINT` proxy reaping, durable `0600` `state/alerts.jsonl` + optional HTTPS webhook delivery, and portable systemd user units in `ops/systemd/`, disabled/paused by default.
 
 ---
 

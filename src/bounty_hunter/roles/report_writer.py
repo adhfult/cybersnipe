@@ -13,7 +13,7 @@ from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
 from bounty_hunter.platforms.duplicates import DuplicateSearchReport, DuplicateSearchService
 from bounty_hunter.platforms.registry import ProgramRegistry
-from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.roles._common import parse_json_object, resolve_role_prompt
 from bounty_hunter.security import contracts
 
 
@@ -57,12 +57,22 @@ class ReportWriterRole:
         router: Optional[LLMRouter] = None,
         duplicate_service: Optional[DuplicateSearchService] = None,
         role_name: str = "report_writer",
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.registry = registry
         self.router = router
         self.duplicate_service = duplicate_service or DuplicateSearchService()
         self.role_name = role_name
-        self.system_prompt = load_role_prompt("report_writer")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def run(
         self,

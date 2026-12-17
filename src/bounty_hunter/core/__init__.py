@@ -1,5 +1,13 @@
 """Core domain models, SQLite WAL store, atomic FSM, payability, watchdog, and orchestrator."""
 
+from bounty_hunter.core.config import (
+    ConfigDiagnostic,
+    LoadedConfig,
+    load_workspace_config,
+    load_yaml_file,
+    validate_configs,
+)
+from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import (
     ApprovalRecord,
     BudgetTier,
@@ -23,18 +31,30 @@ from bounty_hunter.core.models import (
     WatchdogEvent,
 )
 
+from bounty_hunter.core.notifications import DeliverySummary, NotificationDispatcher, NotificationOutbox
+from bounty_hunter.core.prompts import ComposedPrompt, PromptComposer, PromptLayer
+
 __all__ = [
     "ApprovalRecord",
     "BudgetTier",
     "CaseRecord",
+    "ComposedPrompt",
+    "ConfigDiagnostic",
     "CostEntry",
+    "DeliverySummary",
     "ErrorKind",
     "FindingRecord",
     "Hypothesis",
+    "LoadedConfig",
+    "LockContentionError",
+    "NotificationDispatcher",
     "NotificationEvent",
+    "NotificationOutbox",
     "PayabilityVerdict",
     "ProgramDetail",
     "ProgramSummary",
+    "PromptComposer",
+    "PromptLayer",
     "ReviewRecord",
     "Role",
     "ScopeAsset",
@@ -44,4 +64,8 @@ __all__ = [
     "TaskStatus",
     "WatchdogAction",
     "WatchdogEvent",
+    "WorkspaceLock",
+    "load_workspace_config",
+    "load_yaml_file",
+    "validate_configs",
 ]

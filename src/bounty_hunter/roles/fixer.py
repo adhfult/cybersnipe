@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
-from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.roles._common import parse_json_object, resolve_role_prompt
 from bounty_hunter.sandboxes import create_sandbox
 from bounty_hunter.sandboxes.base import ExecutionSandbox, ResourceLimits, SandboxSpec
 from bounty_hunter.security import fix_guard
@@ -122,11 +122,21 @@ class FixerRole:
         *,
         role_name: str = "fixer",
         sandbox_factory: Optional[Callable[[SandboxSpec], ExecutionSandbox]] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.role_name = role_name
         self.sandbox_factory = sandbox_factory or _default_sandbox_factory
-        self.system_prompt = load_role_prompt("fixer")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     async def run(
         self,

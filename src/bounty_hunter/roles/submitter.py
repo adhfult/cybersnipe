@@ -14,7 +14,7 @@ from bounty_hunter.browser.worker import BrowserWorker
 from bounty_hunter.core.models import utc_now
 from bounty_hunter.core.store import Store
 from bounty_hunter.platforms.registry import ProgramRegistry
-from bounty_hunter.roles._common import load_role_prompt
+from bounty_hunter.roles._common import resolve_role_prompt
 from bounty_hunter.security import contracts
 
 
@@ -40,11 +40,20 @@ class SubmitterRole:
         *,
         store: Optional[Store] = None,
         browser_worker: Optional[BrowserWorker] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.registry = registry
         self.store = store
         self.browser_worker = browser_worker
-        self.system_prompt = load_role_prompt("submitter")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            "submitter",
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     def check_gate(
         self,

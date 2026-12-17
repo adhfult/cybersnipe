@@ -16,7 +16,7 @@ from bounty_hunter.discovery.advisory_miner import AdvisoryCandidate
 from bounty_hunter.discovery.lead_queue import DiscoveryLead
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage
-from bounty_hunter.roles._common import load_role_prompt, parse_json_object
+from bounty_hunter.roles._common import parse_json_object, resolve_role_prompt
 
 _SAFE_SHA_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ACTIVE_HTTP_HINT_RE = re.compile(r"\b(curl|httpx|ffuf|nuclei|send http request|probe https://)\b", re.I)
@@ -95,11 +95,21 @@ class PlannerRole:
         *,
         role_name: str = "planner",
         cache_dir: Optional[Path | str] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.role_name = role_name
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _default_plans_dir()
-        self.system_prompt = load_role_prompt("planner")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            role_name,
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     def compute_cache_sha(
         self,

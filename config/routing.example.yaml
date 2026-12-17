@@ -55,8 +55,12 @@ roles:
   lead_analyst:
     provider: local_llama_server
     model: default
-    escalate_to: deepseek_reasoner
+    escalate_to: planner
     temperature: 0.1
+    # Optional extra prompt overlays (relative to config/prompts/ or $BOUNTY_WORKSPACE/prompts/):
+    # prompt_files:
+    #   - jobs/fix_bypass_miner.md
+    # prompt_append: ""
   planner:
     provider: deepseek
     model: deepseek-reasoner

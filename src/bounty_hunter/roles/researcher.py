@@ -23,7 +23,7 @@ from bounty_hunter.harnesses.base import (
 )
 from bounty_hunter.harnesses.native import NativeHarness
 from bounty_hunter.llm.router import LLMRouter
-from bounty_hunter.roles._common import load_role_prompt
+from bounty_hunter.roles._common import resolve_role_prompt
 from bounty_hunter.security import contracts
 
 
@@ -72,6 +72,9 @@ class ResearcherRole:
         store: Optional[Store] = None,
         fsm: Optional[StateMachine] = None,
         orchestrator: Optional[Orchestrator] = None,
+        job_name: Optional[str] = None,
+        workspace: Optional[Path | str] = None,
+        config: Any = None,
     ) -> None:
         self.router = router
         self.watchdog = watchdog or Watchdog()
@@ -84,7 +87,14 @@ class ResearcherRole:
         self.store = store
         self.fsm = fsm
         self.orchestrator = orchestrator
-        self.system_prompt = load_role_prompt("researcher")
+        self.job_name = job_name
+        self.system_prompt = resolve_role_prompt(
+            "researcher",
+            router=router,
+            job_name=job_name,
+            workspace=workspace,
+            config=config,
+        ).text
 
     def _resolve_researcher_family(self) -> str:
         if self.router is None:

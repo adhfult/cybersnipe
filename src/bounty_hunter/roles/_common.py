@@ -5,21 +5,63 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
+from bounty_hunter.core.config import LoadedConfig
 from bounty_hunter.core.models import ProgramDetail, utc_now
+from bounty_hunter.core.prompts import ComposedPrompt, PromptComposer
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
 
-def load_role_prompt(role_name: str) -> str:
-    """Load the platform- and harness-neutral prompt markdown for *role_name*."""
-    safe = "".join(ch for ch in str(role_name) if ch.isalnum() or ch in ("_", "-"))
-    path = _PROMPTS_DIR / f"{safe}.md"
-    if path.is_file():
-        return path.read_text(encoding="utf-8")
-    return f"# Role: {role_name}\n\nFail closed on missing, stale, ambiguous, or non-paying scope."
+def load_role_prompt(
+    role_name: str,
+    *,
+    family: Optional[str] = None,
+    model: Optional[str] = None,
+    job_name: Optional[str] = None,
+    workspace: Optional[Path | str] = None,
+    extra_files: Sequence[str] = (),
+    inline_append: str = "",
+    config: Optional[LoadedConfig] = None,
+) -> str:
+    """Load the layered prompt markdown for *role_name* plus optional model/job overlays."""
+    composer = PromptComposer(workspace=workspace, config=config)
+    return composer.compose(
+        role_name,
+        family=family,
+        model=model,
+        job_name=job_name,
+        extra_files=extra_files,
+        inline_append=inline_append,
+    ).text
+
+
+def resolve_role_prompt(
+    role_name: str,
+    router: Any = None,
+    *,
+    job_name: Optional[str] = None,
+    workspace: Optional[Path | str] = None,
+    config: Optional[LoadedConfig] = None,
+) -> ComposedPrompt:
+    """Resolve the composed prompt for *role_name* using active route family/model metadata."""
+    family: Optional[str] = None
+    model: Optional[str] = None
+    roles_map = getattr(router, "roles", None)
+    if isinstance(roles_map, Mapping):
+        route = roles_map.get(role_name)
+        if route is not None:
+            family = getattr(route, "family", None) or None
+            model = getattr(route, "model", None) or None
+    composer = PromptComposer(workspace=workspace, config=config)
+    return composer.compose(
+        role_name,
+        family=family,
+        model=model,
+        job_name=job_name,
+    )
 
 
 def parse_json_object(raw: str) -> dict[str, Any]:
