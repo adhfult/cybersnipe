@@ -78,8 +78,9 @@ DISPATCH_FLAG = WORKSPACE / 'state' / 'scout_dispatch.enabled'
 BODY = ('Public HackerOne directory and official policies only. Enumerate accessible directory '
         'pages, exclude non-paying or bounty-ineligible programs, and create at most one research '
         'handoff. Never contact target assets.\n\n'
-        'CONTINUATION TAKES PRIORITY: if a CONTINUATION block is supplied at the end of this '
-        'body, it names untested hypotheses from a previous run. In that case do NOT select a new '
+        'CONTINUATION TAKES PRIORITY: if a CONTINUATION block is supplied at the top of this '
+        'body (or in `continuation.md` in this case directory), it names untested hypotheses from '
+        'a previous run. In that case do NOT select a new '
         'program. Re-select the SAME program the leads came from and create the research card for '
         'it, carrying the leads. Depth compounds; a fresh program every hour compounds nothing. '
         'Only select a new program when there is no continuation block, or when the leads are '
@@ -196,7 +197,8 @@ BODY = ('Public HackerOne directory and official policies only. Enumerate access
         'reported honestly; never manufacture a candidate. The researcher must ALSO produce a '
         'fix packet (fix.patch + fix-test/ + fix.json with before/after exit codes) for any '
         'confirmed candidate -- a finding without a verified fix is not ready for review.\n'
-        'If a CONTINUATION block of open leads from a previous run is supplied below, paste it '
+        'If a CONTINUATION block of open leads from a previous run is supplied at the top of this '
+        'body (or in `continuation.md`), paste it '
         'verbatim into the research card body: the researcher must start from those leads rather '
         'than re-deriving work that was already done.\n'
         'If the program has public source code, also include in `selected`: '
@@ -220,6 +222,9 @@ BODY = ('Public HackerOne directory and official policies only. Enumerate access
         'scope to recent releases, pick the newest tag that the policy still covers. If the API '
         'returns 403 rate-limit, wait and retry once; if it still fails, set source_ref null and '
         'say so in source_ref_note rather than fabricating one.\n'
+        'MEMORY HYGIENE (OMH/RECALL): never store or trust memory/recall packs for whether a '
+        'program is active, cash-paying, in-scope, or granted -- only a fresh <=24h scope.json '
+        'and saved policy count.\n'
         'DO NOT name helper scripts after Python stdlib modules (inspect.py, json.py, types.py, '
         'os.py, ...). This directory is on sys.path, so such a file replaces the real module and '
         'crashes the next run before it starts. Prefix your scripts, e.g. `scout_inspect.py`.')
@@ -233,7 +238,9 @@ RESEARCH_BODY = (
     '<the check that should stop it>, then an attacker can <concrete impact>." Name all four '
     'parts or you have a hunch, not a hypothesis.\n\n'
     'REQUIRED SEQUENCE:\n'
-    '1. Read scope.json, any prior ledger.md, and the saved policy. Do not repeat prior work.\n'
+    '1. Read scope.json, any prior ledger.md, and the saved policy. Do not repeat prior work. '
+    'Never trust memory/recall packs (including OMH) for scope, active status, payout eligibility, '
+    'or active-testing grants -- only a fresh <=24h scope.json counts.\n'
     '2. Capability probe: local code execution, pinned-source read (if the program has source), '
     'proxy reachability, toolchain. Report honestly which are available; a missing capability '
     'is a fact to record, not a failure to hide.\n'
@@ -1806,26 +1813,52 @@ def tick(when, workspace=WORKSPACE, runner=subprocess.run, dispatchable=None):
         # would silently reuse a completed card, never executing. Check the existing card's
         # status first; only reuse it when it has not finished.
         existing = _card_for_case(case_dir, runner)
-        # Carry open leads from the previous run into this card, so the Scout hands them on.
+        # Carry open leads and settled programs from previous runs.
+        # Prepend them BEFORE the ~11.5 KB static BODY (and also persist full copies in case_dir)
+        # so OMH / Kanban readback truncation (~2-5 KB) can never hide them from the Scout.
         leads, lead_program = open_leads(workspace)
-        body = BODY
-        # Tell the Scout which programs are already fully audited, so it does not create a
-        # duplicate card for work the researcher finished. It cannot block such a card itself.
         settled = settled_programs(workspace)
-        if settled:
-            listed = ', '.join(sorted(settled)[:25])
-            body += ('\n\nALREADY SETTLED — do NOT select these programs; every hypothesis was '
-                     'closed in a previous run and re-selecting them wastes a full research '
-                     'cycle: ' + listed + '.\n')
         bypass_block, bypass_program, bypass_candidate = fix_bypass_candidate(workspace)
+        header_parts = []
+        continuation_text = ''
         if bypass_block:
-            body += '\n\n' + bypass_block
+            continuation_text = bypass_block
+            header_parts.append(
+                'FULL CONTINUATION: read `continuation.md` in this case dir if this body is '
+                'truncated.\n\n' + bypass_block
+            )
         elif leads:
-            body += '\n\n'
-            if lead_program:
-                body += (f'CONTINUE PROGRAM `{lead_program}` (https://hackerone.com/{lead_program}). '
-                         f'Do not pick a different program this run.\n\n')
-            body += leads
+            lead_header = (
+                f'CONTINUE PROGRAM `{lead_program}` (https://hackerone.com/{lead_program}). '
+                f'Do not pick a different program this run.\n\n'
+                if lead_program else ''
+            )
+            continuation_text = lead_header + leads
+            header_parts.append(
+                'FULL CONTINUATION: read `continuation.md` in this case dir if this body is '
+                'truncated.\n\n' + continuation_text
+            )
+        if continuation_text:
+            fd, tmp = tempfile.mkstemp(dir=case_dir, prefix='.cont-')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(continuation_text + '\n')
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, case_dir / 'continuation.md')
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+        if settled:
+            sorted_settled = sorted(settled)
+            write_state(case_dir / 'settled_programs.json', {'settled': sorted_settled})
+            listed = ', '.join(sorted_settled[:25])
+            header_parts.append(
+                'ALREADY SETTLED (full list in `settled_programs.json`) — do NOT select these '
+                'programs; every hypothesis was closed in a previous run and re-selecting them '
+                'wastes a full research cycle: ' + listed + '.'
+            )
+        body = ('\n\n'.join(header_parts) + '\n\n' + BODY) if header_parts else BODY
         if existing is not None and existing.get('status') in ('done', 'archived'):
             effective_dispatchable = dispatchable and gated
             packet = _run(build_command(when, workspace, effective_dispatchable,

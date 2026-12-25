@@ -201,6 +201,68 @@ class ScoutSchedulerTests(unittest.TestCase):
         # The base body mentions CONTINUATION as an instruction; the block itself is the heading.
         self.assertNotIn('## CONTINUATION — open leads', body)
 
+    def test_continuation_and_settled_prepended_and_saved_for_omh_truncation(self):
+        import tempfile
+        spec = importlib.util.spec_from_file_location('bounty_scout_tick', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        now = datetime.datetime(2026, 11, 11, 13, tzinfo=datetime.timezone.utc)
+        captured = []
+
+        def runner(args, **kw):
+            if 'create' in args:
+                captured.append(args)
+                class R:
+                    stdout = json.dumps({'id': 't_omh'})
+                return R()
+            class R:
+                stdout = '[]'
+            return R()
+
+        ledger = ("| hypothesis | approach | outcome | evidence |\n|---|---|---|---|\n"
+                  "| A1: missing authz on export | trace api.go:42 | "
+                  "**untested** — needs check | api.go |\n")
+        handoff = json.dumps({'selected': {'program': 'ExampleProg', 'handle': 'exampleprog',
+                                           'cash_paying': True, 'bounty_eligible': True}})
+        orig_settled = module.settled_programs
+        try:
+            module.settled_programs = lambda ws: {'alpha', 'beta'}
+            with tempfile.TemporaryDirectory() as temp:
+                ws = Path(temp)
+                prior = ws / 'cases' / 'scout-2026-11-11T12'
+                prior.mkdir(parents=True)
+                (prior / 'ledger.md').write_text(ledger, encoding='utf-8')
+                (prior / 'handoff.json').write_text(handoff, encoding='utf-8')
+                module.tick(now, ws, runner=runner, dispatchable=False)
+
+                scout_dir = module.scout_workspace(now, ws)
+                cont_file = scout_dir / 'continuation.md'
+                settled_file = scout_dir / 'settled_programs.json'
+                self.assertTrue(cont_file.is_file())
+                self.assertIn('CONTINUE PROGRAM `exampleprog`', cont_file.read_text(encoding='utf-8'))
+                self.assertIn('## CONTINUATION', cont_file.read_text(encoding='utf-8'))
+                self.assertEqual(
+                    json.loads(settled_file.read_text(encoding='utf-8')),
+                    {'settled': ['alpha', 'beta']},
+                )
+        finally:
+            module.settled_programs = orig_settled
+
+        body = captured[0][captured[0].index('--body') + 1]
+        base_idx = body.index('Public HackerOne directory and official policies only.')
+        cont_idx = body.index('## CONTINUATION')
+        prog_idx = body.index('CONTINUE PROGRAM `exampleprog`')
+        settled_idx = body.index('ALREADY SETTLED')
+        self.assertLess(prog_idx, base_idx)
+        self.assertLess(cont_idx, base_idx)
+        self.assertLess(settled_idx, base_idx)
+        self.assertLess(cont_idx, 2000)
+        self.assertLess(settled_idx, 2000)
+        self.assertIn('continuation.md', body[:base_idx])
+        self.assertIn('settled_programs.json', body[:base_idx])
+        self.assertIn('MEMORY HYGIENE', module.BODY)
+        self.assertIn('OMH', module.RESEARCH_BODY)
+
     def test_research_body_requires_the_hypothesis_contract(self):
         # The researcher card must demand hypothesis-first work, a local PoC with negative
         # controls, a duplicate search, and an honest zero-finding outcome.

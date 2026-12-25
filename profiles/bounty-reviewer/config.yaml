@@ -84,6 +84,7 @@ platform_toolsets:
 known_plugin_toolsets:
   cli:
     - a2a
+    - omh
 known_builtin_toolsets:
   cli:
     - browser
