@@ -213,8 +213,9 @@ class Hypothesis:
     target_asset: str = ""
     sink: str = ""
     entry_point: str = ""
-    status: str = "untested"  # untested | testing | confirmed | falsified | blocked | won_t_pursue
+    status: str = "untested"  # untested | testing | confirmed | falsified | blocked | won_t_pursue | note | half_finding
     evidence_refs: list[str] = field(default_factory=list)
+    chain_refs: list[str] = field(default_factory=list)
     next_step: str = ""
     branch_id: Optional[str] = None
     updated_at: datetime = field(default_factory=utc_now)

@@ -128,6 +128,34 @@ class WatchdogAndPivotTests(unittest.TestCase):
             self.assertEqual(chk.get_hypothesis("A1").status, "falsified")
             self.assertIn("enforces req.user", branch1.pruned_context)
 
+    def test_checklist_preserves_notes_and_half_findings_with_chain_refs(self):
+        with tempfile.TemporaryDirectory(prefix="bh-chk-notes-") as tmp:
+            case_dir = Path(tmp)
+            legacy = case_dir / "ledger.md"
+            legacy.write_text(
+                "| hypothesis | approach | outcome | evidence |\n"
+                "|---|---|---|---|\n"
+                "| N1: version header leaked | curl -I | **informational** — keep for later | headers.txt |\n"
+                "| H1: open redirect on /login | redirect param | **partial** — needs OAuth chain | oauth.md |\n"
+                "| H2: OAuth accepts loose redirect_uri | auth flow | **half_finding** — pair with H1 | oauth.md |\n",
+                encoding="utf-8",
+            )
+            chk = HypothesisChecklist.from_case_dir(case_dir)
+            self.assertEqual([h.id for h in chk.notes()], ["N1"])
+            self.assertEqual([h.id for h in chk.half_findings()], ["H1", "H2"])
+            self.assertEqual(chk.untested_hypotheses(), [])
+
+            chk.settle_hypothesis("H1", status="half_finding", chain_refs=["H2"], summary="chain into token theft")
+            chk.save(case_dir)
+
+            reloaded = HypothesisChecklist.from_case_dir(case_dir)
+            self.assertEqual(reloaded.get_hypothesis("H1").chain_refs, ["H2"])
+            self.assertEqual(reloaded.get_hypothesis("N1").status, "note")
+            rendered = (case_dir / "ledger.md").read_text(encoding="utf-8")
+            self.assertIn("## Preserved notes & half-findings", rendered)
+            self.assertIn("chains with: H2", rendered)
+            self.assertIn("**N1** [note]", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

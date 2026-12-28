@@ -45,6 +45,10 @@ def _map_status(outcome: str) -> str:
     low = outcome.lower().strip()
     if low.startswith(("confirmed", "finding")):
         return "confirmed"
+    if low.startswith(("half_finding", "half-finding", "half finding", "chain", "partial")):
+        return "half_finding"
+    if low.startswith(("note", "clue", "recon note", "informational")):
+        return "note"
     if low.startswith(("won't pursue", "wontfix", "not payable", "not submittable")):
         return "won_t_pursue"
     if low.startswith("blocked"):
@@ -86,12 +90,21 @@ class HypothesisChecklist:
     def untested_hypotheses(self) -> list[Hypothesis]:
         return [h for h in self.hypotheses if h.status in ("untested", "testing")]
 
+    def notes(self) -> list[Hypothesis]:
+        """Return durable recon/learning notes kept for later chaining (never deleted)."""
+        return [h for h in self.hypotheses if h.status == "note"]
+
+    def half_findings(self) -> list[Hypothesis]:
+        """Return partial weaknesses retained until combined into a complete chain."""
+        return [h for h in self.hypotheses if h.status == "half_finding"]
+
     def settle_hypothesis(
         self,
         hypothesis_id: str,
         *,
         status: str,
         evidence_refs: Optional[list[str]] = None,
+        chain_refs: Optional[list[str]] = None,
         summary: str = "",
     ) -> Hypothesis:
         hyp = self.get_hypothesis(hypothesis_id)
@@ -102,6 +115,10 @@ class HypothesisChecklist:
             for ref in evidence_refs:
                 if ref not in hyp.evidence_refs:
                     hyp.evidence_refs.append(ref)
+        if chain_refs:
+            for ref in chain_refs:
+                if ref not in hyp.chain_refs:
+                    hyp.chain_refs.append(ref)
         if summary:
             hyp.next_step = summary
         hyp.updated_at = utc_now()
@@ -170,6 +187,7 @@ class HypothesisChecklist:
                     "entry_point": h.entry_point,
                     "status": h.status,
                     "evidence_refs": list(h.evidence_refs),
+                    "chain_refs": list(h.chain_refs),
                     "next_step": h.next_step,
                     "branch_id": h.branch_id,
                 }
@@ -191,6 +209,7 @@ class HypothesisChecklist:
                 entry_point=str(item.get("entry_point") or ""),
                 status=str(item.get("status") or "untested"),
                 evidence_refs=list(item.get("evidence_refs") or []),
+                chain_refs=list(item.get("chain_refs") or []),
                 next_step=str(item.get("next_step") or ""),
                 branch_id=item.get("branch_id"),
             )
@@ -220,6 +239,14 @@ class HypothesisChecklist:
             for idx, h in enumerate(untested, start=1):
                 step = h.next_step or h.approach or h.statement
                 lines.append(f"{idx}. **{h.id}** — {step}")
+        preserved = self.half_findings() + self.notes()
+        if preserved:
+            lines.append("")
+            lines.append("## Preserved notes & half-findings")
+            for h in preserved:
+                chains = f" (chains with: {', '.join(h.chain_refs)})" if h.chain_refs else ""
+                detail = h.next_step or h.approach or h.statement
+                lines.append(f"- **{h.id}** [{h.status}]{chains} — {detail}")
         if self.environment_facts:
             lines.append("")
             lines.append("## Environment facts")
