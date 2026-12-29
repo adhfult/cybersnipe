@@ -55,3 +55,11 @@ the Git directory with the package.
 The standalone wheel has a separate signing namespace. Follow the
 [CyberSnipe standalone verification procedure](docs/STANDALONE.md#signing-and-verification)
 with trusted tools before installing a downloaded release.
+
+## CyberSnipe assurance
+
+Read the [threat model](docs/THREAT_MODEL.md), [checkpoint and credential
+guide](docs/ASSURANCE.md) and [independent review checklist](docs/REVIEW.md).
+For a local test kit, build from the reviewed development environment with
+`.venv/bin/python -m tools.prepare_review dist/CyberSnipe-TEST.zip`.
+The temporary signer is discarded. Keep test and production trust separate.

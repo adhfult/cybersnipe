@@ -511,8 +511,11 @@ class Store:
             raise ValueError("now must be timezone-aware")
         with self.write_txn():
             row = self.conn.execute(
-                """SELECT a.* FROM approvals AS a JOIN cases AS c ON c.case_id = a.case_id
+                """SELECT a.*, p.verified_at AS program_verified FROM approvals AS a JOIN cases AS c ON c.case_id = a.case_id
+                   JOIN programs AS p ON p.program_key = c.program_key
                    WHERE a.approval_id = ? AND c.scope_hash = a.scope_hash
+                     AND p.scope_hash = a.scope_hash AND p.submission_state = 'open'
+                     AND p.cash_paying = 1 AND p.cash_bounty_verified = 1 AND p.offers_bounties = 1
                      AND a.expired_at IS NULL AND a.revoked_at IS NULL
                      AND a.consumed = 0 AND a.approved = 1""",
                 (approval_id,),
@@ -530,6 +533,16 @@ class Store:
                     "UPDATE approvals SET approved = 0, expired_at = ? WHERE approval_id = ?",
                     (_iso(current), approval_id),
                 )
+                return False
+            # Check the current program under the same lock as the one-use decision.
+            try:
+                verified = datetime.fromisoformat(row["program_verified"])
+                if verified.utcoffset() is None:
+                    return False
+                age = current.astimezone(timezone.utc) - verified.astimezone(timezone.utc)
+            except (ValueError, TypeError, OverflowError):
+                return False
+            if not timedelta(0) <= age <= CEILING:
                 return False
             record = ApprovalRecord(
                 approval_id=row["approval_id"], case_id=row["case_id"], finding_id=row["finding_id"],

@@ -110,6 +110,8 @@ class OfflineReliability(unittest.TestCase):
                    (NOW.isoformat(),))
         db.execute("INSERT INTO cases(case_id,program_key,workspace_path,scope_hash,status,created_at,updated_at) "
                    "VALUES ('c','p','','s','test',?,?)", (NOW.isoformat(), NOW.isoformat()))
+        db.execute("UPDATE programs SET submission_state='open', offers_bounties=1, cash_paying=1, "
+                   "cash_bounty_verified=1, verified_at=?", (NOW.isoformat(),))
         cases = itertools.product([-1, 0, 86400, 86401], *([(False, True)] * 4))
         for n, (age, owner, approved, consumed, bound) in enumerate(cases):
             with self.subTest(n=n):

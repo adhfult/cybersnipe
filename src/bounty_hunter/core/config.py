@@ -103,6 +103,9 @@ def _prompt_warnings(cfg: LoadedConfig, paths, section: str, owner: str) -> list
 def _validate_pipeline(cfg: LoadedConfig) -> list[ConfigDiagnostic]:
     diagnostics = []
     pipe = cfg.pipeline.get("pipeline", {})
+    for key in ("dispatch_enabled", "cron_paused", "allow_active_testing_default"):
+        if key in pipe and type(pipe[key]) is not bool:
+            diagnostics.append(ConfigDiagnostic("fail", "pipeline", f"{key} must be boolean"))
     for key in ("max_scope_age_hours", "max_review_age_hours", "max_approval_age_hours"):
         if key not in pipe:
             continue

@@ -164,6 +164,8 @@ def test_dashboard_protection_and_redaction(tmp_path, capsys):
             code, headers, body = request(Authorization=auth)
             assert code == 200 and "1.0.0 available" in body and body.count('class="spark"') == 4
             assert '<title>CyberSnipe · Overview</title>' in body and '</svg>CyberSnipe</div>' in body
+            assert "Bounty safeguards" in body and "Local policy settings" in body
+            assert "Not recorded" in body
             assert "2 of 2 passed" in body and body.count("<summary>") == 2
             assert "hidden-fixture" not in body and str(tmp_path) not in body
             assert headers["Cache-Control"] == "no-store"
@@ -186,6 +188,7 @@ def test_dashboard_protection_and_redaction(tmp_path, capsys):
             code, headers, data = request("/diagnostics.json", Authorization=auth)
             assert code == 200 and "attachment" in headers["Content-Disposition"]
             assert "hidden-fixture" not in data and str(tmp_path) not in data
+            assert "controls" not in data and "security" not in data and "snapshot" not in data
             assert len(json.loads(data)["history"]["samples"]) == 2
             for query in ("start=bad", "start=2026-05-01&end=2026-01-01", "theme=red", "x=1", "end=&end="):
                 assert request("/?" + query, Authorization=auth)[0] == 400

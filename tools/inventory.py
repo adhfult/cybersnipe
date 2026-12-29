@@ -110,7 +110,7 @@ MAINTENANCE_MODULES = {
     "bounty_hunter", "bounty_hunter.maintenance", "bounty_hunter.dashboard", "bounty_hunter.dashboard_view",
     *("bounty_hunter.core." + key for key in (
         "diagnostics", "config", "settings", "config_io", "history", "routines", "capabilities",
-        "schema", "recovery", "plans", "reports",
+        "schema", "recovery", "plans", "reports", "checkpoints", "credentials",
     )),
 }
 

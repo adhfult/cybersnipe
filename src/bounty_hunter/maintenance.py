@@ -48,6 +48,15 @@ def _parser():
     tick.add_argument("--dry-run", action="store_true")
     _job_options(schedule, configure, check)
     dashboard = command("dashboard", "serve a read-only local dashboard", output=False)
+    dashboard.add_argument("--audit-head", help="last trusted checkpoint digest")
+    dashboard.add_argument("--keyring", action="store_true", help="require Linux Secret Service")
+    audit = command("audit", "compare or record a private security checkpoint")
+    audit.add_argument("--expect", help="previous externally retained head or empty")
+    audit.add_argument("--record", action="store_true")
+    audit.add_argument("--accept", help="reviewed snapshot digest required to record")
+    password = command("credential", "manage the dashboard password in Linux Secret Service")
+    password.add_argument("action", choices=("set", "rotate", "forget"))
+    password.add_argument("--apply", action="store_true")
     dashboard.add_argument("--port", type=int, default=0)
     dashboard.add_argument("--available-version", help="version from a trusted local release notice")
     return parser
@@ -107,6 +116,16 @@ def _single(args, now):
     if args.command == "backup":
         return {"database_version": snapshot(args.source, args.destination)}
     workspace = resolve_workspace(args.workspace)
+    if args.command == "credential":
+        from .core.credentials import manage
+        return manage(workspace, args.action, apply=args.apply)
+    if args.command == "audit":
+        from .core import checkpoints
+        if args.record:
+            return checkpoints.record(workspace, now, expect=args.expect, accept=args.accept)
+        if args.accept is not None:
+            raise ValueError("unexpected acceptance")
+        return checkpoints.inspect(workspace, expect=args.expect)
     samples = workspace / "state/diagnostics.sqlite3"
     if args.command in {"configure", "tick"}:
         from .core.plans import configure, inspect_plan, tick
@@ -158,7 +177,8 @@ def main(argv=None) -> int:
     try:
         if args.command == "dashboard":
             from .dashboard import serve
-            serve(resolve_workspace(args.workspace), args.port, args.available_version)
+            serve(resolve_workspace(args.workspace), args.port, args.available_version,
+                  keyring=args.keyring, audit_head=args.audit_head)
             return 0
         if args.command == "schedule":
             return _schedule(args)

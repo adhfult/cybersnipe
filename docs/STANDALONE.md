@@ -139,3 +139,7 @@ python3 -I tools/verify_review.py "$REVIEW_DIR" --admin-version 0.3.0 \
 The verifier expects the wheel, `SHA256SUMS` and `SHA256SUMS.sig` in
 `REVIEW_DIR`. Never infer approval from an unsigned checksum or an
 untrusted signing key. The full application uses a different namespace.
+
+For private review checkpoints and optional Linux dashboard password storage,
+see [Safeguards](ASSURANCE.md). The [offline test kit](REVIEW.md) exercises
+signature verification and fresh-environment installation using a disposable key.

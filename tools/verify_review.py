@@ -44,6 +44,35 @@ def verify_admin(review: Path, signers: Path, identity: str, version: str) -> di
     return {"version": version, "artifacts_verified": 1}
 
 
+def install_admin(review: Path, signers: Path, identity: str, version: str, destination: Path) -> dict:
+    """Verify a private copy and install only those bytes in a fresh local environment."""
+    import os
+    import sys
+    import tempfile
+    import venv
+
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("invalid version")
+    target = destination.absolute()
+    if target.resolve() != target or not target.parent.is_dir() or os.path.lexists(target):
+        raise ValueError("choose an unused destination in a trusted directory")
+    wheel = f"workspace_care-{version}-py3-none-any.whl"
+    with tempfile.TemporaryDirectory() as folder:
+        stage = Path(folder)
+        for name in (wheel, "SHA256SUMS", "SHA256SUMS.sig"):
+            (stage / name).write_bytes(_read(review, name))
+        result = verify_admin(stage, signers.resolve(strict=True), identity, version)
+        target.mkdir(mode=0o700)
+        venv.EnvBuilder(with_pip=True).create(target)
+        python = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
+        env["PIP_CONFIG_FILE"] = os.devnull
+        subprocess.run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                        "install", "--no-index", "--no-deps", "--no-cache-dir", stage / wheel],
+                       cwd=stage, env=env, check=True, capture_output=True, timeout=90)
+    return dict(result, installed=True)
+
+
 def verify(review: Path, signers: Path, identity: str, *, artifacts: Path | None = None) -> dict:
     """Authenticate the exact report set before trusting names, digests or metadata."""
     checksums = _authenticated(review, signers, identity, "bounty-hunter-release")
@@ -86,12 +115,17 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--artifacts", type=Path)
     mode.add_argument("--admin-version", help="expected standalone wheel version")
+    parser.add_argument("--install-to", type=Path, help="install a verified standalone wheel into a new venv")
     args = parser.parse_args()
+    if args.install_to and not args.admin_version:
+        parser.error("--install-to requires --admin-version")
     try:
-        if args.admin_version is not None:
+        if args.install_to:
+            result = install_admin(args.review, args.signers, args.identity, args.admin_version, args.install_to)
+        elif args.admin_version is not None:
             result = verify_admin(args.review, args.signers, args.identity, args.admin_version)
         else:
             result = verify(args.review, args.signers, args.identity, artifacts=args.artifacts)
         print(json.dumps(result))
-    except (KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired):
-        parser.exit(1, "Signature, evidence or artifact verification failed.\n")
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        parser.exit(1, "Signature, evidence or installation check failed.\n")

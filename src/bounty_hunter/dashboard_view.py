@@ -165,6 +165,42 @@ def _runs(samples):
       {''.join(_run(row) for row in samples)}{empty}</div>'''
 
 
+def _safety(info):
+    policy = info["policy"]
+    audit = info["audit"]
+    state = audit["state"]
+    check = {
+        "uninitialized": "Not recorded", "consistent": "Matches snapshot",
+        "changed": "Changes detected", "head_mismatch": "Head mismatch",
+        "invalid": "Unavailable or broken",
+    }[state]
+    warnings = state in {"changed", "head_mismatch", "invalid"} or not info["restricted"]
+    changed = ", ".join(audit.get("changed", []))
+    flags = _pairs([
+        ("Dispatch", policy.get("dispatch", "Unknown")),
+        ("Scheduled research", policy.get("scheduled", "Unknown")),
+        ("Active testing default", policy.get("testing", "Unknown")),
+        ("Public reports", "Owner decision required"),
+    ])
+    integrity = _pairs([
+        ("Checkpoint", check),
+        ("External head", "Matched" if audit.get("anchored") else "Unverified"),
+        ("Changed groups", changed or "—"),
+        ("Dashboard access", "Local only · Read-only"),
+        ("Credential source", info["source"]),
+    ])
+    alert = '<p class="notice" role="alert">Review workspace safeguards before relying on this configuration.</p>' if warnings else ""
+    return f'''<button class="tool safety{' attention' if warnings else ''}" popovertarget="safety"
+      aria-label="Safeguards" title="Safeguards">{_icon("lock")}<span>Safeguards</span></button>
+      <section id="safety" popover aria-labelledby="policy-title">
+      <button class="tool close" popovertarget="safety" popovertargetaction="hide" aria-label="Close safeguards">{_icon("bad")}</button>
+      <h2 id="policy-title">{_icon("lock")}Bounty safeguards</h2>
+      <p>Local policy settings only. Confirm current authorization separately.</p>{alert}{flags}
+      <h2>Integrity &amp; privacy</h2>{integrity}
+      <p>Checkpoints cover local decisions and settings. Verify the latest head against a copy kept outside the workspace.</p>
+      </section>'''
+
+
 def _toolbar(report, theme):
     span = report["range_utc"]
     query = escape(urlencode({"start": span["start"], "end": span["end"]}))
@@ -173,6 +209,7 @@ def _toolbar(report, theme):
     if span["start"] or span["end"]:
         dates = f'{span["start"] or "Start"} – {span["end"] or "Latest"}'
     return f'''<header><h1>Overview</h1>
+      {_safety(report["security"]) if "security" in report else ""}
       <a class="tool theme" aria-label="{switch.capitalize()} mode" title="{switch.capitalize()} mode"
         href="/?{query}&amp;theme={switch}">{_icon(switch)}</a>
       <a class="tool refresh" href="" aria-label="Refresh" title="Refresh">{_icon("refresh")}</a>

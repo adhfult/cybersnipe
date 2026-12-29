@@ -24,11 +24,11 @@ def window(start="", end=""):
     return first, until
 
 
-def summary(workspace, *, start="", end="", limit=48):
+def summary(workspace, *, start="", end="", limit=48, include_controls=False):
     workspace = resolve_workspace(workspace)
     first, until = window(start, end)
     now = datetime.now(timezone.utc)
-    report = status(workspace)
+    report = status(workspace, include_controls=include_controls)
     # Keep billing and operational counters out of downloadable reports.
     database = report["database"]
     report["database"] = {k: database[k] for k in ("state", "version", "integrity", "bytes") if k in database}

@@ -41,12 +41,14 @@ def database(tmp_path):
         store.conn.execute("""
             INSERT INTO programs(program_key,platform,handle,name,program_url,policy_url,
                 submission_state,updated_at,scope_hash,detail_json)
-            VALUES ('p','test','test','test','','','',?,'scope','{}')
+            VALUES ('p','test','test','test','','','open',?,'scope','{}')
         """, (NOW.isoformat(),))
         store.conn.execute("""
             INSERT INTO cases(case_id,program_key,workspace_path,scope_hash,status,created_at,updated_at)
             VALUES ('c','p','','scope','test',?,?)
         """, (NOW.isoformat(), NOW.isoformat()))
+        store.conn.execute("UPDATE programs SET submission_state='open', offers_bounties=1, cash_paying=1, "
+                   "cash_bounty_verified=1, verified_at=?", (NOW.isoformat(),))
         yield store
 
 
@@ -114,3 +116,41 @@ def test_closed_age_boundary():
     assert not permits_consumption(RECORD, **BINDING, revoked=True, now=NOW)
     assert not permits_consumption(RECORD, **BINDING, revoked=False, now=NOW + timedelta(hours=25),
                                    max_age=timedelta(hours=48))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("submission_state", "paused"), ("submission_state", ""), ("scope_hash", "other"),
+    ("scope_hash", ""), ("cash_paying", 0), ("cash_bounty_verified", 0),
+    ("offers_bounties", 0), ("verified_at", None), ("verified_at", "bad date"),
+    ("verified_at", NOW.replace(tzinfo=None).isoformat()),
+    ("verified_at", (NOW - timedelta(hours=25)).isoformat()),
+    ("verified_at", (NOW + timedelta(seconds=1)).isoformat()),
+])
+def test_program_change_after_owner_decision_blocks_consumption(database, field, value):
+    database.save_approval(RECORD)
+    database.conn.execute(f"UPDATE programs SET {field}=?", (value,))
+    assert not database.consume_approval_atomic("id", **BINDING, now=NOW)
+    assert database.conn.execute("SELECT consumed FROM approvals").fetchone()[0] == 0
+
+
+def test_checkpoint_tracks_owner_decisions_and_attached_program(database, tmp_path):
+    from bounty_hunter.core import checkpoints
+
+    root = tmp_path / "workspace"
+    (root / "state").mkdir(parents=True)
+    dest = root / "state/pipeline.db"
+    with closing(sqlite3.connect(dest)) as copy:
+        database.conn.backup(copy)
+    with closing(Store(dest)) as store:
+        def checkpoint(head):
+            return checkpoints.record(root, NOW, expect=head, accept=checkpoints.inspect(root)["snapshot"])["head"]
+        first = checkpoint("empty")
+        store.save_approval(replace(RECORD, finding_id="private-canary"))
+        assert checkpoints.inspect(root, expect=first)["changed"] == ["decisions"]
+        second = checkpoint(first)
+        store.conn.execute("UPDATE programs SET submission_state='paused'")
+        assert checkpoints.inspect(root, expect=second)["changed"] == ["decisions"]
+        third = checkpoint(second)
+        assert store.revoke_approval("id", now=NOW)
+        assert checkpoints.inspect(root, expect=third)["changed"] == ["decisions"]
+        assert b"private-canary" not in (root / "state" / checkpoints.NAME).read_bytes()

@@ -27,7 +27,21 @@ def resolve_workspace(explicit: Path | None) -> Path:
 INPUT_ERRORS = (OSError, sqlite3.Error, StoreBindingError, ValueError, OverflowError)
 
 
-def status(workspace: Path) -> dict:
+def _controls(cfg):
+    pipe = cfg.pipeline.get("pipeline")
+    if not isinstance(pipe, dict):
+        return {}
+    def flag(key, yes, no):
+        value = pipe.get(key)
+        return yes if value is True else no if value is False else "Unknown"
+    return {
+        "dispatch": flag("dispatch_enabled", "Enabled", "Disabled"),
+        "scheduled": flag("cron_paused", "Paused", "Unpaused"),
+        "testing": flag("allow_active_testing_default", "Enabled", "Disabled"),
+    }
+
+
+def status(workspace: Path, *, include_controls=False) -> dict:
     workspace = resolve_workspace(workspace)
     start = perf_counter()
     cpu = process_time()
@@ -36,6 +50,8 @@ def status(workspace: Path) -> dict:
         diagnostics, providers = inspect_loaded(cfg)
         config = {"failures": sum(d.level == "fail" for d in diagnostics),
                   "warnings": sum(d.level == "warn" for d in diagnostics)}
+        if include_controls:
+            config["controls"] = _controls(cfg)
         if providers is not None:
             config["providers"] = providers
     except Exception:

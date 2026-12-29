@@ -161,3 +161,15 @@ def test_signature_and_artifacts(tmp_path):
     (admin / name).write_bytes(b"changed")
     with pytest.raises(ValueError, match="mismatch"):
         verify_admin(admin, signers, "fixture", "0.0.1")
+
+
+def test_installer_rejects_unsigned_or_existing_destination(tmp_path):
+    from tools.verify_review import install_admin
+    destination = tmp_path / "new"
+    with pytest.raises(ValueError):
+        install_admin(tmp_path, tmp_path / "signers", "fixture", "0.3.0", destination)
+    assert not destination.exists()
+    destination.mkdir()
+    with pytest.raises(ValueError, match="unused"):
+        install_admin(tmp_path, tmp_path / "signers", "fixture", "0.3.0", destination)
+    assert not list(destination.iterdir())
