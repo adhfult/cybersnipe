@@ -86,7 +86,7 @@ class PortableMaintenance(unittest.TestCase):
         from bounty_hunter.dashboard import make_server
         with make_server(self.workspace, 0, None, secrets.token_urlsafe(32)) as server:
             self.assertEqual(server.server_address[0], "127.0.0.1")
-            self.assertIn(b".metric", server.css)
+            self.assertIn(b".metric", server.assets["/dashboard.css"][0])
         self.assertFalse(list(self.workspace.iterdir()))
 
     def test_invalid_configuration_hides_values(self):

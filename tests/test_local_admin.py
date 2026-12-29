@@ -147,11 +147,12 @@ def test_dashboard_protection_and_redaction(tmp_path, capsys):
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
 
-        def request(path="/", method="GET", **headers):
+        def request(path="/", method="GET", *, binary=False, **headers):
             with closing(HTTPConnection(*server.server_address, timeout=4)) as client:
                 client.request(method, path, headers=headers)
                 response = client.getresponse()
-                return response.status, response.headers, response.read().decode()
+                data = response.read()
+                return response.status, response.headers, data if binary else data.decode()
 
         try:
             assert request()[0] == 401
@@ -165,7 +166,20 @@ def test_dashboard_protection_and_redaction(tmp_path, capsys):
             assert "hidden-fixture" not in body and str(tmp_path) not in body
             assert headers["Cache-Control"] == "no-store"
             assert "default-src 'none'" in headers["Content-Security-Policy"]
-            assert request("/dashboard.css", Authorization=auth)[0] == 200
+            assert '<body class="dark">' in body and 'id="failed"' in body and 'id="history"' in body
+            assert '<script' not in body and 'popover' in body and 'No failures in this selection' in body
+            assert '<body class="light">' in request("/?theme=light", Authorization=auth)[2]
+            for path, mime in (("/dashboard.css", "text/css"), ("/dashboard.svg", "image/svg+xml"),
+                               ("/geist.woff2", "font/woff2")):
+                assert request(path)[0] == 401
+                code, headers, asset = request(path, Authorization=auth, binary=True)
+                assert code == 200 and headers.get_content_type() == mime
+                assert headers["Cache-Control"] == "no-store"
+                if path.endswith(".css"):
+                    assert b"prefers-reduced-motion" in asset and b"@font-face" in asset
+                if path.endswith(".woff2"):
+                    assert asset.startswith(b"wOF2")
+            assert request("/Geist-OFL.md", Authorization=auth)[0] == 404
             assert request("/diagnostics.json")[0] == 401
             code, headers, data = request("/diagnostics.json", Authorization=auth)
             assert code == 200 and "attachment" in headers["Content-Disposition"]

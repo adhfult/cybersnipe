@@ -106,10 +106,17 @@ Do not put it in a command argument or a URL. A free port is selected
 by default. Use `--port` for a fixed local port. Ctrl+C stops the server.
 
 The server binds only to 127.0.0.1, uses HTTP Basic authentication and
-serves a fixed page and stylesheet. It has no write endpoints. HTTP
+serves a fixed page, stylesheet, font and landscape illustration. It has no write endpoints. HTTP
 traffic is unencrypted. Never expose it through a public proxy or port
 forward. Use a trusted single-user computer. Closing the browser tab
 does not stop the process or clear cached browser credentials.
+
+The dashboard starts in dark mode. Use the sun or moon to switch themes.
+Use the sidebar or mobile navigation to jump to a section. Under **Maintenance
+history**, **Failed** narrows the table to failed checks. The charts and
+export still cover the whole date selection. Open **Date range** to change
+the selection and press Escape to dismiss it. Use a modern browser with
+HTML popover support. Motion follows the system reduced-motion setting.
 
 Refresh to read current health. The badge concerns the current workspace.
 A failed recovery drill appears separately. Without filters the four charts show the last 48

@@ -14,26 +14,67 @@ def _time(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%d %b · %H:%M:%S")
 
 
-def _spark(values):
+# Paths share a 24-unit grid and inherit the surrounding control's color.
+_ICONS = {
+    "overview": "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    "history": "M3 5v5h5M3 10a9 9 0 1 1 1.5 7M12 7v5l3 2",
+    "schedule": "M6 4h12q2 0 2 2v13q0 2-2 2H6q-2 0-2-2V6q0-2 2-2zM8 2v5m8-5v5M4 10h16M8 14h1m3 0h1m3 0h.1M8 17h1m3 0h1",
+    "storage": "M3 14l3-10h12l3 10M5 13h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2v-3q0-2 2-2zM7 16.5h.1m3 0h.1",
+    "health": "M2 12h5l3-9 4 18 3-9h5",
+    "system": "M5 3h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V5q0-2 2-2zM12 16v5m-4 0h8",
+    "lock": "M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8.5 12l2.5 2.5 5-5",
+    "download": "M12 3v12m-5-5 5 5 5-5M4 15v4q0 2 2 2h12q2 0 2-2v-4",
+    "refresh": "M20 4v6h-6M4 20v-6h6M20 10a8.3 8.3 0 0 0-15.7-1M4 14a8.3 8.3 0 0 0 15.7 1",
+    "light": "M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+    "dark": "M20.8 14.3A9 9 0 0 1 9.7 3.2 9 9 0 1 0 20.8 14.3z",
+    "arrow": "M4 12h16m-6-6 6 6-6 6",
+    "down": "M6 9l6 6 6-6",
+    "good": "M5 12l4.5 4.5L19 7",
+    "bad": "M6 6l12 12M6 18 18 6",
+    "idle": "M5 12h14",
+    "duration_ms": "M20 14a8 8 0 1 1-16 0 8 8 0 1 1 16 0M10 2h4m-2 0v4m0 8 3-4m3-2 2-2",
+    "cpu_ms": "M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6 0V2M9 19v3m6 0v-3M2 9h3m0 6H2m17-6h3m0 6h-3",
+    "rss_kib": "M2 6h20v12H2zM6 10v3m4-3v3m4-3v3m4-3v3M5 18v2m4-2v2m6-2v2m4-2v2",
+    "db_bytes": "M4 6a8 3 0 1 1 16 0 8 3 0 1 1-16 0v12a8 3 0 1 0 16 0V6M4 12a8 3 0 1 0 16 0",
+}
+
+
+def _icon(name):
+    return (f'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">'
+            f'<path d="{_ICONS[name]}"/></svg>')
+
+
+def _spark(values, key, unit):
     if len(values) < 2:
-        return '<div class="empty">Two samples needed for a trend</div>'
+        return '<div class="empty">Trend needs two samples</div>'
     high, low = max(values), min(values)
+    step = 240 / (len(values) - 1)
     points = []
     for index, value in enumerate(values):
-        x = 240 * index / (len(values) - 1)
-        y = 21 if high == low else 37 - 32 * (value - low) / (high - low)
-        points.append(f"{x:.1f},{y:.1f}")
-    line = " ".join(points)
-    return f'''<svg class="spark" viewBox="0 0 240 42" preserveAspectRatio="none" role="img"
-      aria-label="Recorded range {low:.2f} to {high:.2f}, oldest first">
-      <polygon points="0,42 {line} 240,42"/><polyline points="{line}"/></svg>'''
+        x = step * index
+        y = 22 if high == low else 37 - 32 * (value - low) / (high - low)
+        # Horizontal tangents ease between observations without overshooting their range.
+        if index:
+            bend = step * .38
+            points.append(f"C{x-step+bend:.1f} {previous:.1f} {x-bend:.1f} {y:.1f} {x:.1f} {y:.1f}")
+        else:
+            points.append(f"M0 {y:.1f}")
+        previous = y
+    line = "".join(points)
+    label = f"Recorded range {low:.2f} to {high:.2f} {unit}, oldest first"
+    return f'''<svg class="spark" viewBox="0 0 240 52" preserveAspectRatio="none" role="img"
+      aria-label="{label}"><title>{label}</title>
+      <defs><linearGradient id="{key}" x2="0" y2="1">
+      <stop stop-color="currentColor" stop-opacity=".32"/>
+      <stop offset="1" stop-color="currentColor" stop-opacity=".015"/></linearGradient></defs>
+      <path fill="url(#{key})" d="{line}L240 52H0Z"/><path class="line" d="{line}"/></svg>'''
 
 
 def _metric(label, value, unit, samples, key, scale=1):
     trend = [s[key] / scale for s in reversed(samples) if s[key] is not None]
     text = "—" if value is None else f"{value / scale:,.2f}"
-    return f'''<section class="metric"><h2>{label}</h2><strong>{text}</strong> <small>{unit}</small>
-      {_spark(trend)}</section>'''
+    return f'''<section class="metric"><h2>{_icon(key)}{label}</h2>
+      <strong>{text}</strong> <small>{unit}</small>{_spark(trend, key, unit)}</section>'''
 
 
 def _metrics(report, samples):
@@ -67,89 +108,135 @@ def _versions(available):
 
 def _table(samples):
     if not samples:
-        return '<p class="blank">No samples in this selection. Reset the dates or record a new check.</p>'
+        return '<p class="blank">No checks in this selection. Reset the dates or record a check.</p>'
     rows = []
+    failed = 0
     for row in samples:
         style, label = ("good", "Passed") if row["healthy"] else ("bad", "Failed")
+        failed += int(not row["healthy"])
         outcome = escape(row["outcome"].replace("_", " ").capitalize())
-        rows.append(f'''<tr><td>{_time(row["recorded"])}</td><td>{escape(row["job"].capitalize())}</td>
-          <td><span class="{style}">{label}</span></td><td>{outcome}</td>
+        job = {"status": "Status check", "checkup": "Checkup", "backup": "Backup"}[row["job"]]
+        rows.append(f'''<tr class="{style}"><td>{job}<small>{outcome}</small></td>
+          <td>{_time(row["recorded"])}</td><td><span>{label}</span></td>
           <td>{row["duration_ms"]:,.1f} ms</td></tr>''')
-    return f'''<div class="scroll"><table><thead><tr><th>Time · UTC</th><th>Job</th><th>Result</th>
-        <th>Detail</th><th>Duration</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'''
+    empty = '' if failed else '<tr class="none"><td colspan="4">No failures in this selection.</td></tr>'
+    return f'''<div class="pick"><label><input type="radio" name="result" checked>All {len(rows)}</label>
+      <label><input type="radio" name="result" id="failed">Failed {failed}</label></div>
+      <div class="scroll" tabindex="0" role="region" aria-label="Maintenance records"><table>
+      <thead><tr><th>Job</th><th>Time · UTC</th><th>Result</th><th>Duration</th></tr></thead>
+      <tbody>{"".join(rows)}{empty}</tbody></table></div>'''
 
 
 def _toolbar(report, theme):
     span = report["range_utc"]
     query = escape(urlencode({"start": span["start"], "end": span["end"]}))
     switch = "light" if theme == "dark" else "dark"
-    return f'''<form action="/" method="get" class="filters">
+    dates = "Date range"
+    if span["start"] or span["end"]:
+        dates = f'{span["start"] or "Start"} – {span["end"] or "Latest"}'
+    return f'''<header><h1>Overview</h1>
+      <a class="tool theme" aria-label="{switch.capitalize()} mode" title="{switch.capitalize()} mode"
+        href="/?{query}&amp;theme={switch}">{_icon(switch)}</a>
+      <a class="tool refresh" href="" aria-label="Refresh" title="Refresh">{_icon("refresh")}</a>
+      <button class="tool dates{" filtered" if span["start"] or span["end"] else ""}" popovertarget="dates" aria-label="Date range">
+      {_icon("schedule")}<span>{dates}</span>{_icon("down")}</button>
+      <form id="dates" popover action="/" method="get">
       <input type="hidden" name="theme" value="{theme}">
-      <label>From UTC<input type="date" name="start" value="{span['start']}"></label>
-      <label>Through UTC<input type="date" name="end" value="{span['end']}"></label>
-      <button>Apply</button><a class="quiet" href="/?theme={theme}">Reset</a>
-      <a class="quiet theme" href="/?{query}&amp;theme={switch}">{switch.capitalize()} mode</a>
-      <a class="export" href="/diagnostics.json?{query}" download>Export JSON</a>
-    </form>'''
+      <label>From UTC<input type="date" min="1970-01-01" name="start" value="{span['start']}"></label>
+      <label>Through UTC<input type="date" min="1970-01-01" name="end" value="{span['end']}"></label>
+      <a class="tool" href="/?theme={theme}">Reset</a><button class="tool primary">Apply</button></form>
+      <a class="tool primary export" href="/diagnostics.json?{query}" download aria-label="Export JSON">
+        {_icon("download")}<span>Export JSON</span></a></header>'''
 
 
-def _details(report):
+def _nav():
+    links = []
+    for key, name in (("overview", "Overview"), ("history", "History"), ("schedule", "Schedule"),
+                      ("storage", "Storage"), ("health", "Health &amp; recovery"), ("system", "System")):
+        short = {"health": "Health", "schedule": "Plan", "storage": "Disk"}.get(key, name)
+        links.append(f'<a href="#{key}" aria-label="{name}">{_icon(key)}<span>{name}</span>'
+                     f'<span class="short">{short}</span></a>')
+    return f'''<aside><div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true">
+      <path fill="#467aff" d="M1 24 18 15 35 24 18 34Z"/>
+      <path fill="#74b3ff" d="M1 17 18 8 35 17 18 27Z"/>
+      <path fill="#b0deff" d="M1 10 18 1 35 10 18 20Z"/></svg>Workspace Care</div>
+      <nav aria-label="Workspace sections">{"".join(links)}</nav>
+      <footer>{_icon('lock')}<div>Local only<small>Read-only · v{__version__}</small></div></footer></aside>'''
+
+
+def _hero(report):
+    label, style = ("Workspace healthy", "good") if report["healthy"] else ("Needs attention", "bad")
+    if report["healthy"] and report["database"]["state"] == "absent":
+        label, style = "Empty workspace", "idle"
+    updated = datetime.fromisoformat(report["at"]).strftime("%d %b %Y, %H:%M:%S UTC")
+    return f'''<section class="hero {style}"><h2><span>{_icon(style)}</span>{label}</h2>
+      <p>Last checked {updated}</p><a class="tool" href="#health">View details {_icon("arrow")}</a></section>'''
+
+
+def _panel(key, title, content):
+    return f'<section id="{key}"><h2>{_icon(key)}{title}</h2>{content}</section>'
+
+
+def _storage(report):
     disk = report["storage"]
-    plan = report["schedule"]
-    settings = plan.get("plan", {})
     providers = report["configuration"].get("providers", {})
+    total = disk["total"]
+    used = 100 * (total - disk["free"]) / total if total else 0
+    meter = f'''<div class="capacity"><strong>{disk["free"]/2**30:.1f} GiB free</strong>
+        <small>of {total/2**30:.1f} GiB</small>
+        <progress value="{used}" max="100" aria-label="Disk space used"></progress></div>'''
+    return _panel("storage", "Storage", meter + _pairs([
+        ("Diagnostic history", f"{disk['history'] / 1024:,.1f} KiB"),
+        ("Providers", f"{providers.get('declared', '—')} declared · {providers.get('local', '—')} local"),
+    ]))
+
+
+def _schedule(plan):
+    settings = plan.get("plan", {})
     missed = plan.get("missed", 0)
     warning = ""
     if missed or plan["state"] in ("failed", "interrupted", "invalid_or_unavailable"):
         warning = f'<p class="notice" role="alert">Maintenance needs attention · {missed} missed intervals</p>'
-    storage = _pairs([
-        ("Volume free", f"{disk['free'] / 2**30:.2f} of {disk['total'] / 2**30:.2f} GiB"),
-        ("Diagnostic history", f"{disk['history'] / 1024:,.1f} KiB"),
-        ("Declared providers", providers.get("declared", "Unknown")),
-        ("Local providers", providers.get("local", "Unknown")),
-    ])
+    interval = settings.get("interval")
+    cadence = "—"
+    if interval:
+        cadence = f"{interval // 60} min" if interval % 60 == 0 else f"{interval} sec"
     plan_info = _pairs([
+        ("Job", settings.get("job", "No saved plan").capitalize()),
         ("Last state", plan["state"].replace("_", " ").capitalize()),
         ("Next due · UTC", plan.get("due_utc", "—").replace("T", " ").removesuffix("+00:00")),
-        ("Interval", f"{settings['interval']} seconds" if settings else "—"),
-        ("Sample retention", f"{settings['retain_days']} days" if settings.get("retain_days") else "Manual"),
+        ("Interval", cadence),
+        ("Retention", f"{settings['retain_days']} days" if settings.get("retain_days") else "Manual"),
     ])
-    label = escape(settings.get("job", "No saved plan").capitalize())
-    return f'''{warning}<div class="details"><section><h2>Storage &amp; configuration</h2>{storage}</section>
-      <section><h2>Saved schedule · {label}</h2>{plan_info}</section></div>'''
+    return warning, _panel("schedule", "Schedule", plan_info)
 
 
-def render(report, records, available=None, *, theme="light"):
-    samples = records["samples"]
+def _health(report, records):
     database = report["database"]
     config = report["configuration"]
-    latest = next((s for s in samples if s["job"] in ("checkup", "backup")), None)
-    checks = _pairs([
+    latest = next((s for s in records["samples"] if s["job"] in ("checkup", "backup")), None)
+    return _panel("health", "Health &amp; recovery", _pairs([
         ("Database", database["state"].replace("_", " ").capitalize()),
         ("Integrity", database.get("integrity", "Unchecked").upper()),
         ("Configuration", f"{config['failures']} errors · {config['warnings']} warnings"),
         ("Backup or drill", latest["outcome"].replace("_", " ").capitalize() if latest else "No recent record"),
         ("Latest in selection", _time(latest["recorded"]) if latest else "—"),
         ("Samples pruned", records["pruned"]),
-    ])
-    label, style = ("Healthy", "good") if report["healthy"] else ("Needs attention", "bad")
-    if report["healthy"] and database["state"] == "absent":
-        label, style = "Empty workspace", "idle"
-    updated = datetime.now(timezone.utc).strftime("%d %b %Y · %H:%M:%S UTC")
+    ]))
+
+
+def render(report, records, available=None, *, theme="dark"):
+    samples = records["samples"]
+    warning, schedule = _schedule(report["schedule"])
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Workspace health · Maintenance</title><link rel="stylesheet" href="/dashboard.css"></head>
-    <body class="{theme}"><header><div class="bar"><b><svg viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M3 16h6l4-10 6 20 4-10h6" fill="none" stroke="currentColor" stroke-width="3"
-      stroke-linejoin="round"/></svg> Maintenance</b><span><em>Local only &nbsp; / &nbsp;</em> Read-only</span></div></header>
-    <main><div class="intro"><div><div class="title"><h1>Workspace health</h1>
-    <span class="{style}">{label}</span></div><p>Updated {updated}</p></div><a href="">↻ &nbsp;Refresh</a></div>
-    {_toolbar(report, theme)}
+    <title>Overview · Workspace Care</title><link rel="stylesheet" href="/dashboard.css"></head>
+    <body class="{theme}"><a class="skip" href="#overview">Skip to overview</a>{_nav()}
+    <main id="overview">{_toolbar(report, theme)}{_hero(report)}{warning}
     <div class="grid">{_metrics(report, samples)}</div>
-    <p class="caption">Current health read · Trends show {len(samples)} selected jobs, oldest first.
-    CPU and memory refer to the checking process.</p>
-    <div class="details"><section><h2>Health &amp; recovery</h2>{checks}</section>
-    <section><h2>Installed versions</h2>{_versions(available)}</section></div>
-    {_details(report)}
-    <section class="history"><h2>Maintenance history <small>Latest {len(samples)}</small></h2>
-    {_table(samples)}</section></main></body></html>'''
+    <p class="caption">Current check · {len(samples)} jobs in selection, oldest first.
+    CPU and memory measure the checking process.</p>
+    <div class="monitor">{_panel("history", "Maintenance history", _table(samples))}
+    <div class="stack">{schedule}{_storage(report)}</div></div>
+    <div class="details">{_health(report, records)}{_panel("system", "System versions", _versions(available))}</div>
+    </main></body></html>'''

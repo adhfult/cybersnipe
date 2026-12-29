@@ -46,7 +46,7 @@ pythonpath = [".", "src"]
 
 [tool.setuptools.package-data]
 bounty_hunter = [
-    "dashboard.css",
+    "dashboard.css", "dashboard.svg", "geist.woff2", "Geist-OFL.md",
     "roles/prompts/fixer.md",
     "roles/prompts/lead_analyst.md",
     "roles/prompts/planner.md",

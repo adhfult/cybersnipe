@@ -25,7 +25,7 @@ def _filters(query):
         options[name] = value
     start, end = options.get("start", ""), options.get("end", "")
     window(start, end)
-    theme = options.get("theme", "light")
+    theme = options.get("theme", "dark")
     if theme not in {"light", "dark"}:
         raise ValueError("invalid theme")
     return start, end, theme
@@ -50,10 +50,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
-                         "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+                         "font-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if code == 401:
             self.send_header("WWW-Authenticate", 'Basic realm="Local maintenance"')
-        self.send_header("Content-Type", content + "; charset=utf-8")
+        self.send_header("Content-Type", content if content == "font/woff2" else content + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -66,8 +66,8 @@ class _Handler(BaseHTTPRequestHandler):
         auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin-1"), self.server.expected):
             return self._send(401)
-        if self.path == "/dashboard.css":
-            return self._send(200, self.server.css, "text/css")
+        if self.path in self.server.assets:
+            return self._send(200, *self.server.assets[self.path])
         path, _, query = self.path.partition("?")
         if path not in ("/", "/diagnostics.json"):
             return self._send(404)
@@ -98,11 +98,14 @@ def make_server(workspace: Path, port: int, available: str | None, password: str
         raise ValueError("invalid port or password")
     if available is not None and not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", available):
         raise ValueError("expected a three-part release version")
-    css = files(__package__.split(".")[0]).joinpath("dashboard.css").read_bytes()
+    package = files(__package__.split(".")[0])
+    assets = {"/" + name: (package.joinpath(name).read_bytes(), mime) for name, mime in (
+        ("dashboard.css", "text/css"), ("dashboard.svg", "image/svg+xml"), ("geist.woff2", "font/woff2"),
+    )}
     server = _LocalServer(("127.0.0.1", port), _Handler)
     server.workspace = root
     server.available = available
-    server.css = css
+    server.assets = assets
     server.expected = b"Basic " + base64.b64encode(("maintenance:" + password).encode())
     return server
 

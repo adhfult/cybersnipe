@@ -28,7 +28,7 @@ def sources(files):
     for module in sorted(MAINTENANCE_MODULES - {"bounty_hunter"}):
         name = module.removeprefix("bounty_hunter.").replace(".", "/") + ".py"
         data[target + name] = files["src/bounty_hunter/" + name]
-    for name in ("defaults/pipeline.example.json", "dashboard.css"):
+    for name in ("defaults/pipeline.example.json", "dashboard.css", "dashboard.svg", "geist.woff2", "Geist-OFL.md"):
         data[target + name] = files["src/bounty_hunter/" + name]
     return data
 

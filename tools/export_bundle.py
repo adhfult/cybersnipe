@@ -32,14 +32,27 @@ PRIVATE = (
 EMAIL = re.compile(r"(?i)\b[\w.+-]+@([a-z0-9.-]+\.[a-z]{2,})\b")
 
 
-def check_privacy(name: str, data: bytes) -> None:
+FONT = "src/bounty_hunter/geist.woff2"
+
+
+def _check_path(name: str) -> None:
     rel = PurePosixPath(name)
     parts = [part.casefold() for part in rel.parts]
     if (not parts or rel.is_absolute() or str(rel) != name or not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or any(
             part in EXCLUDED or part.startswith(".") or part.endswith(".") for part in parts)
-            or (name not in {"LICENSE", "uv.lock", "src/bounty_hunter/dashboard.css"} and rel.suffix not in TEXT_TYPES)
+            or (name not in {FONT, "LICENSE", "uv.lock", "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg"}
+                and rel.suffix not in TEXT_TYPES)
             or (parts[0] == "config" and not name.endswith(".example.yaml"))):
         raise ValueError("forbidden release path")
+
+
+def check_privacy(name: str, data: bytes) -> None:
+    _check_path(name)
+    # The sole binary exception is the exact reviewed Fontsource Geist Latin variable font.
+    if name == FONT:
+        if hashlib.sha256(data).hexdigest() != "3e202996e48d06daec2a1e70414902897107df770d6330c4c599190fa3fa9831":
+            raise ValueError("unrecognized font")
+        return
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -79,7 +92,7 @@ def release_files(root):
                 or "\\" in name or name.casefold() in seen):
             raise ValueError("invalid or duplicate release path")
         seen.add(name.casefold())
-        check_privacy(name, b"")
+        _check_path(name)
         path = root / rel
         if path.resolve() != path or not path.is_file():
             raise ValueError(f"missing or linked release file: {name}")

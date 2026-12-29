@@ -54,7 +54,8 @@ def check_contents(wheel, files):
     resources = {name for name in expected if not name.endswith(".py")}
     prompts = {"bounty_hunter/roles/prompts/" + p.name
                for p in (ROOT / "src/bounty_hunter/roles/prompts").glob("*.md")}
-    if resources != prompts | {"bounty_hunter/dashboard.css", "bounty_hunter/defaults/pipeline.example.json"}:
+    assets = {"dashboard.css", "dashboard.svg", "geist.woff2", "Geist-OFL.md", "defaults/pipeline.example.json"}
+    if resources != prompts | {"bounty_hunter/" + name for name in assets}:
         raise ValueError("unexpected wheel resources or missing safety contracts")
     expected[info + "licenses/LICENSE"] = files["LICENSE"]
     others = {"METADATA", "WHEEL", "entry_points.txt", "top_level.txt", "RECORD"}

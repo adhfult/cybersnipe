@@ -17,4 +17,4 @@ workspace-care = "workspace_care.maintenance:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-workspace_care = ["dashboard.css", "defaults/pipeline.example.json"]
+workspace_care = ["dashboard.css", "dashboard.svg", "geist.woff2", "Geist-OFL.md", "defaults/pipeline.example.json"]

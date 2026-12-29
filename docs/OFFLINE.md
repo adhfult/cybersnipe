@@ -58,7 +58,10 @@ only the corresponding line. Add a new path only after reviewing it for
 private data. Do not generate the list from a live workspace. Treat changes
 to the manifest as changes to the trust boundary. Hashes detect byte changes
 relative to the reviewed list. The exporter also rejects private
-paths, binary files and common credential formats. Manual review is still
+paths, unrecognized binary files and common credential formats. The sole binary exception
+is the pinned Geist Latin variable font from `@fontsource-variable/geist` 6.0.1.
+Its [SIL Open Font License](../src/bounty_hunter/Geist-OFL.md) ships in both packages.
+Manual review is still
 necessary for private text added to both source and manifest. Git history is outside the export.
 
 ## Performance

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from tools.export_bundle import ROOT, check_privacy
+from tools.export_bundle import FONT, ROOT, check_privacy
 
 
 def _git(*args):
@@ -14,6 +14,12 @@ def _git(*args):
 
 
 def _scan(data, python=False):
+    if data.startswith(b"wOF2"):
+        try:
+            check_privacy(FONT, data)
+        except ValueError:
+            return "unrecognized font"
+        return None
     try:
         check_privacy("sample.py" if python else "sample.md", data)
     except ValueError as exc:
@@ -34,7 +40,9 @@ def checkout():
         if path.is_symlink() or not path.is_file() or path.resolve() != path:
             flags["unreviewed link or special file"] += 1
             continue
-        finding = _scan(raw + b"\n" + path.read_bytes(), path.suffix == ".py")
+        content = path.read_bytes()
+        finding = _scan(content if raw == FONT.encode() else raw + b"\n" + content,
+                        path.suffix == ".py")
         if finding:
             flags[finding] += 1
     return {"files": count, "flags": flags}

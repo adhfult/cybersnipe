@@ -49,6 +49,14 @@ class ReleasePrivacy(unittest.TestCase):
                 self.manifest.write_text(f"{self.digest}  {path}\n")
                 export(self.root, self.out)
 
+    def test_only_the_reviewed_font_is_allowed(self):
+        from tools.export_bundle import FONT, check_privacy
+        font = (Path(__file__).resolve().parents[1] / FONT).read_bytes()
+        check_privacy(FONT, font)
+        for name, data in ((FONT, b""), (FONT, font + b"extra"), ("docs/other.woff2", font)):
+            with self.assertRaises(ValueError):
+                check_privacy(name, data)
+
     def test_repository_manifest_is_current(self):
         files = dict(release_files(Path(__file__).resolve().parents[1]))
         paths = set(files)

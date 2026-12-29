@@ -66,7 +66,9 @@ def test_no_overwrite_of_reports(tmp_path):
 @pytest.mark.parametrize("alteration", ["extra", "changed", "record"])
 def test_bad_wheel_rejected_before_install(tmp_path, alteration):
     files = {"pyproject.toml": b'[project]\nname="sample"\nversion="1"\nscripts={}',
-             "LICENSE": b"test", "src/bounty_hunter/dashboard.css": b"", "src/bounty_hunter/defaults/pipeline.example.json": b"{}"}
+             "LICENSE": b"test", "src/bounty_hunter/dashboard.css": b"",
+             "src/bounty_hunter/dashboard.svg": b"", "src/bounty_hunter/geist.woff2": b"",
+             "src/bounty_hunter/Geist-OFL.md": b"", "src/bounty_hunter/defaults/pipeline.example.json": b"{}"}
     for p in (ROOT / "src/bounty_hunter/roles/prompts").glob("*.md"):
         files[str(p.relative_to(ROOT))] = b"test"
     path = tmp_path / "test.whl"
