@@ -11,6 +11,61 @@ wheel installs the `workspace_care` Python namespace and `workspace-care`
 command. In the [maintenance instructions](AUTOMATION.md) substitute
 `workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
 
+## Share a private beta
+
+The portable demo runs the standalone dashboard in a fresh temporary workspace.
+It needs Python 3.11–3.14 with SQLite. It uses neither pip nor an existing
+installation. Keep the ZIP, test data and feedback private.
+
+### Prepare the download
+
+On Linux, use the [locked development environment](OFFLINE.md) and OpenSSH
+with SSH signing support. Choose a new output name for every build.
+
+```sh
+.venv/bin/python -m tools.prepare_review --beta dist/CyberSnipe-0.4.2-beta.1.zip
+```
+
+The command checks the release manifest, compares two builds, exercises a
+fresh install, checks the portable launcher and prints the ZIP SHA-256.
+The package version stays 0.4.2. The beta label identifies the distribution.
+Omit `--beta` to produce the original technical review kit without launchers.
+
+Share only this ZIP through a recipient-restricted download. Send the printed
+digest through a separate trusted channel. An expiring link limits future
+downloads. It cannot revoke an extracted copy. A disposable signer covers
+the wheel and the review manifest, including the launchers and guide.
+The bundled public key alone cannot establish who sent the ZIP. This build
+has no production authorization. See [review instructions](REVIEW.md).
+
+### Try the demo
+
+1. Compare the ZIP digest before extracting any files. On Windows use
+   `Get-FileHash .\CyberSnipe-0.4.2-beta.1.zip`, on macOS use
+   `shasum -a 256 CyberSnipe-0.4.2-beta.1.zip` and on Linux use
+   `sha256sum CyberSnipe-0.4.2-beta.1.zip`. Stop if the digest differs.
+2. Extract to a new private folder. Open `START HERE.html` for offline
+   instructions and feedback prompts. Use `Start Windows.cmd` on Windows,
+   `Start.command` on macOS or `sh Start.command` from the folder on Linux.
+   Respect system security warnings. Do not run as administrator.
+3. Choose a private session password at the hidden prompt. Use 20–256
+   visible ASCII characters without spaces. Visit the printed loopback
+   address in a private window on the same machine. Sign in as `maintenance`.
+   Leave the terminal open. Never forward the port.
+4. Check the theme switch, filtering and Safeguards. The operational
+   database will be absent. POSIX systems record one real status sample
+   on startup. Native Windows omits private history.
+5. Press Ctrl+C in the terminal to discard temporary data. Close the private
+   window. Forced shutdown can leave temporary files. To remove the demo,
+   delete its extracted folder, ZIP and any exports you saved. Use a fresh
+   folder for each update. The launcher never checks for updates online.
+
+For a local check without signing in, run `sh Start.command --check` or
+`py -3 -I -S -B launch.py --check` on Windows. A successful check prints
+the version, wheel digest prefix, platform, Python version and result.
+No diagnostic data is sent automatically. This check confirms that the
+packaged dashboard can bind locally. It does not test browser login.
+
 ## Build and install
 
 Use a trusted checkout on Linux and the [locked development environment](OFFLINE.md).

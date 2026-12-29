@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add an optional portable dashboard demo to the offline review ZIP. It
+  checks the bundled wheel and runs in a temporary workspace without pip.
+
 - Speed up standalone maintenance `status` by skipping unrelated command
   setup and deferring history and backup imports until needed.
 - Keep status, board, diff and dry runs read-only. Preserve local configuration

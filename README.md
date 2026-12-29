@@ -11,7 +11,7 @@ local health, maintenance runs and backup checks. It runs without a model
 account, Hermes or a connection to a bounty platform. Existing installations
 keep the `workspace-care`, `bounty-maintenance` and `bounty-hunter` commands.
 
-[Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Private beta setup](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 For a credential-free first check, follow [offline development](docs/OFFLINE.md).
 [Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,
