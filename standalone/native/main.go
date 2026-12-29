@@ -20,7 +20,26 @@ var payload []byte
 
 var expectedDigest string // set by tools.build_native
 
-func extract(dir string) error {
+// The offline cases CLI needs no desktop, workspace or external integration files.
+func caseMember(name string) bool {
+	switch name {
+	case "desktop.py", "src/bounty_hunter/__init__.py", "src/bounty_hunter/local_cases.py",
+		"src/bounty_hunter/case_projects.py", "src/bounty_hunter/case_cli.py":
+		return true
+	}
+	if !strings.HasPrefix(name, "python/") {
+		return false
+	}
+	for _, prefix := range []string{"python/lib/tcl", "python/lib/tk", "python/lib/libtcl",
+		"python/lib/libtk", "python/tcl/", "python/DLLs/tcl", "python/DLLs/tk"} {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func extract(dir string, casesOnly bool) error {
 	if fmt.Sprintf("%x", sha256.Sum256(payload)) != expectedDigest {
 		return fmt.Errorf("unexpected bundle digest")
 	}
@@ -38,6 +57,9 @@ func extract(dir string) error {
 		name, err := filepath.Localize(entry.Name)
 		if err != nil || !entry.Mode().IsRegular() {
 			return fmt.Errorf("invalid runtime member")
+		}
+		if casesOnly && !caseMember(entry.Name) {
+			continue
 		}
 		if parent := filepath.Dir(name); !made[parent] {
 			if err := root.MkdirAll(parent, 0700); err != nil {
@@ -84,7 +106,8 @@ func run(cli, check bool, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if err := extract(dir); err != nil {
+	casesOnly := cli && len(args) > 0 && args[0] == "cases"
+	if err := extract(dir, casesOnly); err != nil {
 		return 1, err
 	}
 	exe, tcl, tk := "bin/python3.13", "lib/tcl9.0", "lib/tk9.0"
@@ -132,6 +155,9 @@ func run(cli, check bool, args []string) (int, error) {
 		return 0, nil
 	}
 	if exitErr, ok := err.(*exec.ExitError); ok {
+		if casesOnly && exitErr.ExitCode() > 0 {
+			return exitErr.ExitCode(), nil
+		}
 		return exitErr.ExitCode(), err
 	}
 	return 1, err

@@ -4,18 +4,12 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import sqlite3
-from statistics import median
 import sys
 
 tk = filedialog = font = messagebox = simpledialog = None
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
-
-from workspace_care import __version__
-from workspace_care.core import diagnostics, history
-
 
 def guide_text():
     return """CYBERSNIPE SETUP GUIDE
@@ -91,6 +85,7 @@ def _load_tk():
 
 
 def measure(workspace):
+    from workspace_care.core import diagnostics, history
     report = diagnostics.status(workspace, include_controls=True)
     config = report["configuration"]
     if not report["healthy"] or not diagnostics.restricted(config) or report["database"]["state"] != "absent":
@@ -107,6 +102,7 @@ def measure(workspace):
 
 
 def export(path, runs):
+    from workspace_care import __version__
     content = dict(product="CyberSnipe", version=__version__, mode="local session", runs=runs)
     # Never replace a file, including a link selected in the save dialog.
     with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
@@ -121,6 +117,8 @@ class Desktop:
         self.workspace = workspace
         self.runs = []
         self.server = None
+        self.health_failed = False
+        self.view = "home"
         self.light = False
         self.family = font.nametofont("TkDefaultFont").actual("family")
         root.title("CyberSnipe  ·  Private beta")
@@ -136,21 +134,31 @@ class Desktop:
         root.bind("<Control-r>", lambda _: self.refresh())
         self.cases = Cases(self)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.refresh()
+        self.draw()
 
     def close(self):
-        if self.cases.unsaved and not messagebox.askyesno(
-                "Discard changes?", "Closing will discard unsaved cases. Close anyway?", default="no"):
+        if (self.cases.unsaved or self.cases.project_dirty) and not messagebox.askyesno(
+                "Discard changes?", "Closing will discard unsaved cases or comparison history. Close anyway?", default="no"):
             return
         self.root.destroy()
 
+    def stop_server(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
     def refresh(self):
+        import sqlite3
+        if self.view != "health":
+            return
         try:
             self.runs.insert(0, measure(self.workspace))
         except (ValueError, OSError, sqlite3.Error):
-            messagebox.showerror("Session stopped", "The session workspace changed. Reopen CyberSnipe to start fresh.")
-            self.root.destroy()
-            return
+            self.health_failed = True
+            self.stop_server()
+            self.view = "cases"
+            self.cases.notice = "Health unavailable. Save your cases before restarting CyberSnipe."
         del self.runs[100:]
         self.draw()
 
@@ -202,7 +210,8 @@ class Desktop:
     def _plain_window(self, title, content):
         window = tk.Toplevel(self.root)
         window.title(title)
-        text = tk.Text(window, wrap="word", padx=18, pady=14, width=80, height=28,
+        window.geometry(f"{min(710, window.winfo_screenwidth()-48)}x{min(510, window.winfo_screenheight()-110)}")
+        text = tk.Text(window, wrap="word", padx=18, pady=14, width=1, height=1,
                        bg=self.card, fg=self.fg, borderwidth=0, font=(self.family, -13))
         bar = tk.Scrollbar(window, command=text.yview)
         text.configure(yscrollcommand=bar.set)
@@ -219,6 +228,10 @@ class Desktop:
         )
         self._plain_window("CyberSnipe  ·  Licenses", content)
 
+    def quick_start(self):
+        from case_dialogs import guide
+        guide(self.cases)
+
     def guide(self):
         self._plain_window("CyberSnipe  ·  Setup guide", guide_text())
 
@@ -230,7 +243,7 @@ class Desktop:
         base = "#3874e9" if primary else self.soft
         hover = "#295fcc" if primary else self.edge
         btn = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg="white" if primary else self.fg,
-                       bg=base, padx=15, pady=8, cursor="hand2", takefocus=True, highlightthickness=2,
+                       bg=base, padx=12, pady=8, cursor="hand2", takefocus=True, highlightthickness=2,
                        highlightcolor=self.blue, highlightbackground=parent.cget("background"))
         btn.bind("<Enter>", lambda _: btn.configure(bg=hover))
         btn.bind("<Leave>", lambda _: btn.configure(bg=base))
@@ -238,6 +251,50 @@ class Desktop:
             btn.bind(event, lambda _: action())
         btn.pack(side="right", padx=(8, 0))
         return btn
+
+    def navigate(self, view):
+        self.view = view
+        if view == "health":
+            self.refresh()
+        else:
+            self.draw()
+
+    def home(self):
+        hero = tk.Canvas(self.panel, height=140, bg="#101935", highlightthickness=0)
+        hero.pack(fill="x")
+        hero.create_image(0, 0, anchor="nw", image=self.scene)
+        hero.create_text(26, 46, text="Desktop tools", anchor="w", fill="#f3f7ff",
+                         font=(self.family, -29, "bold"))
+        hero.create_text(27, 94, text="Choose a local tool. Opening this screen starts no jobs.",
+                         anchor="w", fill="#c9d8ef", font=(self.family, -14))
+        body = tk.Frame(self.panel, bg=self.page)
+        body.pack(fill="both", expand=True, padx=22, pady=18)
+        body.columnconfigure((0, 1), weight=1, uniform="tools")
+        body.rowconfigure(0, weight=1)
+        count = len(self.cases.book.ids) if self.cases.active else 0
+        for i, (key, label, heading, caption, action) in enumerate((
+            ("health", "DIAGNOSTICS", "Session health",
+             "Check the temporary desktop session, view recent measurements and export a diagnostic report.",
+             "Check session"),
+            ("cases", "OFFLINE REVIEW", "Cases",
+             "Open a saved project or compare supplied evidence. Start with Guide for a worked example.",
+             f"Resume cases ({count})" if count else "Open cases"),
+        )):
+            card = tk.Frame(body, bg=self.card, padx=22, pady=22)
+            card.grid(row=0, column=i, sticky="nsew", padx=(0, 7) if i == 0 else (7, 0))
+            self.label(card, label, 12, self.blue, "bold").pack(anchor="w")
+            self.label(card, heading, 21, weight="bold").pack(anchor="w", pady=(12, 8))
+            self.label(card, caption, 14, self.muted, wraplength=335, justify="left").pack(anchor="w")
+            if key == "health" and self.health_failed:
+                self.label(card, "Unavailable until restart", 13, self.muted).pack(anchor="w", pady=18)
+            else:
+                row = tk.Frame(card, bg=self.card)
+                row.pack(anchor="w", pady=20)
+                self.button(row, action, lambda key=key: self.navigate(key), True).pack(side="left", padx=0)
+                if key == "cases":
+                    self.button(row, "Guide", self.quick_start)
+        self.label(self.panel, "Save any changes before closing. Files you export stay on this computer.",
+                   13, self.muted).pack(anchor="w", padx=24, pady=(0, 16))
 
     def draw(self):
         for child in self.panel.winfo_children():
@@ -253,22 +310,27 @@ class Desktop:
         top.pack(fill="x", padx=22, pady=12)
         self.label(top, "", image=self.logo).pack(side="left")
         self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
-        self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
+        self.label(top, "BETA", 11, self.blue, "bold").pack(side="left")
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
-        self.button(top, "Health" if self.cases.visible else "Cases", self.cases.toggle)
-        self.button(top, "Setup guide", self.guide)
-        if self.cases.visible:
+        if self.view == "home":
+            self.button(top, "Licenses", self.notices)
+            self.home()
+            return
+        self.button(top, "Home", lambda: self.navigate("home"))
+        if self.view == "cases":
+            self.button(top, "Guide", self.quick_start)
             self.cases.draw(top)
             return
+        self.button(top, "Setup guide", self.guide)
         self.button(top, "Run check", self.refresh, True)
         self.button(top, "Export JSON", self.save)
         hero = tk.Canvas(self.panel, height=144, bg="#101935", highlightthickness=0)
         hero.pack(fill="x")
         hero.create_image(0, 0, anchor="nw", image=self.scene)
         for y, text, size, color in [
-            (29, "LOCAL WORKSPACE   /   OVERVIEW", 11, "#99bfff"),
-            (68, "Workspace healthy", 29, "#f3f7ff"),
-            (109, "Local health check. Full CLI and Setup guide are included.", 14, "#c9d8ef"),
+            (29, "TEMPORARY SESSION   /   HEALTH", 11, "#99bfff"),
+            (68, "Session check passed", 29, "#f3f7ff"),
+            (109, "This check covers the temporary session only.", 14, "#c9d8ef"),
         ]:
             hero.create_text(27, y, text=text, fill=color, anchor="w", font=(self.family, -size, "bold" if y!=109 else "normal"))
         self.metrics()
@@ -278,6 +340,7 @@ class Desktop:
         self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, "Close to discard this session. Saved reports remain.", 12, self.muted)
         self.note.pack(side="left")
+        from workspace_care import __version__
         self.label(footer, "v" + __version__, 12, self.muted).pack(side="right")
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=24)
@@ -285,6 +348,8 @@ class Desktop:
         self.history(body)
 
     def metrics(self):
+        import sqlite3
+        from statistics import median
         row = tk.Frame(self.panel, bg=self.page)
         row.pack(fill="x", padx=24, pady=18)
         data = [
@@ -312,7 +377,7 @@ class Desktop:
         tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
         warnings = self.runs[0]["warnings"]
         self.label(card, f"{warnings} configuration notices", 13, self.blue, "bold").pack(anchor="w")
-        self.label(card, "No providers or roles configured.\nOpen Setup guide to create workspace config.", 12, self.muted,
+        self.label(card, "Saved cases and external workspaces\nare outside this check.", 12, self.muted,
                    justify="left").pack(anchor="w", pady=(5,0))
 
     def history(self, body):
@@ -337,11 +402,19 @@ class Desktop:
 def main():
     if not sys.flags.isolated or not sys.flags.no_site:
         raise RuntimeError("Use the desktop launcher")
+    args = sys.argv[1:]
+    if args[:1] == ["cases"]:
+        from bounty_hunter.case_cli import main as case_main
+        raise SystemExit(case_main(args[1:], prog="CyberSnipe cases"))
+    if args in (["--help"], ["-h"]):
+        print("CyberSnipe desktop beta\n"
+              "  CyberSnipe                         Open the desktop\n"
+              "  CyberSnipe cases sample            Try a local comparison\n"
+              "  CyberSnipe cases --help            Compare files and recheck saved cases\n")
     packaged_parts = [str(path) for path in (ROOT / "vendor", ROOT / "src", ROOT)]
     existing_parts = [part for part in os.environ.get("PYTHONPATH", "").split(os.pathsep)
                       if part and part not in packaged_parts]
     os.environ["PYTHONPATH"] = os.pathsep.join(packaged_parts + existing_parts)
-    args = sys.argv[1:]
     if args not in ([], ["--gui"], ["--self-test"]):
         if not os.environ.get("BOUNTY_WORKSPACE"):
             os.environ["BOUNTY_WORKSPACE"] = os.getcwd()
@@ -358,12 +431,14 @@ def main():
     try:
         if args == ["--self-test"]:
             root.update()
+            app.navigate("cases")
+            app.cases.examples()
             app.cases.run_pending()
             book = app.cases.book
             book.review(app.cases.active, True, "Offline test only")
             if "retention_days" not in book.report(app.cases.active):
                 raise RuntimeError("Case workflow failed")
-            app.cases.toggle()
+            app.navigate("health")
             app.refresh()
             app.switch()
             root.update()
@@ -375,10 +450,8 @@ def main():
         else:
             root.mainloop()
     finally:
-        app.cases.book.db.close()
-        if app.server:
-            app.server.shutdown()
-            app.server.server_close()
+        app.cases.close()
+        app.stop_server()
 
 
 if __name__ == "__main__":

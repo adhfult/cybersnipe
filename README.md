@@ -1,48 +1,35 @@
 # CyberSnipe
 
-**0.4.2 candidate** · Keep new backups with their adjacent manifests and protect the workspace identity separately. Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
-
 CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.
 
-**Testing the desktop beta?** [Open the desktop beta guide](docs/STANDALONE.md#desktop-beta)
-for the distributable full-feature beta. The app opens a local case and health
-dashboard with three sample cases, and runs without a Python installation.
-Pass CLI arguments to the same launcher for the full `bounty-hunter` CLI:
-discovery, intel and platform adapters, the role/LLM pipeline, browser
-automation, sandboxes, model and harness configuration, and approval-gated
-submission paths. Live sync, intel and model calls need network access and
-your own credentials, browser binaries, sandboxes and external tools; public
-submission is never autonomous.
+## Offline case review in the desktop beta
 
-**Beta setup at a glance:** The same launcher runs the CLI, for example
-`./CyberSnipe setup --workspace ~/bounty-workspace`, then
-`./CyberSnipe doctor --workspace ~/bounty-workspace`. `setup` copies the safe
-examples into workspace `config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`,
-creates `.env.example` (variable names only) and `prompts/`, and never
-overwrites existing files. Configure model providers and per-role models in
-`config/routing.yaml` (credentials are environment variables named by
-`api_key_env`; never put secrets in YAML), harnesses and external CLIs in
-`config/harnesses.yaml`, sandboxes and the browser engine in
-`config/sandboxes.yaml`, platforms and token env var names in
-`config/platforms.yaml`, and autonomy/safety flags in `config/pipeline.yaml`.
-Autonomy is off by default (`dispatch_enabled: false`, `cron_paused: true`,
-`allow_active_testing_default: false`); live dispatch and active testing
-require explicit review and fresh scope/grants, and public submission is never
-autonomous. The GUI **Maintenance page** button (formerly **Browser view**)
-starts only the local loopback maintenance dashboard; browser automation is a
-separate Lightpanda `browser_job` feature configured by the `browser_lp`
-sandbox profile. The GUI **Setup guide** points to these files. See the
-[desktop beta guide](docs/STANDALONE.md#desktop-beta) and the
-[setup guide](docs/SETUP.md).
+Choose **Open cases** on the home screen. Use **Guide → Try guided case** for a walkthrough or **Open** to resume
+a project. Compare sanitized text or flat JSON files, filter the queue by tag
+or status and inspect changes in **History**. **Save project** keeps all cases
+and their comparison history. This local workflow is independent of model
+providers, network access and the operational workspace.
+
+The same comparison works in a terminal. Replace `CyberSnipe` with the path
+to your launcher.
+
+```sh
+CyberSnipe cases sample -o example.json
+CyberSnipe cases check example.json --json
+```
+
+[Case workflow and CLI](docs/STANDALONE.md#desktop-beta) · [Downloads](docs/STANDALONE.md#downloads) · [Workspace setup](docs/SETUP.md)
+
+**0.4.2 candidate** · Keep new backups with their adjacent manifests and protect the workspace identity separately. Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
 
 **Just want to check a workspace?** The standalone CyberSnipe dashboard shows
 local health, maintenance runs and backup checks. It runs without a model
 account, Hermes or a connection to a bounty platform. Existing installations
 keep the `workspace-care`, `bounty-maintenance` and `bounty-hunter` commands.
 
-[Desktop downloads and setup](docs/STANDALONE.md#desktop-beta) · [Portable Python beta](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Portable Python beta](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 For a credential-free first check, follow [offline development](docs/OFFLINE.md).
 [Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,

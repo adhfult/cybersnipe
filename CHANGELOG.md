@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add offline project snapshots, tags, search, comparison history, reusable
+  baselines and manual feedback export. Introduce a guided example and a
+  two-step editor with pinned navigation. Skip unneeded desktop resources
+  during native case CLI launches.
+
+- Compare local text or flat JSON files on the desktop and in the terminal.
+  Recheck saved cases in batches with structured output and strict exit
+  codes. Flag unexpected fields, make examples optional and label the
+  temporary session health check explicitly.
+
 - Build standalone desktop betas for Windows x64 and ARM64, macOS Intel
   and Apple silicon, and Linux x64. Include the runtime and open directly
   to an offline case workspace with batch comparison, review notes,
