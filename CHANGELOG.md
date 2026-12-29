@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Build standalone desktop betas for Windows x64 and ARM64, macOS Intel
+  and Apple silicon, and Linux x64. Include the runtime and open directly
+  to a temporary health dashboard. Browser access remains optional.
+
 - Add an optional portable dashboard demo to the offline review ZIP. It
   checks the bundled wheel and runs in a temporary workspace without pip.
 

@@ -41,7 +41,9 @@ def _check_path(name: str) -> None:
     if (not parts or rel.is_absolute() or str(rel) != name or not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or any(
             part in EXCLUDED or part.startswith(".") or part.endswith(".") for part in parts)
             or (name not in {FONT, "LICENSE", "uv.lock", "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg",
-                              "standalone/start.cmd", "standalone/welcome.html"}
+                              "standalone/start.cmd", "standalone/welcome.html",
+                              "standalone/native/main.go", "standalone/native/alert_windows.go",
+                              "standalone/native/alert_linux.go", "standalone/native/alert_darwin.go"}
                 and rel.suffix not in TEXT_TYPES)
             or (parts[0] == "config" and not name.endswith(".example.yaml"))):
         raise ValueError("forbidden release path")

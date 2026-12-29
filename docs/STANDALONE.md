@@ -11,6 +11,72 @@ wheel installs the `workspace_care` Python namespace and `workspace-care`
 command. In the [maintenance instructions](AUTOMATION.md) substitute
 `workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
 
+## Desktop beta
+
+The desktop distribution runs a standalone health dashboard in a new
+temporary workspace on each launch. It includes its own Python, SQLite,
+Tk, fonts and application assets. No Python installation, administrator
+account, terminal, Hermes profile or API key is required. No existing
+workspace is opened. This is a local evaluation of the maintenance UI.
+It excludes operational workers, integrations and migration of real data.
+
+| Computer | Download | Start |
+| --- | --- | --- |
+| Windows 10/11, Intel or AMD | `CyberSnipe-Windows-x64.exe` | Double-click the file |
+| Windows on ARM | `CyberSnipe-Windows-ARM64.exe` | Double-click the file |
+| macOS 13+, Apple silicon | `CyberSnipe-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
+| macOS 13+, Intel | `CyberSnipe-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
+| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
+
+Use a private computer with enough free temporary space for the runtime
+(allow 200 MB). Keep the original download separate from personal data.
+Use the checksum from the sender to check the download. These beta builds
+have no trusted publisher signature or Apple notarization. If the system
+blocks the download or launch, stop and report the warning. Leave security
+controls enabled. Some Linux hosts restrict running temporary files.
+
+The first health check runs automatically. Use **Run check** to add another
+sample. **Export JSON** saves up to 100 recent checks to a new file you
+choose. The report includes timestamps, measurements, warning counts and
+safeguard settings. No feedback is sent automatically.
+
+**Browser view** is optional. Only this action starts a loopback server
+and asks for a session password. Use the username `maintenance` in the
+browser. Never forward its port. Native Windows keeps the desktop run list
+in memory and does not write the POSIX browser history. Close the desktop
+window to stop the server and discard temporary files. Close the browser
+window too if used. A forced shutdown may leave a temporary directory.
+To remove the app, delete the download and extracted app. Keep or delete
+saved exports separately.
+
+### Rebuild the five downloads
+
+On a Linux x86-64 build machine use Python 3.12 with Pillow 13.0.0,
+fonttools 4.61.1 and Brotli 1.2.0, rsvg-convert 2.60, GNU tar and zstd.
+Install the version of Go pinned in `standalone/native/runtimes.json`
+and use `go install github.com/tc-hib/go-winres@v0.3.3` for Windows
+resource compilation. Put both tools on PATH. They are build tools only.
+
+```sh
+python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop
+(cd dist/desktop && sha256sum -c SHA256SUMS)
+```
+
+Choose a cache outside the checkout for shared builds. Omit `--fetch` for
+offline rebuilds from populated archives. A digest mismatch fails the build.
+Use a fresh output folder and optionally select targets with `--target`
+(`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
+sources from the release manifest and uses the standalone module allowlist.
+The launcher checks the embedded payload digest before extracting it to a
+fresh temporary directory and starting the isolated GUI interpreter.
+Bundled licenses are available through **Licenses**.
+
+On each target desktop, exercise launch, repeat checks, both themes, export,
+browser login and normal shutdown. Running the executable with `--self-test`
+exercises the GUI and temporary export then exits with a status code.
+Cross-compilation and checksums alone cannot verify native launch,
+platform permission prompts or publisher trust.
+
 ## Share a private beta
 
 The portable demo runs the standalone dashboard in a fresh temporary workspace.
