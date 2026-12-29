@@ -221,6 +221,11 @@ def test_run_details_cover_recorded_outcomes():
     assert "Failed 1" in page and "separate workspace check failed" in page
     assert "older record" in page and page.count("<dd>—</dd>") == 3
     assert "0.0 ms" in page and "1.00 MiB" in page and "2.00 MiB" in page
+    assert 'role="radiogroup"' in page and 'role="status"' in page
+    assert page.count('aria-controls="run-list"') == 2 and page.count('id="run-list"') == 1
+    assert "Showing 1 of 2 runs · Failed only · UTC" in page
+    assert "Review health" in page
+    assert "Refresh backup" in dashboard_view._runs([dict(failed, outcome="stale")])
     assert "654321" not in page
     assert "01 Jan 2026, 00:00:00 UTC" in page
     assert "newer verified copy" in dashboard_view._runs([dict(failed, outcome="stale")])

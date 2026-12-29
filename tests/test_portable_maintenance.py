@@ -2,6 +2,8 @@
 
 from contextlib import closing, redirect_stdout
 import io
+import os
+import time
 import json
 from pathlib import Path
 import sqlite3
@@ -74,6 +76,83 @@ class PortableMaintenance(unittest.TestCase):
         self.assertEqual(before, (self.backup.read_bytes(), self.live.read_bytes()))
         self.assertEqual(set(self.root.iterdir()), {self.workspace, self.backup})
         self.assertEqual(list(self.live.parent.iterdir()), [self.live])
+
+    def test_recovery_rejects_stale_future_corrupt_and_live_copies(self):
+        self.live.parent.mkdir()
+        with closing(sqlite3.connect(self.live)) as conn:
+            migrate(conn)
+        self.invoke(0, "backup", self.live, self.backup)
+        original = self.live.read_bytes()
+        for age, expected in [(48, "stale"), (-2, "future_timestamp")]:
+            with self.subTest(hours=age):
+                timestamp = time.time() - age * 3600
+                os.utime(self.backup, (timestamp, timestamp))
+                self.assertEqual(self.checkup(1)["recovery"]["state"], expected)
+        self.backup.write_bytes(b"synthetic-payload")
+        self.assertEqual(self.checkup(1)["recovery"]["state"], "invalid_or_unavailable")
+        result = self.invoke(1, "checkup", "--workspace", self.workspace,
+                             "--backup", self.live, "--max-age-hours", 24)
+        self.assertEqual(result["recovery"]["state"], "same_as_live")
+        self.assertEqual(self.live.read_bytes(), original)
+
+    def test_schema_upgrade_and_backup_quarantine(self):
+        from bounty_hunter.core.migrations import v001, v002
+        from bounty_hunter.core.recovery import on_hold
+        self.live.parent.mkdir()
+        with closing(sqlite3.connect(self.live)) as conn:
+            v001.upgrade(conn, v001.CORE_SCHEMA_SQL)
+            v002.upgrade(conn)
+            conn.execute("PRAGMA user_version=2")
+            conn.commit()
+        before = self.live.read_bytes()
+        status = self.invoke(1, "status", "--workspace", self.workspace)
+        self.assertEqual(status["database"]["state"], "upgrade_required")
+        self.assertEqual(self.live.read_bytes(), before)
+        with closing(sqlite3.connect(self.live)) as conn:
+            migrate(conn)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertFalse(on_hold(conn))
+        self.invoke(0, "backup", self.live, self.backup)
+        with closing(sqlite3.connect(self.backup)) as conn:
+            self.assertTrue(on_hold(conn))
+        self.assertEqual(self.checkup(0)["recovery"]["state"], "verified")
+
+    def test_dashboard_blocks_unauthenticated_reads_and_redacts_export(self):
+        from base64 import b64encode
+        from http.client import HTTPConnection
+        import secrets
+        from threading import Thread
+        from bounty_hunter.dashboard import make_server
+
+        password = secrets.token_urlsafe(32)
+        auth = "Basic " + b64encode(("maintenance:" + password).encode()).decode()
+        with make_server(self.workspace, 0, None, password) as server:
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            worker.start()
+            try:
+                for route, headers, expected in [
+                    ("/", {}, 401),
+                    ("/diagnostics.json", {}, 401),
+                    ("/", {"Authorization": auth, "Host": "external.invalid"}, 403),
+                    ("/?theme=light", {"Authorization": auth}, 200),
+                    ("/diagnostics.json", {"Authorization": auth}, 200),
+                ]:
+                    with self.subTest(route=route, status=expected):
+                        with closing(HTTPConnection(*server.server_address, timeout=5)) as client:
+                            client.request("GET", route, headers=headers)
+                            response = client.getresponse()
+                            body = response.read().decode()
+                            self.assertEqual(response.status, expected)
+                            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                            self.assertFalse(password in body or auth in body or self.workspace.name in body)
+                            if expected == 200 and route.endswith(".json"):
+                                report = json.loads(body)
+                                self.assertNotIn("security", report)
+                                self.assertNotIn("controls", report["configuration"])
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
 
     def test_runtime_report_needs_no_workspace(self):
         report = self.invoke(0, "doctor")

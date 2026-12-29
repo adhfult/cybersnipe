@@ -166,7 +166,7 @@ def test_non_current_policy_cannot_be_approved(tmp_path, packet):
 def test_disposable_identity_requires_test_mode(tmp_path):
     from tools.verify_review import verify_admin
     with pytest.raises(ValueError, match="explicit test mode"):
-        verify_admin(tmp_path, tmp_path / "signers", "cybersnipe-offline-test", "0.4.0")
+        verify_admin(tmp_path, tmp_path / "signers", "cybersnipe-offline-test", "0.4.1")
 
 
 def test_schema_upgrade_retires_unbound_decisions(tmp_path):

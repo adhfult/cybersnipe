@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import gc
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -73,6 +74,44 @@ def simulated_day(root):
             "real_seconds": round(perf_counter() - elapsed, 3)}
 
 
+def recovery_week(root):
+    """Use a simulated clock with real, private SQLite snapshots and restores."""
+    live = _database(root)
+    original = live.read_bytes()
+    instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    start = perf_counter()
+    verified = stale = 0
+
+    def advance(seconds):
+        nonlocal instant
+        instant += timedelta(seconds=seconds)
+
+    for day in range(7):
+        backup = root / f"synthetic-{day}.db"
+        snapshot(live, backup)
+        saved = backup.read_bytes()
+        timestamp = instant.timestamp()
+        os.utime(backup, (timestamp, timestamp))
+        plan = Schedule(job="checkup", backup=backup, max_age_hours=23,
+                        runs=96, interval=900, retain_days=2)
+        for report in run_schedule(root, plan, clock=lambda: instant, wait=advance):
+            fresh = report["sequence"] <= 93
+            if (report["healthy"] != fresh or
+                    report["recovery"]["state"] != ("verified" if fresh else "stale")):
+                raise RuntimeError("unexpected recovery decision")
+            verified += int(fresh)
+            stale += int(not fresh)
+        if live.read_bytes() != original or backup.read_bytes() != saved:
+            raise RuntimeError("database changed during recovery")
+        advance(plan.interval)
+    records = history.recent(root / "state/diagnostics.sqlite3", 500)
+    if (verified, stale, len(records["samples"]), records["pruned"]) != (651, 21, 193, 479):
+        raise RuntimeError("inconsistent recovery history")
+    return {"simulated_days": 7, "verified": verified, "stale": stale,
+            "retained": len(records["samples"]), "pruned": records["pruned"],
+            "real_seconds": round(perf_counter() - start, 3)}
+
+
 def reloads(root):
     directory = root / "config"
     directory.mkdir()
@@ -117,11 +156,15 @@ def imports(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--recovery-week", action="store_true", help="simulate seven days of restore drills")
     parser.add_argument("--large", action="store_true", help="only run the 1 GiB recovery test")
     parser.add_argument("--gib", type=int, choices=(1, 5, 10), help="only run a large recovery experiment")
     args = parser.parse_args()
     results = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
-    for task in ([large_backup] if args.large or args.gib else [imports, reloads, simulated_day]):
+    if args.recovery_week and (args.large or args.gib):
+        parser.error("choose one recovery experiment")
+    tasks = [large_backup] if args.large or args.gib else [imports, reloads, simulated_day]
+    for task in ([recovery_week] if args.recovery_week else tasks):
         with tempfile.TemporaryDirectory() as tmp:
             results[task.__name__] = task(Path(tmp).resolve(), args.gib or 1) if task is large_backup else task(Path(tmp).resolve())
     print(json.dumps(results, indent=2))

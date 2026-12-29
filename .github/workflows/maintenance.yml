@@ -5,16 +5,45 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
 
 permissions:
   contents: read
 
 concurrency:
-  group: maintenance-${{ github.workflow }}-${{ github.ref }}
+  group: maintenance-${{ github.event_name }}-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  scan:
+    name: Repository credential scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify scanner and check every reachable revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          (
+            cd "$stage"
+            curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+              -o scanner.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+            echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scanner.tar.gz' | sha256sum --check -
+            tar xzf scanner.tar.gz gitleaks
+          )
+          export PATH="$stage:$PATH"
+          bash tools/scan_git.sh history
+          bash tools/test_scan_git.sh
+          python3 -m tools.privacy_audit --check-current
+
   linux:
+    if: github.event_name != 'schedule'
     name: Offline checks (Linux, Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -44,14 +73,15 @@ jobs:
         run: bash tools/check_offline.sh
 
   portable:
-    name: Maintenance smoke (${{ matrix.os }}, Python ${{ matrix.python }})
+    if: github.event_name != 'schedule'
+    name: Maintenance and recovery (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-        python: ['3.11', '3.14']
+        python: ['3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,13 +94,14 @@ jobs:
 
   release_checks:
     name: CyberSnipe release checks
-    needs: [linux, portable]
-    if: always()
+    needs: [scan, linux, portable]
+    if: always() && github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
       - name: Require all platform checks
         env:
+          SCAN: ${{ needs.scan.result }}
           LINUX: ${{ needs.linux.result }}
           PORTABLE: ${{ needs.portable.result }}
-        run: test "$LINUX" = success && test "$PORTABLE" = success
+        run: test "$SCAN" = success && test "$LINUX" = success && test "$PORTABLE" = success

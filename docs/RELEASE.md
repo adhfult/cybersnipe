@@ -1,6 +1,6 @@
 # Reviewing a local build
 
-Use a trusted checkout on Linux. The candidate package version is 0.4.0.
+Use a trusted checkout on Linux. The candidate package version is 0.4.1.
 This procedure creates local evidence and publishes nothing.
 
 For the separate, dependency-free maintenance wheel, see
@@ -136,10 +136,13 @@ maintainer review. They create no support commitment or automatic release.
 The full checkout contains `.github/workflows/maintenance.yml`. Pull requests
 and explicit manual runs use read-only repository permissions, disposable
 hosted runners and pinned actions. Linux runs the selected checks on four
-Python versions. macOS and Windows run the dependency-free smoke tests on
-3.11 and 3.14. Setup downloads the interpreter and locked tools where needed.
-The tests use synthetic fixtures. The workflow has no publish step, persistent
-cache, operator credentials, automatic schedule or artifact uploads.
+Python versions. macOS and Windows run dependency-free tests on Python
+3.11 through 3.14 covering database migration, backup quarantine, stale and
+corrupt snapshots, loopback authentication and redacted exports. Setup downloads the interpreter and locked tools where needed.
+The tests use synthetic fixtures. The repository scan checks the full Git
+history and current checkout and runs a staged credential detection fixture.
+The weekly schedule runs only that scan. No workflow publishes a release,
+uploads artifacts or uses operator credentials.
 Hosted runners are separate from the local compatibility check.
 
 ### Detached approval signatures
@@ -231,14 +234,14 @@ port. No remote runner was launched as part of the local verification.
 
 ## Candidate promotion gates
 
-The 0.4.0 artifacts are local review candidates. Use a new version for any
+The 0.4.1 artifacts are local review candidates. Use a new version for any
 published replacement. Production signing requires an independently
 provisioned key and the release namespace. Disposable keys sign only the
 test namespace. Verify the candidate source manifest and lock digests,
 wheel checksum and version against a separate trusted record.
 
 The workflow runs on pull requests, manual dispatch and pushes to main.
-After the complete matrix has passed, activate the repository rules in
+For a new installation, after the complete matrix passes, activate the rules in
 `.github/main-ruleset.json` through GitHub repository settings or the
 repository rulesets API. Inspect existing rules first. Require a pull
 request, resolution of conversations and the aggregate CyberSnipe release

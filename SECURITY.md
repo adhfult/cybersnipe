@@ -74,3 +74,33 @@ a private reporting channel and follow applicable notification deadlines.
 Rebuild from verified sources. Reconcile restored data using the
 [recovery guide](docs/ASSURANCE.md#restore-quarantine), review new credentials
 and record who authorized resumption. Keep unresolved decisions blocked.
+
+## Repository credential checks
+
+Use Gitleaks 8.30.1 from its official release. Verify the archive against
+the published SHA-256 for your platform before installation. The Linux
+x86-64 workflow pins its archive digest. On a trusted checkout, install
+the scanner on PATH and check existing hooks before enabling the local
+hook. The following commands assume the default Git hooks directory.
+
+```sh
+bash tools/scan_git.sh history
+bash tools/test_scan_git.sh
+hooks=$(git rev-parse --git-path hooks)
+test ! -e "$hooks/pre-commit" && install -m 755 .githooks/pre-commit "$hooks/pre-commit"
+```
+
+If a hook already exists, add the staged scan to it without replacing
+other checks. Local hooks are per clone and can be skipped. CI scans
+reachable history including merges on pull requests, main pushes and
+Mondays at 05:17 UTC. This can block a merge after a push. It cannot
+prevent credentials from reaching GitHub. Rotate any exposed value
+immediately, even if it has since been removed.
+
+Run `python3 -m tools.privacy_audit --check-current` for a separate
+checkout review. Raw counts stay visible for two documentation examples
+and three synthetic test files. A change of file bytes, path or category
+requires a new review. These records grant no exemptions to Gitleaks or
+the release exporter. Without the flag the audit also reports historical
+patterns, including old fixtures and Python variable assignments, for
+manual review. Neither tool establishes that every possible secret is absent.

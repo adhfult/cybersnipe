@@ -273,3 +273,19 @@ The comparison flags p95 increases above both 25 percent and 5 ms for review.
 Repeat flagged runs on an idle host before diagnosing a regression. Only the
 fixed budgets affect exit status. Host load and storage can distort tails.
 Never compare a short stability check with an endurance run.
+
+## Accelerated recovery regression
+
+On Linux, run the following command in the locked development environment.
+
+```sh
+PYTHONPATH=src .venv/bin/python tools/maintenance_research.py --recovery-week
+```
+
+A simulated clock advances every 15 minutes for seven days. SQLite copies,
+restore checks and retention writes run on the real scratch filesystem. Each
+day uses a fresh synthetic backup with a 23-hour age limit. The check expects
+651 verified restores and 21 stale rejections. A two-day retention window
+keeps 193 samples including the boundary and records 479 removals. Both the
+source and backup bytes must stay unchanged. This exercises time-dependent
+logic. Use a separate wall-clock soak to measure sustained resource use.

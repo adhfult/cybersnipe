@@ -25,6 +25,19 @@ class ReleasePrivacy(unittest.TestCase):
         self.manifest = self.root / "release.sha256"
         self.manifest.write_text(f"{self.digest}  docs/approved.md\n")
 
+    def test_privacy_review_is_bound_to_exact_bytes_path_and_category(self):
+        from unittest.mock import patch
+        from tools import privacy_audit
+
+        data = b"synthetic content"
+        finding = "possible personal email in release content"
+        records = {"sample.md": (hashlib.sha256(data).hexdigest(), "personal email")}
+        with patch.object(privacy_audit, "_REVIEWED", records):
+            self.assertTrue(privacy_audit._reviewed("sample.md", data, finding))
+            self.assertFalse(privacy_audit._reviewed("sample.md", data + b"!", finding))
+            self.assertFalse(privacy_audit._reviewed("other.md", data, finding))
+            self.assertFalse(privacy_audit._reviewed("sample.md", data, "possible token in release content"))
+
     def test_export_only_reviewed_files_and_reproducible(self):
         for name in ("profiles/sample/notes.md", "profiles/sample/runtime.db", "profiles/sample/cases/a.txt",
                      "config/local.yaml", "PROJECT.md", "auth.json", ".env", "docs/extra.md"):
