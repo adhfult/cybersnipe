@@ -121,6 +121,7 @@ class Desktop:
         self.workspace = workspace
         self.runs = []
         self.server = None
+        self.health_failed = False
         self.light = False
         self.family = font.nametofont("TkDefaultFont").actual("family")
         root.title("CyberSnipe  ·  Private beta")
@@ -136,7 +137,7 @@ class Desktop:
         root.bind("<Control-r>", lambda _: self.refresh())
         self.cases = Cases(self)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.refresh()
+        self.draw()
 
     def close(self):
         if self.cases.unsaved and not messagebox.askyesno(
@@ -144,13 +145,22 @@ class Desktop:
             return
         self.root.destroy()
 
+    def stop_server(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
     def refresh(self):
+        if self.cases.visible:
+            return
         try:
             self.runs.insert(0, measure(self.workspace))
         except (ValueError, OSError, sqlite3.Error):
-            messagebox.showerror("Session stopped", "The session workspace changed. Reopen CyberSnipe to start fresh.")
-            self.root.destroy()
-            return
+            self.health_failed = True
+            self.stop_server()
+            self.cases.visible = True
+            self.cases.notice = "Health unavailable. Save your cases before restarting CyberSnipe."
         del self.runs[100:]
         self.draw()
 
@@ -219,6 +229,28 @@ class Desktop:
         )
         self._plain_window("CyberSnipe  ·  Licenses", content)
 
+    def quick_start(self):
+        self._plain_window("CyberSnipe  ·  Case guide", """Compare local evidence
+
+1. Choose New case, Open case or Try examples. Choose files compares text or flat JSON files. Use Files to add another pair.
+2. Enter one name = value per line. Names ignore case. Values are literal.
+3. Compare one case or all pending cases. Fill in missing evidence and describe the impact of any differences.
+4. Return the case for changes or record a reason to accept a local draft.
+
+Use Save case for editable inputs and the latest note. Reopening requires a new review. Export draft saves a text report. These files are unencrypted. Use sanitized data only.
+
+Terminal
+
+Use your launcher's filename in place of CyberSnipe.
+
+CyberSnipe cases sample -o example.json
+CyberSnipe cases check example.json --json
+CyberSnipe cases compare expected.txt observed.txt -o case.json
+
+Add --strict to return a nonzero status for differences. Use cases --help for options.
+
+Session health checks the temporary desktop session only. The setup guide is under Health.""")
+
     def guide(self):
         self._plain_window("CyberSnipe  ·  Setup guide", guide_text())
 
@@ -255,20 +287,22 @@ class Desktop:
         self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
         self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
-        self.button(top, "Health" if self.cases.visible else "Cases", self.cases.toggle)
-        self.button(top, "Setup guide", self.guide)
+        if not self.health_failed:
+            self.button(top, "Health" if self.cases.visible else "Cases", self.cases.toggle)
         if self.cases.visible:
+            self.button(top, "Guide", self.quick_start)
             self.cases.draw(top)
             return
+        self.button(top, "Setup guide", self.guide)
         self.button(top, "Run check", self.refresh, True)
         self.button(top, "Export JSON", self.save)
         hero = tk.Canvas(self.panel, height=144, bg="#101935", highlightthickness=0)
         hero.pack(fill="x")
         hero.create_image(0, 0, anchor="nw", image=self.scene)
         for y, text, size, color in [
-            (29, "LOCAL WORKSPACE   /   OVERVIEW", 11, "#99bfff"),
-            (68, "Workspace healthy", 29, "#f3f7ff"),
-            (109, "Local health check. Full CLI and Setup guide are included.", 14, "#c9d8ef"),
+            (29, "TEMPORARY SESSION   /   HEALTH", 11, "#99bfff"),
+            (68, "Session check passed", 29, "#f3f7ff"),
+            (109, "This check covers the temporary session only.", 14, "#c9d8ef"),
         ]:
             hero.create_text(27, y, text=text, fill=color, anchor="w", font=(self.family, -size, "bold" if y!=109 else "normal"))
         self.metrics()
@@ -312,7 +346,7 @@ class Desktop:
         tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
         warnings = self.runs[0]["warnings"]
         self.label(card, f"{warnings} configuration notices", 13, self.blue, "bold").pack(anchor="w")
-        self.label(card, "No providers or roles configured.\nOpen Setup guide to create workspace config.", 12, self.muted,
+        self.label(card, "Saved cases and external workspaces\nare outside this check.", 12, self.muted,
                    justify="left").pack(anchor="w", pady=(5,0))
 
     def history(self, body):
@@ -337,11 +371,19 @@ class Desktop:
 def main():
     if not sys.flags.isolated or not sys.flags.no_site:
         raise RuntimeError("Use the desktop launcher")
+    args = sys.argv[1:]
+    if args[:1] == ["cases"]:
+        from bounty_hunter.case_cli import main as case_main
+        raise SystemExit(case_main(args[1:], prog="CyberSnipe cases"))
+    if args in (["--help"], ["-h"]):
+        print("CyberSnipe desktop beta\n"
+              "  CyberSnipe                         Open the desktop\n"
+              "  CyberSnipe cases sample            Try a local comparison\n"
+              "  CyberSnipe cases --help            Compare files and recheck saved cases\n")
     packaged_parts = [str(path) for path in (ROOT / "vendor", ROOT / "src", ROOT)]
     existing_parts = [part for part in os.environ.get("PYTHONPATH", "").split(os.pathsep)
                       if part and part not in packaged_parts]
     os.environ["PYTHONPATH"] = os.pathsep.join(packaged_parts + existing_parts)
-    args = sys.argv[1:]
     if args not in ([], ["--gui"], ["--self-test"]):
         if not os.environ.get("BOUNTY_WORKSPACE"):
             os.environ["BOUNTY_WORKSPACE"] = os.getcwd()
@@ -358,6 +400,7 @@ def main():
     try:
         if args == ["--self-test"]:
             root.update()
+            app.cases.examples()
             app.cases.run_pending()
             book = app.cases.book
             book.review(app.cases.active, True, "Offline test only")
@@ -376,9 +419,7 @@ def main():
             root.mainloop()
     finally:
         app.cases.book.db.close()
-        if app.server:
-            app.server.shutdown()
-            app.server.server_close()
+        app.stop_server()
 
 
 if __name__ == "__main__":

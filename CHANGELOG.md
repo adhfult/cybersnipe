@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Compare local text or flat JSON files on the desktop and in the terminal.
+  Recheck saved cases in batches with structured output and strict exit
+  codes. Flag unexpected fields, make examples optional and label the
+  temporary session health check explicitly.
+
 - Build standalone desktop betas for Windows x64 and ARM64, macOS Intel
   and Apple silicon, and Linux x64. Include the runtime and open directly
   to an offline case workspace with batch comparison, review notes,

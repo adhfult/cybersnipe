@@ -103,13 +103,30 @@ except ValueError:
     pass
 else:
     raise AssertionError('accepted a changed workspace')
+from types import SimpleNamespace
+from unittest.mock import Mock
+app = desktop.Desktop.__new__(desktop.Desktop)
+app.workspace = root
+app.cases = SimpleNamespace(visible=True, unsaved={'draft'})
+app.runs = []
+app.draw = Mock()
+server = app.server = Mock()
+app.refresh()
+server.shutdown.assert_not_called()
+app.cases.visible = False
+app.refresh()
+server.shutdown.assert_called_once()
+server.server_close.assert_called_once()
+assert app.health_failed and app.cases.visible and app.cases.unsaved == {'draft'}
+app.draw.assert_called_once()
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
 
 
 @pytest.fixture
 def casebook(tmp_path):
-    from standalone.native.casebook import Casebook, SAMPLES
+    from standalone.native.casebook import Casebook
+    from bounty_hunter.local_cases import SAMPLES
     book = Casebook(tmp_path / "session")
     try:
         for sample in SAMPLES:
@@ -140,7 +157,7 @@ def test_pending_comparison_preserves_completed_reviews(casebook):
 
 
 def test_edited_and_reopened_cases_require_fresh_review(casebook, tmp_path):
-    from standalone.native.casebook import SAMPLES, private_write, read_case
+    from bounty_hunter.local_cases import SAMPLES, private_write, read_case
     book = casebook
     key = book.ids[0]
     assert book.run(key) == "In review"
@@ -171,7 +188,7 @@ def test_edited_and_reopened_cases_require_fresh_review(casebook, tmp_path):
 
 
 def test_case_import_rejects_untrusted_state_and_invalid_controls(casebook, tmp_path):
-    from standalone.native.casebook import read_case
+    from bounty_hunter.local_cases import read_case
     path = tmp_path / "case.json"
     raw = casebook.snapshot(casebook.ids[0])
     item = json.loads(raw)
@@ -212,7 +229,8 @@ import sys
 from pathlib import Path
 from importlib.util import find_spec
 sys.path.insert(0, str(Path.cwd()))
-from casebook import Casebook, SAMPLES
+from casebook import Casebook
+from bounty_hunter.local_cases import SAMPLES
 assert find_spec("bounty_hunter.cli") is None
 assert find_spec("bounty_hunter.adapters") is None
 book = Casebook(Path("private").resolve())

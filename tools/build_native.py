@@ -282,6 +282,7 @@ def case_sources(files):
     for module in modules:
         path = f"bounty_hunter/core/{module}.py"
         result[path] = files["src/" + path]
+    result["bounty_hunter/local_cases.py"] = files["src/bounty_hunter/local_cases.py"]
     for name in ("case_view.py", "casebook.py"):
         result[name] = files[NATIVE + name]
     return result

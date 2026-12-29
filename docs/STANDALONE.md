@@ -1,35 +1,53 @@
 # CyberSnipe desktop beta and standalone maintenance
 
-The standalone Python wheel is a local maintenance tool for health reports, private backups,
-restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
-The separate wheel contains no agents, platform adapters, model clients,
-writable operational store or operational schema upgrades. It has no runtime
-package dependencies. Use JSON configuration for predictable standalone parsing.
-The full desktop beta below packages the full application; the standalone wheel
-remains maintenance-only.
-
-The project uses the same reviewed source files for both CLIs. The separate
-wheel installs the `workspace_care` Python namespace and `workspace-care`
-command. In the [maintenance instructions](AUTOMATION.md) substitute
-`workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
-
 ## Desktop beta
 
-The desktop beta is a distributable, full-feature beta. By default it opens a
-local case and health dashboard with three sample cases. It bundles Python,
-SQLite, Tk, fonts, PyYAML and the full CyberSnipe application code. A tester
-needs no terminal, Python installation, administrator access, Hermes profile or
-API key to use the local dashboard and sample workflow.
+Compare what you expected with what you observed. Check a backup drill,
+a release checklist or any other small set of named values. Case review
+runs locally without accounts, network access or a configured workspace.
 
-The launcher behaves as follows:
+- **Choose files** compares two UTF-8 files. Pick expected first, observed second.
+  Use **Files** to add another pair.
+- **New case** accepts manual input. **Open case** accepts one or more
+  previously saved case files. Reopening or editing requires a fresh review.
+- **Try examples** loads three optional cases. [Walk through them](#try-the-case-workflow).
+- **Save case** keeps inputs and the latest note. **Export draft** writes a
+  separate text report after local review. Files are unencrypted. Use sanitized
+  examples and new filenames. Closing discards unsaved changes.
 
-- No arguments or `--gui` opens the local case/health dashboard (GUI).
-- `--self-test` runs the GUI self-test.
-- Any other arguments run the full `bounty-hunter` CLI, for example
-  `./CyberSnipe --help`, `setup --workspace ~/bounty-workspace`,
-  `doctor --workspace ~/bounty-workspace`, `tick --workspace ... --json`,
-  `status --json`, `board`, `approve`, `verify`, `prompt show`,
-  `notify flush`, `run`, `sync` or `diff`.
+### Compare from the terminal
+
+Use the path to the beta launcher in place of `CyberSnipe`. In a Python
+installation of this project, replace `CyberSnipe cases` with `cybersnipe-cases`.
+
+```sh
+CyberSnipe cases sample -o example.json
+CyberSnipe cases compare expected.txt observed.json --title "Backup drill" --impact "One copy missing" -o drill.json
+CyberSnipe cases check example.json drill.json --json --strict
+```
+
+For example, use `copies = 3` in expected.txt and `{"copies": 2}` in observed.json.
+The result shows a difference and goes to **In review**. Open drill.json on
+the desktop to record a decision. CLI checks never import a review verdict.
+
+| Option | Behavior |
+| --- | --- |
+| `-o FILE` | Save an editable case from `sample` or `compare`. Existing files are protected. |
+| `--json` | Print a results object containing a summary and ordered per-case fields. Includes values. This output is a report, not an editable case. |
+| `--strict` | Exit 1 if any field is missing, different or extra. Otherwise valid comparisons exit 0. |
+| Invalid input | Exit 2 even in strict mode. Batch checks continue and report each invalid case. |
+
+Use one `name = value` per line or a flat `.json` object of strings, numbers
+or booleans. JSON scalars are compared as text. Names ignore case, values
+are case-sensitive, and surrounding spaces are trimmed. Duplicate names,
+nested objects and nulls are rejected. Use up to 50 entries and 4,096
+characters per column. Each input file must be at most 128 KiB.
+Missing observations take priority. Differences require an impact statement
+before review. Additional fields are shown separately and prevent a match.
+
+Other launcher modes include the default desktop, `--gui`, `--self-test`
+and the existing workspace CLI. The desktop **Health** view measures only
+its temporary session. It cannot verify an external workspace.
 
 ### Set up the CLI and workspace
 
@@ -162,7 +180,7 @@ for an interactive terminal, or redirect output to a file or pipe.
 
 ### Try the case workflow
 
-1. Click **Compare pending**. Retention review shows a 30-day expectation
+1. Click **Try examples**, then **Compare pending**. Retention review shows a 30-day expectation
    and a 45-day observation. Backup verification needs evidence. Access
    review matches. The batch skips cases already reviewed.
 2. Select **Retention review** and check the evidence. Choose **Return**
@@ -170,7 +188,7 @@ for an interactive terminal, or redirect output to a file or pipe.
    **Export draft** to save a local text report. The decision records
    one tester’s opinion. It grants no independent or submission approval.
 3. Select **Backup verification**, click **Edit** and add `restore = verified`
-   on its own line under Observed controls. Apply the changes and click
+   on its own line under Observed. Apply the changes and click
    **Run comparison**. Both expected controls should now match.
 4. Use **New case** with sanitized examples only. Enter one `name = value`
    per line. Names ignore case. Values match exactly after trimming.
@@ -181,10 +199,10 @@ for an interactive terminal, or redirect output to a file or pipe.
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.
 
-Use **Setup guide** for in-app pointers to the workspace config files,
+Use **Guide** for local case help or **Health → Setup guide** for pointers to the workspace config files,
 provider and model setup, harnesses and safety defaults.
 
-Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
+Opening **Health** starts a temporary session check. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
 choose. The report includes timestamps, measurements, warning counts and
 safeguard settings. No feedback is sent automatically.
@@ -301,6 +319,19 @@ No diagnostic data is sent automatically. This check confirms that the
 packaged dashboard can bind locally. It does not test browser login.
 
 ## Build and install
+
+The standalone Python wheel is a local maintenance tool for health reports, private backups,
+restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
+The separate wheel contains no agents, platform adapters, model clients,
+writable operational store or operational schema upgrades. It has no runtime
+package dependencies. Use JSON configuration for predictable standalone parsing.
+The desktop beta above packages the full application; the standalone wheel
+remains maintenance-only.
+
+The project uses the same reviewed source files for both CLIs. The separate
+wheel installs the `workspace_care` Python namespace and `workspace-care`
+command. In the [maintenance instructions](AUTOMATION.md) substitute
+`workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
 
 Use a trusted checkout on Linux and the [locked development environment](OFFLINE.md).
 Choose an unused output directory.

@@ -5,23 +5,32 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
-from casebook import Casebook, FIELDS, SAMPLES, private_write, read_case
+from casebook import Casebook
+from bounty_hunter.local_cases import FIELDS, SAMPLES, from_files, private_write, read_case
 
 
 class Cases:
     def __init__(self, app):
         self.ui = app
         self.book = Casebook(app.workspace.parent / "local-cases")
+        self.active = None
+        self.visible = True
+        self.unsaved = set()
+        self.notice = "Local session   /   Save a case to keep your inputs after closing."
+
+    def examples(self):
         for sample in SAMPLES:
             self.book.save(sample)
         self.active = self.book.ids[0]
-        self.visible = True
-        self.unsaved = set()
-        self.notice = "Try a sample or create a local case. Save a copy to keep your work."
+        self.notice = "Choose Compare pending to review all three examples."
+        self.ui.draw()
 
     def toggle(self):
         self.visible = not self.visible
-        self.ui.draw()
+        if self.visible:
+            self.ui.draw()
+        else:
+            self.ui.refresh()
 
     def select(self, case_id):
         self.active = case_id
@@ -32,7 +41,8 @@ class Cases:
         state = self.book.run(self.active)
         self.notice = {
             "In review": "A difference needs your review. Check the evidence before drafting.",
-            "Matched": "All expected values match. No draft is needed.",
+            "Matched": "All fields match. No draft is needed.",
+            "Extra observations": "Review the extra fields. Edit the baseline if they belong in the comparison.",
             "Needs evidence": "Edit the case to supply missing observations, then run again.",
             "Needs impact": "Describe the impact of the difference, then run again.",
         }[state]
@@ -71,8 +81,8 @@ class Cases:
 
         widgets = {}
         for name, caption, height in zip(FIELDS, (
-            "Case title", "Scope or record label", "Expected controls   ·   One name = value per line",
-            "Observed controls   ·   Use the same names", "Impact if different"), (1, 1, 4, 4, 3)):
+            "Case title", "Scope or record label", "Expected   ·   One name = value per line",
+            "Observed   ·   Use the same names", "Impact if different"), (1, 1, 4, 4, 3)):
             ui.label(dialog, caption, 13, ui.muted).pack(anchor="w", pady=(9, 3))
             widget = tk.Text(dialog, height=height, width=60, font=(ui.family, -14), wrap="word",
                              bg=ui.soft, fg=ui.fg, insertbackground=ui.fg, borderwidth=0, padx=8, pady=5)
@@ -102,16 +112,19 @@ class Cases:
         dialog.grab_set()
 
     def load(self):
-        path = filedialog.askopenfilename(title="Open a saved case", filetypes=[("CyberSnipe case", "*.json")])
-        if not path:
+        paths = filedialog.askopenfilenames(title="Open saved cases", filetypes=[("CyberSnipe case", "*.json")])
+        if not paths:
             return
-        try:
-            data, notes = read_case(Path(path))
-            self.active = self.book.save(data, notes=notes)
-        except (OSError, ValueError):
-            messagebox.showerror("Cannot open case", "Choose a valid CyberSnipe case JSON file up to 128 KB.")
-            return
-        self.notice = "Loaded as unreviewed. Run comparison to verify the inputs."
+        entries = []
+        for path in paths:
+            try:
+                entries.append(read_case(Path(path)))
+            except (OSError, ValueError) as error:
+                messagebox.showerror("No cases opened", f"{Path(path).name}\n{error}")
+                return
+        loaded = [self.book.save(data, notes=notes) for data, notes in entries]
+        self.active = loaded[0]
+        self.notice = "Opened as unreviewed. Compare the inputs to check them again."
         self.ui.draw()
 
     def write(self, draft=False):
@@ -131,34 +144,88 @@ class Cases:
         self.notice = "Draft saved. Use Save case to keep editable inputs." if draft else "Case saved. Reopening requires a fresh review."
         self.ui.draw()
 
+    def compare_files(self):
+        paths = []
+        for label in ("expected", "observed"):
+            path = filedialog.askopenfilename(title=f"Select {label} values · UTF-8 text")
+            if not path:
+                return
+            paths.append(Path(path))
+        try:
+            self.active = self.book.save(from_files(*paths))
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Cannot compare files", str(error))
+            return
+        self.unsaved.add(self.active)
+        self.run()
+
+    def welcome(self, body):
+        ui = self.ui
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure((0, 1), weight=1, uniform="welcome")
+        for column, heading, caption in (
+            (0, "Compare two files", "Choose expected and observed values. Use flat JSON or one name = value per line in text files."),
+            (1, "From the terminal", "Try the CLI with a sample. Open the saved JSON here to review it or check it again in a script."),
+        ):
+            card = tk.Frame(body, bg=ui.card, padx=22, pady=22)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 7) if column == 0 else (7, 0))
+            ui.label(card, heading, 19, weight="bold").pack(anchor="w")
+            ui.label(card, caption, 14, ui.muted, wraplength=350, justify="left").pack(anchor="w", pady=(8, 16))
+            panel = tk.Frame(card, bg=ui.soft, padx=12, pady=12)
+            panel.pack(fill="x")
+            if column == 0:
+                for label, value in (("Expected", "copies = 3"), ("Observed", "copies = 2")):
+                    row = tk.Frame(panel, bg=ui.soft)
+                    row.pack(fill="x", pady=3)
+                    ui.label(row, label, 13, ui.blue, "bold", width=11, anchor="w").pack(side="left")
+                    ui.label(row, value, 14).pack(side="left")
+                buttons = tk.Frame(card, bg=ui.card)
+                buttons.pack(fill="x", pady=18)
+                ui.button(buttons, "Choose files", self.compare_files, True).pack(side="left", padx=(0, 8))
+                ui.button(buttons, "Try examples", self.examples).pack(side="left", padx=0)
+            else:
+                for cmd in ("sample -o example.json", "check example.json --json"):
+                    ui.label(panel, f"CyberSnipe cases {cmd}", 13, ui.blue).pack(anchor="w", pady=3)
+                ui.label(card, "Use your launcher's filename in place of CyberSnipe. See Guide for more commands.",
+                         13, ui.muted, wraplength=340, justify="left").pack(anchor="w", pady=18)
+
     def draw(self, top):
         ui = self.ui
         ui.button(top, "New case", lambda: self.edit(True), True)
         ui.button(top, "Open case", self.load)
+        if self.active is not None:
+            ui.button(top, "Files", self.compare_files)
         hero = tk.Canvas(ui.panel, height=103, bg="#101935", highlightthickness=0)
         hero.pack(fill="x")
         hero.create_image(0, -12, anchor="nw", image=ui.scene)
-        hero.create_text(24, 34, text="Case workspace", anchor="w", fill="#f3f7ff", font=(ui.family, -26, "bold"))
-        hero.create_text(25, 72, text="Local evidence review   /   No target access or submissions",
+        hero.create_text(24, 34, text="Compare evidence", anchor="w", fill="#f3f7ff", font=(ui.family, -26, "bold"))
+        hero.create_text(25, 72, text="Find differences, fill gaps and review a draft locally.",
                          anchor="w", fill="#c9d8ef", font=(ui.family, -14))
         ui.label(ui.panel, self.notice, 13, ui.muted).pack(side="bottom", anchor="w", padx=24, pady=(0, 15))
         body = tk.Frame(ui.panel, bg=ui.page)
         body.pack(fill="both", expand=True, padx=22, pady=16)
-        left = tk.Frame(body, bg=ui.card, padx=12, pady=14)
+        if self.active is None:
+            self.welcome(body)
+            return
+        left = tk.Frame(body, bg=ui.card, width=278, padx=12, pady=14)
+        left.pack_propagate(False)
         left.pack(side="left", fill="y", padx=(0, 14))
         ui.label(left, f"Cases   /   {len(self.book.ids)}", 14, ui.muted, "bold").pack(anchor="w", padx=5, pady=(0, 10))
-        queue = tk.Listbox(left, width=24, height=1, selectbackground=ui.soft, selectforeground=ui.blue,
+        queue = tk.Listbox(left, width=1, height=1, selectbackground=ui.soft, selectforeground=ui.blue,
                            exportselection=False, fg=ui.fg, bg=ui.card, activestyle="none",
                            font=(ui.family, -14), borderwidth=0, highlightthickness=0)
         pending = 0
-        for index, key in enumerate(self.book.ids):
+        labels = {"Ready": "Ready", "In review": "Review", "Needs evidence": "Missing",
+                  "Matched": "Match", "Needs impact": "Impact", "Changes requested": "Revise",
+                  "Draft ready": "Draft", "Extra observations": "Extra"}
+        for key in self.book.ids:
             case = self.book.db.get_case(key)
             pending += case.status == "Ready"
             title = case.metadata["fields"]["title"]
             marker = "*" if key in self.unsaved else ""
-            queue.insert("end", f" {index+1:02}   {marker}{title[:20]}")
+            queue.insert("end", f" {labels[case.status]}   /   {marker}{title[:18]}")
             if case.status != "Ready":
-                queue.itemconfig(index, fg=self.status_color(case.status))
+                queue.itemconfig("end", fg=self.status_color(case.status))
         queue.pack(fill="both", expand=True)
         current = self.book.ids.index(self.active)
         queue.selection_set(current)
@@ -182,7 +249,7 @@ class Cases:
     def status_color(self, state):
         if state in ("Matched", "Draft ready"):
             return self.ui.green
-        if state in ("Needs evidence", "Needs impact", "Changes requested"):
+        if state in ("Needs evidence", "Needs impact", "Changes requested", "Extra observations"):
             return "#995000" if self.ui.light else "#ffbf77"
         return self.ui.blue
 
