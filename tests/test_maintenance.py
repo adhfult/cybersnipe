@@ -65,8 +65,10 @@ def test_online_snapshot_survives_source_change(tmp_path):
     assert before == dest.read_bytes()
     restored = tmp_path / "restored.db"
     snapshot(dest, restored)
-    with closing(Store(restored)) as reader:
-        assert len(reader.list_notifications()) == 1
+    assert database_health(restored)["state"] == "recovery_required"
+    assert database_health(restored)["notifications"]["pending"] == 1
+    with pytest.raises(StoreBindingError, match="reconciliation"):
+        Store(restored)
 
 
 def test_refuses_bad_sources_and_leftover_sidecars(tmp_path):

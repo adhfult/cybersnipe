@@ -1,5 +1,7 @@
 # CyberSnipe
 
+**0.4.0 candidate** · Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
+
 CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.

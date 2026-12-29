@@ -72,3 +72,13 @@ def test_recovery_benchmark_verifies_sample(tmp_path):
     assert result["rows"] == 5
     assert result["n"] == 2
     assert result["bytes"] == (tmp_path / "snapshot.db").stat().st_size
+
+
+def test_regression_review_excludes_noise():
+    baseline = dict(schema=2, architecture="test", python="3", sqlite="3",
+                    fast={"p95_ms": 1}, slow={"p95_ms": 100})
+    new = dict(baseline, fast={"p95_ms": 2}, slow={"p95_ms": 130})
+    result = bench_offline.compare(new, baseline)
+    assert not result["fast"]["review"] and result["slow"]["review"]
+    with pytest.raises(ValueError):
+        bench_offline.compare(dict(new, python="4"), baseline)

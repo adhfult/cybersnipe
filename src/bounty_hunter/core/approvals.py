@@ -3,8 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 from bounty_hunter.core.models import ApprovalRecord
-
-CEILING = timedelta(hours=24)
+from .policy import CEILING
 
 
 def permits_consumption(

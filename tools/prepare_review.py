@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -24,7 +25,7 @@ def _fixture_signature(folder, key):
     ssh("-q", "-t", "ed25519", "-N", "", "-C", TEST_ID, "-f", key)
     public = key.with_suffix(".pub").read_bytes()
     (folder / "test-signers").write_bytes(TEST_ID.encode() + b" " + public)
-    ssh("-Y", "sign", "-f", key, "-n", "workspace-care-release", "SHA256SUMS")
+    ssh("-Y", "sign", "-f", key, "-n", "workspace-care-test", "SHA256SUMS")
     ssh("-Y", "sign", "-f", key, "-n", "cybersnipe-review-test", "REVIEW.sha256")
 
 
@@ -43,6 +44,10 @@ def prepare(output):
         smoke(first, root)
         checksum = hashlib.sha256(data).hexdigest()
         items = {Path(k).name: files[k] for k in DOCUMENTS}
+        provenance = {"test_only": True, "version": version, "wheel_sha256": checksum,
+                      "source_manifest_sha256": hashlib.sha256(files["release.sha256"]).hexdigest(),
+                      "lock_sha256": hashlib.sha256(files["uv.lock"]).hexdigest()}
+        items["provenance.json"] = json.dumps(provenance, indent=2, sort_keys=True).encode()
         items[first.name] = data
         items["SHA256SUMS"] = f"{checksum}  {first.name}\n".encode()
         items["REVIEW.sha256"] = "".join(
@@ -50,7 +55,7 @@ def prepare(output):
         for name, body in items.items():
             (folder / name).write_bytes(body)
         _fixture_signature(folder, root / "disposable")
-        verify_admin(folder, folder / "test-signers", TEST_ID, version)
+        verify_admin(folder, folder / "test-signers", TEST_ID, version, test_only=True)
         output.parent.mkdir(parents=True, exist_ok=True)
         with ZipFile(output, "x", compression=ZIP_DEFLATED) as archive:
             for name in (*items, "test-signers", "SHA256SUMS.sig", "REVIEW.sha256.sig"):

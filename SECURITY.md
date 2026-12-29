@@ -63,3 +63,14 @@ guide](docs/ASSURANCE.md) and [independent review checklist](docs/REVIEW.md).
 For a local test kit, build from the reviewed development environment with
 `.venv/bin/python -m tools.prepare_review dist/CyberSnipe-TEST.zip`.
 The temporary signer is discarded. Keep test and production trust separate.
+
+## Incident response
+
+The workspace owner coordinates containment. Stop writers, keep dispatch
+paused, terminate local dashboard access and revoke affected credentials.
+Retain encrypted evidence and independently recorded checkpoint heads.
+Identify affected versions, recipients, providers and backup copies. Use
+a private reporting channel and follow applicable notification deadlines.
+Rebuild from verified sources. Reconcile restored data using the
+[recovery guide](docs/ASSURANCE.md#restore-quarantine), review new credentials
+and record who authorized resumption. Keep unresolved decisions blocked.

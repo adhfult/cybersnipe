@@ -17,11 +17,9 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 from unittest import mock
 
-from bounty_hunter.browser.actions import BrowserBlocker, BrowserJobResult
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.checklist import HypothesisChecklist
 from bounty_hunter.core.models import (
-    ApprovalRecord,
     BudgetTier,
     CaseRecord,
     ProgramDetail,
@@ -998,21 +996,18 @@ class RolesEndToEndTests(unittest.TestCase):
                         )
                     )
 
-                # Use `approve` CLI to mint a fresh scope_hash-bound owner approval
+                # A different registry snapshot cannot authorize the case.
                 from bounty_hunter.cli import main as cli_main
-
-                rc = cli_main(
-                    [
-                        "approve",
-                        "--workspace",
-                        str(ws),
-                        "--case-id",
-                        case_id,
-                        "--finding-id",
-                        finding_id,
-                    ]
-                )
-                self.assertEqual(rc, 0)
+                from bounty_hunter.security import disclosure
+                args = ["approve", "--workspace", str(ws), "--case-id", case_id, "--finding-id", finding_id]
+                self.assertEqual(cli_main(args), 1)
+                self.assertFalse((finding_dir / "approval.json").exists())
+                store.conn.execute("UPDATE programs SET scope_hash=? WHERE program_key=?",
+                                   (expected_hash, detail.program_key))
+                preview = disclosure.approve(store, case_dir, finding_dir, None, utc_now())
+                self.assertEqual(cli_main(args), 0)
+                self.assertFalse((finding_dir / "approval.json").exists())
+                self.assertEqual(cli_main(args + ["--accept", preview["material_hash"]]), 0)
                 approval_data = json.loads((finding_dir / "approval.json").read_text(encoding="utf-8"))
                 self.assertEqual(approval_data["scope_hash"], expected_hash)
                 self.assertFalse(approval_data["consumed"])
@@ -1023,7 +1018,7 @@ class RolesEndToEndTests(unittest.TestCase):
                         case_dir,
                         finding_dir,
                         case_id=case_id,
-                        platform_id="huntr",
+                        platform_id="huntr", handle="ml-inference",
                         review=rev_res.review_record,
                         approval=approval_data,
                     )
@@ -1127,83 +1122,14 @@ class RolesEndToEndTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                # Verify Submitter emits structured submission_only_human_action blocker on CAPTCHA/login wall
-                # AND does NOT burn the owner approval when blocked!
-                captured_jobs: list[Any] = []
-
-                class _BlockedBrowser:
-                    async def run_job(self, job):
-                        captured_jobs.append(job)
-                        return BrowserJobResult(
-                            ok=False,
-                            action=job.action,
-                            url=job.url,
-                            blocker=BrowserBlocker(
-                                kind="submission_only_human_action",
-                                reason="CAPTCHA challenge detected",
-                                url=job.url,
-                                marker="turnstile",
-                            ),
-                            error="human action required",
-                        )
-
-                approval2 = ApprovalRecord(
-                    approval_id="appr-human-wall-test",
-                    case_id=case_id,
-                    finding_id=finding_id,
-                    approver="owner",
-                    action="submit-public-report",
-                    approved=True,
-                    consumed=False,
-                    scope_hash=expected_hash,
-                )
-                store.save_approval(approval2)
-                approval2_dict = {
-                    "approval_id": approval2.approval_id,
-                    "case_id": case_id,
-                    "finding_id": finding_id,
-                    "approver": "owner",
-                    "action": "submit-public-report",
-                    "approved": True,
-                    "consumed": False,
-                    "scope_hash": expected_hash,
-                    "approved_at": approval2.approved_at.isoformat(),
-                }
-                blocked_sub = SubmitterRole(reg, store=store, browser_worker=_BlockedBrowser())
-                blocked_res = asyncio.run(
-                    blocked_sub.run(
-                        case_dir,
-                        finding_dir,
-                        case_id=case_id,
-                        platform_id="huntr",
-                        review=rev_res.review_record,
-                        approval=approval2_dict,
-                        target_submit_url="https://huntr.com/bounties/new",
-                    )
-                )
-                self.assertEqual(blocked_res.status, "blocked")
-                self.assertIsNotNone(blocked_res.blocker)
-                self.assertEqual(blocked_res.blocker.kind, "submission_only_human_action")
-                self.assertEqual(len(captured_jobs), 1)
-                self.assertEqual(captured_jobs[0].mode, "scout")
-                self.assertIsNotNone(captured_jobs[0].scope)
-                # Verify approval2 was NOT burned by the CAPTCHA blocker and can still stage offline!
-                row_after_block = store.conn.execute(
-                    "SELECT consumed FROM approvals WHERE approval_id = ?",
-                    (approval2.approval_id,),
-                ).fetchone()
-                self.assertEqual(int(row_after_block["consumed"]), 0)
-                staged_after_unblock = asyncio.run(
-                    SubmitterRole(reg, store=store).run(
-                        case_dir,
-                        finding_dir,
-                        case_id=case_id,
-                        platform_id="huntr",
-                        review=rev_res.review_record,
-                        approval=approval2_dict,
-                    )
-                )
-                self.assertEqual(staged_after_unblock.status, "draft_staged")
+                # External destinations always fail before any browser work.
+                browser = mock.AsyncMock()
+                with self.assertRaisesRegex(contracts.ContractDenied, "local drafts"):
+                    asyncio.run(SubmitterRole(reg, store=store, browser_worker=browser).run(
+                        case_dir, finding_dir, case_id=case_id, platform_id="huntr",
+                        review=rev_res.review_record, approval=approval_data,
+                        target_submit_url="https://example.test/"))
+                browser.run_job.assert_not_called()
 
                 # Smoke-check PipelineRunner end-to-end orchestration
                 runner_case = ws / "cases" / "case-runner-e2e"
@@ -1421,11 +1347,11 @@ class RolesEndToEndTests(unittest.TestCase):
                 self.assertEqual(pipe_res.status, "awaiting_owner_approval")
                 self.assertIsNotNone(pipe_res.second_opinion)
 
-                # Verify CLI `verify --kind submit` passes before approval is consumed
+                # A newly generated workspace has no registered owner decision.
                 rc_app2 = cli_main(
                     ["approve", "--workspace", str(ws), "--case-id", "case-runner-e2e", "--finding-id", "F-RUN"]
                 )
-                self.assertEqual(rc_app2, 0)
+                self.assertEqual(rc_app2, 1)
                 rc_ver = cli_main(
                     [
                         "verify",
@@ -1441,7 +1367,7 @@ class RolesEndToEndTests(unittest.TestCase):
                         "llama_cpp",
                     ]
                 )
-                self.assertEqual(rc_ver, 0)
+                self.assertEqual(rc_ver, 1)
             finally:
                 store.close()
 

@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sqlite3
+from contextlib import closing
 
 from .plans import FILE, _read as read_plan
 from .recovery import checked_path, read_only
@@ -52,8 +54,8 @@ def _decisions(root):
         digest.update(b"present")
         rows = db.execute("""
             SELECT a.approval_id, a.case_id, a.finding_id, a.approver, a.action,
-                   a.approved, a.consumed, a.scope_hash, a.approved_at, a.consumed_at,
-                   a.revoked_at, a.expired_at, c.program_key, c.scope_hash, p.scope_hash,
+                   a.approved, a.consumed, a.material_hash, a.scope_hash, a.approved_at, a.consumed_at,
+                   a.revoked_at, a.expired_at, c.program_key, p.platform, p.handle, p.program_url, c.scope_hash, p.scope_hash,
                    p.submission_state, p.offers_bounties, p.cash_paying, p.cash_bounty_verified, p.verified_at
             FROM approvals a LEFT JOIN cases c ON c.case_id=a.case_id
             LEFT JOIN programs p ON p.program_key=c.program_key ORDER BY a.approval_id
@@ -148,7 +150,7 @@ def _inspect(root, *, expect=None, accept=None, now=None):
         return {"healthy": True, "state": "recorded", "head": sha256(line).hexdigest(),
                 "number": number + 1, "changed": changed}
     state = "changed" if changed else ("consistent" if last else "uninitialized")
-    return {"state": state, "healthy": not changed and last is not None, "number": number,
+    return {"state": state, "healthy": not changed and last is not None and expect is not None, "number": number,
             "head": head, "anchored": expect is not None and last is not None,
             "snapshot": fingerprint, "changed": changed}
 
@@ -162,3 +164,30 @@ def record(root: Path, now, *, expect, accept):
         raise ValueError("review the previous head and current snapshot")
     with exclusive(root / "state"):
         return _inspect(root, expect=expect, accept=accept, now=now)
+
+
+def reconcile(root, *, expect, accept):
+    """Release a quarantined database only against a separately trusted recorded head."""
+    from .recovery import on_hold, verify
+    from .diagnostics import status
+    if not expect or not _HEX.fullmatch(expect) or not accept:
+        raise ValueError("review a fresh checkpoint before reconciliation")
+    path = checked_path(root / "state/pipeline.db")
+    with exclusive(root / "state"), closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        if not on_hold(db) or verify(db) != SCHEMA_VERSION:
+            raise ValueError("expected a quarantined database")
+        report = _inspect(root, expect=expect)
+        if not report["healthy"] or report.get("snapshot") != accept:
+            raise ValueError("checkpoint drift")
+        config = status(root, include_controls=True)["configuration"]
+        if config["failures"] or config.get("controls") != {
+            "dispatch": "Disabled", "scheduled": "Paused", "testing": "Disabled",
+        }:
+            raise ValueError("verify restricted policy before recovery")
+        if db.execute("SELECT 1 FROM approvals WHERE approved=1 AND consumed=0").fetchone():
+            raise ValueError("outstanding approvals")
+        db.execute("DROP TABLE recovery_hold")
+        db.commit()
+    return {"state": "reconciled", "healthy": True}

@@ -64,8 +64,13 @@ class ClientTests(unittest.TestCase):
             os.environ[scope_client.SOCKET_ENV] = self._old_env
 
     def start_proxy(self, scope=None, connect=None):
+        def disconnected_peer(addr, timeout=None):
+            ours, peer = socket.socketpair()
+            peer.close()
+            return ours
+
         proxy = scope_proxy.ScopeProxy(scope or make_scope(), now=NOW,
-                                       connect=connect or (lambda addr, timeout=None: socket.socketpair()[0]))
+                                       connect=connect or disconnected_peer)
         server = scope_proxy.serve(str(self.sock), proxy)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)

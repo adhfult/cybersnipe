@@ -59,16 +59,51 @@ def lookup(workspace):
 
 
 def manage(workspace, action, *, apply=False):
-    if action not in ("set", "rotate", "forget"):
+    if action not in ("set", "rotate", "forget", "terminate"):
         raise ValueError("unsupported operation")
     if not apply:
         return {"action": action, "preview": True}
+    if action == "terminate":
+        terminate(workspace)
+        return {"action": action, "preview": False, "restart_dashboard": True}
     if action == "forget":
+        terminate(workspace)
         _service(workspace, "clear")
     else:
         previous = lookup(workspace) if action == "rotate" else None
         new = prompt("New dashboard password (20–256 visible ASCII characters): ")
         if previous == new or prompt("Confirm dashboard password: ") != new:
             raise ValueError("password unchanged or confirmation mismatch")
+        terminate(workspace)
         _service(workspace, "store", new)
+    terminate(workspace)
     return {"action": action, "preview": False, "restart_dashboard": True}
+
+
+def generation(workspace):
+    """Missing marker means no launch has been revoked yet."""
+    folder = workspace / "state"
+    marker = folder / "dashboard-generation"
+    if folder.is_symlink() or marker.is_symlink():
+        raise ValueError("unsafe credential marker")
+    try:
+        with marker.open("rb") as stream:
+            value = stream.read(33)
+    except FileNotFoundError:
+        return None
+    if len(value) != 32:
+        raise ValueError("invalid credential marker")
+    return value
+
+
+def terminate(workspace):
+    import tempfile
+    folder = workspace / "state"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    generation(workspace)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        from pathlib import Path
+        marker = Path(tmp) / "generation"
+        marker.touch(mode=0o600)
+        marker.write_bytes(os.urandom(32))
+        os.replace(marker, folder / "dashboard-generation")

@@ -50,16 +50,23 @@ def _parser():
     dashboard = command("dashboard", "serve a read-only local dashboard", output=False)
     dashboard.add_argument("--audit-head", help="last trusted checkpoint digest")
     dashboard.add_argument("--keyring", action="store_true", help="require Linux Secret Service")
+    _security_commands(command)
+    dashboard.add_argument("--port", type=int, default=0)
+    dashboard.add_argument("--available-version", help="version from a trusted local release notice")
+    return parser
+
+
+def _security_commands(command):
     audit = command("audit", "compare or record a private security checkpoint")
     audit.add_argument("--expect", help="previous externally retained head or empty")
     audit.add_argument("--record", action="store_true")
     audit.add_argument("--accept", help="reviewed snapshot digest required to record")
+    reconcile = command("reconcile", "acknowledge a reviewed quarantined recovery")
+    reconcile.add_argument("--expect", required=True)
+    reconcile.add_argument("--accept", required=True)
     password = command("credential", "manage the dashboard password in Linux Secret Service")
-    password.add_argument("action", choices=("set", "rotate", "forget"))
+    password.add_argument("action", choices=("set", "rotate", "forget", "terminate"))
     password.add_argument("--apply", action="store_true")
-    dashboard.add_argument("--port", type=int, default=0)
-    dashboard.add_argument("--available-version", help="version from a trusted local release notice")
-    return parser
 
 
 def _job_options(schedule, configure, check):
@@ -116,6 +123,9 @@ def _single(args, now):
     if args.command == "backup":
         return {"database_version": snapshot(args.source, args.destination)}
     workspace = resolve_workspace(args.workspace)
+    if args.command == "reconcile":
+        from .core.checkpoints import reconcile
+        return reconcile(workspace, expect=args.expect, accept=args.accept)
     if args.command == "credential":
         from .core.credentials import manage
         return manage(workspace, args.action, apply=args.apply)

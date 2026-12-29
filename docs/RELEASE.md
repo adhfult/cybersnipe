@@ -1,6 +1,6 @@
 # Reviewing a local build
 
-Use a trusted checkout on Linux. The package version remains 0.3.0.
+Use a trusted checkout on Linux. The candidate package version is 0.4.0.
 This procedure creates local evidence and publishes nothing.
 
 For the separate, dependency-free maintenance wheel, see
@@ -228,3 +228,30 @@ a native Linux filesystem. On native Windows and macOS, use
 `python -I -S tests/test_portable_maintenance.py` with Python 3.11 or newer.
 The portable checks also bind and close the loopback dashboard on a temporary
 port. No remote runner was launched as part of the local verification.
+
+## Candidate promotion gates
+
+The 0.4.0 artifacts are local review candidates. Use a new version for any
+published replacement. Production signing requires an independently
+provisioned key and the release namespace. Disposable keys sign only the
+test namespace. Verify the candidate source manifest and lock digests,
+wheel checksum and version against a separate trusted record.
+
+The workflow runs on pull requests, manual dispatch and pushes to main.
+After the complete matrix has passed, activate the repository rules in
+`.github/main-ruleset.json` through GitHub repository settings or the
+repository rulesets API. Inspect existing rules first. Require a pull
+request, resolution of conversations and the aggregate CyberSnipe release
+checks job. Block deletion and non-fast-forward pushes. The single-maintainer
+template sets zero extra approvals. Require one independent approval once
+a second reviewer is available. Review security-sensitive changes separately.
+Enable vulnerability alerts and secret scanning where available. Dependabot
+proposes weekly updates. Review the lock, hashes and license inventory before
+accepting a dependency change.
+
+Linux CPython 3.11–3.14 is the full offline release-check target. macOS and
+Windows jobs cover portable maintenance smoke tests only. Checkpoints and
+reconciliation require POSIX. Secret Service requires Linux. Do not promote
+a build without a clean platform matrix, a separately verified publisher
+signature and independent review of the exact artifact and source revision.
+Record the reviewer, date, unresolved risks and release decision privately.

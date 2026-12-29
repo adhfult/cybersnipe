@@ -45,6 +45,18 @@ def database_health(path: Path) -> dict:
         return _summary(db, verify(db))
 
 
+def on_hold(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='recovery_hold'").fetchone() is not None
+
+
+def _quarantine(db):
+    """A current-format backup can never restore an unused decision."""
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS recovery_hold (locked INTEGER)")
+        db.execute("""UPDATE approvals SET approved=0, revoked_at=CURRENT_TIMESTAMP
+            WHERE consumed=0 AND approved=1 AND expired_at IS NULL AND revoked_at IS NULL""")
+
+
 def _summary(db: sqlite3.Connection, version: int) -> dict:
     """Read aggregate measurements from a verified database."""
     pending, inflight, acked = db.execute("""
@@ -62,7 +74,8 @@ def _summary(db: sqlite3.Connection, version: int) -> dict:
     if any(not math.isfinite(x) or x < 0 for x in (tokens_in, tokens_out, cost)):
         raise StoreBindingError("invalid usage totals")
     return {
-        "state": "current" if version == SCHEMA_VERSION else "upgrade_required",
+        "state": "upgrade_required" if version != SCHEMA_VERSION else (
+            "recovery_required" if on_hold(db) else "current"),
         "version": version,
         "integrity": "ok",
         "bytes": db.execute("PRAGMA page_size").fetchone()[0] * db.execute("PRAGMA page_count").fetchone()[0],
@@ -104,6 +117,8 @@ def snapshot(source: Path, destination: Path) -> int:
             src.backup(target, pages=256, progress=_progress_guard())
             target.execute("PRAGMA trusted_schema=OFF")
             target.execute("PRAGMA journal_mode=DELETE")
+            if inspect_schema(target) == SCHEMA_VERSION and not on_hold(target):
+                _quarantine(target)
             version = verify(target)
         # Both names are on the same filesystem. link fails if another publisher won.
         os.link(candidate, dest)
@@ -154,5 +169,5 @@ def restore_drill(backup: Path, live: Path, *, now: float, max_age_hours: int) -
         return {"state": "changed_during_check"}
     if version != restored["version"]:
         raise StoreBindingError("inconsistent restored version")
-    state = "verified" if restored["state"] == "current" else "upgrade_required"
+    state = "verified" if restored["state"] == "recovery_required" else "upgrade_required"
     return {"state": state, "version": version, "age_seconds": int(age)}

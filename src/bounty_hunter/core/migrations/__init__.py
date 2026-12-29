@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from . import v001, v002
+from . import v001, v002, v003
 from .v001 import CORE_SCHEMA_SQL
 
 from ..schema import SCHEMA_VERSION, TABLES, StoreBindingError, inspect_schema
@@ -21,6 +21,9 @@ def migrate(conn: sqlite3.Connection, schema: str = CORE_SCHEMA_SQL) -> None:
         if version < 2:
             v002.upgrade(conn)
             conn.execute("PRAGMA user_version = 2")
+        if version < 3:
+            v003.upgrade(conn)
+            conn.execute("PRAGMA user_version = 3")
         inspect_schema(conn)
         if conn.execute("PRAGMA foreign_key_check").fetchone():
             raise StoreBindingError("foreign key violation during migration")

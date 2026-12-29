@@ -139,10 +139,16 @@ def _load(ws: Path, root: Path, allow_example_fallback: bool | None, sections: t
     loaded = LoadedConfig(workspace=ws, config_dir=cfg_dir)
 
     for section in sections:
+        if section == "pipeline":
+            candidates = [ws / "config" / ("pipeline." + ext) for ext in ("json", "yaml")]
+            if (ws / "config").is_symlink() or any(p.is_symlink() or (p.exists() and not p.is_file()) for p in candidates):
+                raise ValueError("invalid pipeline configuration path")
+            if all(p.exists() for p in candidates):
+                raise ValueError("ambiguous pipeline settings")
         path, source = _resolve_config_file(
             section,
             workspace=ws,
-            repo_root=root,
+            repo_root=ws if section == "pipeline" and allow_example_fallback is not True else root,
             allow_example_fallback=allow_example_fallback is True,
         )
         if section == "pipeline" and path is None and allow_example_fallback is not False:

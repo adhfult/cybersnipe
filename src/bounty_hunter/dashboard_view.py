@@ -138,7 +138,11 @@ def _run(row):
     when = datetime.fromtimestamp(row["recorded"], timezone.utc)
     cpu, rss = row["cpu_ms"], row["rss_kib"]
     # Historical samples use zero when a database size could not be measured.
+    change = {"created": "Backup created", "verified": "Temporary restore only",
+              "ok": "Health sample recorded"}.get(row["outcome"], "Review outcome")
     metrics = _pairs([
+        ("Result", change),
+        ("Next step", "None" if row["healthy"] else "Review details"),
         ("Check CPU", _duration(cpu) if cpu is not None else "—"),
         ("Peak memory", f"{rss / 1024:,.2f} MiB" if rss is not None else "—"),
         ("Database", f"{row['db_bytes'] / 1048576:,.2f} MiB" if row["db_bytes"] else "—"),
@@ -165,7 +169,20 @@ def _runs(samples):
       {''.join(_run(row) for row in samples)}{empty}</div>'''
 
 
-def _safety(info):
+def _privacy(report):
+    providers = report["configuration"].get("providers", {})
+    retention = report["schedule"].get("plan", {}).get("retain_days")
+    counts = _pairs([
+        ("Declared remote providers", providers.get("remote", "Unknown")),
+        ("Location unspecified", providers.get("unspecified", "Unknown")),
+        ("Diagnostic retention", f"{retention} days" if retention else "Manual pruning"),
+        ("History pruned", report["history"]["pruned"]),
+        ("Database", report["database"]["state"].replace("_", " ").capitalize()),
+    ])
+    return counts
+
+
+def _safety(info, privacy=""):
     policy = info["policy"]
     audit = info["audit"]
     state = audit["state"]
@@ -174,7 +191,11 @@ def _safety(info):
         "changed": "Changes detected", "head_mismatch": "Head mismatch",
         "invalid": "Unavailable or broken",
     }[state]
-    warnings = state in {"changed", "head_mismatch", "invalid"} or not info["restricted"]
+    if state == "consistent":
+        check = "Verified" if audit.get("anchored") else "Locally consistent"
+    warnings = state != "consistent" or not audit.get("anchored") or not info["restricted"]
+    times = _pairs([(name.title() + " lifetime", f"{value:g} h")
+                    for name, value in info.get("limits", {}).items()])
     changed = ", ".join(audit.get("changed", []))
     flags = _pairs([
         ("Dispatch", policy.get("dispatch", "Unknown")),
@@ -195,9 +216,12 @@ def _safety(info):
       <section id="safety" popover aria-labelledby="policy-title">
       <button class="tool close" popovertarget="safety" popovertargetaction="hide" aria-label="Close safeguards">{_icon("bad")}</button>
       <h2 id="policy-title">{_icon("lock")}Bounty safeguards</h2>
-      <p>Local policy settings only. Confirm current authorization separately.</p>{alert}{flags}
+      <p>Local policy settings only. Confirm current authorization separately.</p>{alert}{flags}{times}
       <h2>Integrity &amp; privacy</h2>{integrity}
-      <p>Checkpoints cover local decisions and settings. Verify the latest head against a copy kept outside the workspace.</p>
+      <p>Keep the latest checkpoint outside this workspace. Rotate credentials or terminate dashboard access from the local CLI.</p>
+      <h2>Privacy &amp; recovery</h2>{privacy}
+      <p>Diagnostics export aggregate measurements. Reports, evidence and billing stay out of exports. Review provider retention separately.</p>
+      <p>Prune diagnostic history from the CLI. Keep backups encrypted off-device and review restored decisions before resuming.</p>
       </section>'''
 
 
@@ -209,7 +233,7 @@ def _toolbar(report, theme):
     if span["start"] or span["end"]:
         dates = f'{span["start"] or "Start"} – {span["end"] or "Latest"}'
     return f'''<header><h1>Overview</h1>
-      {_safety(report["security"]) if "security" in report else ""}
+      {_safety(report["security"], _privacy(report)) if "security" in report else ""}
       <a class="tool theme" aria-label="{switch.capitalize()} mode" title="{switch.capitalize()} mode"
         href="/?{query}&amp;theme={switch}">{_icon(switch)}</a>
       <a class="tool refresh" href="" aria-label="Refresh" title="Refresh">{_icon("refresh")}</a>
@@ -244,6 +268,14 @@ def _hero(report):
     label, style = ("Workspace healthy", "good") if report["healthy"] else ("Needs attention", "bad")
     if report["healthy"] and report["database"]["state"] == "absent":
         label, style = "Empty workspace", "idle"
+    security = report.get("security", {})
+    audit = security.get("audit", {})
+    if report["database"]["state"] == "recovery_required":
+        label, style = "Recovery required", "bad"
+    elif security and (not security["restricted"] or audit.get("state") in {"changed", "head_mismatch", "invalid"}):
+        label, style = "Review safeguards", "bad"
+    elif report["healthy"] and style == "good" and security and not audit.get("anchored"):
+        label, style = "Local checks only", "idle"
     updated = datetime.fromisoformat(report["at"]).strftime("%d %b %Y, %H:%M:%S UTC")
     return f'''<section class="hero {style}"><h2><span>{_icon(style)}</span>{label}</h2>
       <p>Last checked {updated}</p><a class="tool" href="#health">View details {_icon("arrow")}</a></section>'''

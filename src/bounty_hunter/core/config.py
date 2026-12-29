@@ -1,11 +1,11 @@
 """Validation and the public configuration API."""
 
-import math
 import os
 from pathlib import Path
 from typing import Mapping, Optional
 
 from .capabilities import capability_counts
+from .policy import limits
 from .config_io import _stdlib_yaml_load, load_yaml_file
 from .settings import ConfigDiagnostic, LoadedConfig, default_repo_root, load_workspace_config
 
@@ -102,20 +102,10 @@ def _prompt_warnings(cfg: LoadedConfig, paths, section: str, owner: str) -> list
 
 def _validate_pipeline(cfg: LoadedConfig) -> list[ConfigDiagnostic]:
     diagnostics = []
-    pipe = cfg.pipeline.get("pipeline", {})
-    for key in ("dispatch_enabled", "cron_paused", "allow_active_testing_default"):
-        if key in pipe and type(pipe[key]) is not bool:
-            diagnostics.append(ConfigDiagnostic("fail", "pipeline", f"{key} must be boolean"))
-    for key in ("max_scope_age_hours", "max_review_age_hours", "max_approval_age_hours"):
-        if key not in pipe:
-            continue
-        try:
-            value = float(pipe[key])
-        except (TypeError, ValueError, OverflowError):
-            diagnostics.append(ConfigDiagnostic("fail", "pipeline", f"{key} must be numeric"))
-            continue
-        if isinstance(pipe[key], bool) or not math.isfinite(value) or not 0 < value <= 24:
-            diagnostics.append(ConfigDiagnostic("fail", "pipeline", f"{key} violates 24h fail-closed ceiling"))
+    try:
+        limits(cfg)
+    except ValueError as exc:
+        diagnostics.append(ConfigDiagnostic("fail", "pipeline", str(exc)))
 
     for name, job in cfg.pipeline.get("jobs", {}).items():
         if not isinstance(job, Mapping):

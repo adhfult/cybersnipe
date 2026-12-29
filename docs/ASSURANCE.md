@@ -15,7 +15,7 @@ before taking checkpoints across the configuration files and the database.
 
 On POSIX, a read-only preview returns a digest of the current snapshot and the
 latest chain head. An uninitialized or changed chain returns exit code 1.
-An unpinned comparison can report local consistency only.
+An unpinned comparison reports local consistency only and exits with code 1.
 
 ```sh
 workspace-care audit --json
@@ -49,7 +49,7 @@ and limited to 8 MiB. Archive it with the matching external heads before
 capacity is exhausted. No automatic deletion or reset is provided.
 
 The three digest groups are local configuration (both JSON and YAML in the
-five supported sections), decisions (approval fields and associated scope
+five supported sections), decisions (approval fields, material digests, recipients and associated scope
 and payment metadata), and the saved schedule (including backup destinations,
 excluding routine due-time updates). Each local config file is limited to
 8 MiB for this check. Rows store group digests, time, sequence, format and
@@ -80,8 +80,81 @@ workspace-care dashboard --keyring
 
 To retire the credential, stop the dashboard and run
 `workspace-care credential forget --apply` before moving the workspace.
-Rotation and removal cannot invalidate an already running process. The
+Setting, rotating or forgetting changes a workspace generation marker.
+Every current-version dashboard rejects further requests after a generation
+change. Use `workspace-care credential terminate --apply` to invalidate access
+without modifying the keyring. Stop the listener separately and close the
+browser. A response already in flight can finish. Legacy listeners still
+require a manual shutdown. The
 explicit keyring option fails closed when lookup fails. It never falls back
 to an environment variable. This integration manages only the local dashboard.
 Model provider credentials and external sessions require separate rotation
 and revocation at the issuer. Never put passwords in command arguments.
+
+## Owner review
+
+Use the full application from a trusted operator account. Keep automated
+tasks paused and keep workspace write access private. An owner label records
+a local decision. It cannot authenticate someone sharing your OS account.
+
+1. Inspect the final report, reproduction notes, evidence, independent review,
+   second opinions and intended recipient. Check the program rules separately.
+2. Run `bounty-hunter approve --workspace "$BOUNTY_WORKSPACE" --case-id "$CASE" --finding-id "$FINDING"`.
+   The preview lists the recipient, filenames, hashes and effective time limits.
+   Treat the preview as confidential. Include every attachment under the
+   finding directory. Links are refused. Only the two generated receipts
+   are excluded there. Never attach a receipt or an unlisted file.
+3. After reviewing that exact manifest, repeat the same command with
+   `--accept "$MATERIAL_HASH"`. A changed digest requires a new preview.
+   Existing cases and programs must already match. SQLite records the decision.
+   The private JSON receipt is required for comparison and cannot independently
+   grant permission. A failed export retires the decision.
+4. Use `bounty-hunter verify --kind submit --case-dir "$CASE_DIR" --finding-dir "$FINDING_DIR"`
+   for a local check. Public disclosure remains manual. Compare the final
+   destination and bytes again before any manual transfer. A local check
+   cannot observe a subsequent upload. Inconsistent or stale records require
+   new review. Never edit a receipt to clear an error.
+
+Policy accepts positive fractional hours up to 24. The preview includes all
+three effective limits. A changed policy invalidates the previous digest.
+Multiple files are read separately. Stop concurrent edits during review.
+
+## Restore quarantine
+
+Use an encrypted volume and stop all writers. Verify the backup against a
+separately retained digest. Restore into a **new** private workspace using
+the maintenance backup command. Keep the original intact. Schema 3 copies
+retire unused approvals and block operational database opens. A successful
+restore drill proves structural readability only.
+
+Reconcile decisions, queued notifications and policy changes against your
+external records. Keep dispatch and active testing disabled and scheduling
+paused. Restore the trusted checkpoint chain and check its external head.
+If it differs, investigate before proceeding. After reviewing the changes,
+record the accepted state using the previous external head and the current
+snapshot as described above. Save the new head separately. Use the new
+head and the reviewed snapshot to acknowledge the recovery on POSIX.
+
+```sh
+workspace-care audit --expect "$NEW_HEAD" --json
+workspace-care reconcile --expect "$NEW_HEAD" --accept "$SNAPSHOT" --json
+workspace-care status --json
+```
+
+Reconciliation removes only the hold. It never restores a decision, starts
+a job or transmits data. Earlier schemas and arbitrary filesystem copies lack
+this marker. Upgrade those in isolation, take a new schema 3 backup and
+follow the same review procedure. No local file can prove its own freshness.
+
+## Privacy and incident handling
+
+| Data | Default handling | Owner action |
+|---|---|---|
+| Credentials | OS keyring or launch input | Revoke locally and rotate at each issuer after exposure |
+| Cases, evidence and approvals | Private workspace | Keep only for the approved program and legal retention window |
+| Backup copies | Sensitive, private file, no built-in encryption | Use encrypted storage, track copies and expire them separately |
+| Diagnostics | Local aggregates | Preview pruning with `workspace-care prune --days 30` and add `--apply` after review |
+| Checkpoints | Local digest chain | Store accepted heads independently, preserve through incident review |
+
+Provider location counts are declarations. Review provider contracts before
+disclosing any material. No automatic deletion of evidence or backups occurs.

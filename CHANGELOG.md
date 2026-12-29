@@ -1,14 +1,23 @@
 # Changelog
 
-## Unreleased changes against the 0.3.0 checkout
+## 0.4.0 candidate
+
+- Preview the exact disclosure manifest before accepting an owner decision.
+  A background worker cannot select a finding or contact a report recipient.
+- Enforce configured lifetimes at owner review and verification. Reject
+  ambiguous pipeline files and duplicate settings.
+- Quarantine current backups, require checkpoint reconciliation and
+  invalidate running dashboards on local credential changes.
+- Separate disposable signatures from publisher verification. Test on
+  pull requests and pushes to main. See the release and assurance guides.
 
 ### Data and compatibility
 
 - Personal reference archives and workspace notes were removed from the
   working tree. The source export includes only reviewed files. Existing
   installations and Git history are separate.
-- The first writable database open upgrades recognized schemas 0 and 1 to
-  version 2. Stop writers and create a verified backup before upgrading.
+- The first writable database open upgrades recognized schemas 0 through 2 to
+  version 3. Stop writers and create a verified backup before upgrading.
   [Recovery instructions](docs/MAINTENANCE.md) cover restoring the older file.
 - An empty installation uses packaged JSON safety defaults. Local JSON and
   YAML settings still take precedence. Examples require explicit opt-in.

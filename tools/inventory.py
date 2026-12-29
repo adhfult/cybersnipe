@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PURE = {"core.models", "core.approvals", "llm.types", "core.capabilities"}
+PURE = {"core.policy", "core.models", "core.approvals", "llm.types", "core.capabilities"}
 # The policy layer may import the project's data types, never adapters or I/O.
 PURE_IMPORTS = {"__future__", "dataclasses", "datetime", "enum", "typing", "math", "collections"}
 
@@ -109,7 +109,7 @@ def cycles(entries):
 MAINTENANCE_MODULES = {
     "bounty_hunter", "bounty_hunter.maintenance", "bounty_hunter.dashboard", "bounty_hunter.dashboard_view",
     *("bounty_hunter.core." + key for key in (
-        "diagnostics", "config", "settings", "config_io", "history", "routines", "capabilities",
+        "diagnostics", "policy", "config", "settings", "config_io", "history", "routines", "capabilities",
         "schema", "recovery", "plans", "reports", "checkpoints", "credentials",
     )),
 }
@@ -144,7 +144,7 @@ def violations(entries):
             yield f"missing {key}"
             continue
         for name in entries[key]["imports"]:
-            if name.split(".")[0] not in PURE_IMPORTS and name != "bounty_hunter.core.models":
+            if name.split(".")[0] not in PURE_IMPORTS and name not in {"bounty_hunter.core.models", "bounty_hunter.core.policy"}:
                 yield f"{key} imports {name}"
 
 

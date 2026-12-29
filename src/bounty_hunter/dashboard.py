@@ -11,6 +11,7 @@ import re
 import sys
 from urllib.parse import parse_qsl
 
+from .core.credentials import generation
 from .core.reports import summary, window
 from .core.diagnostics import INPUT_ERRORS, resolve_workspace
 from .dashboard_view import render
@@ -44,7 +45,7 @@ def _safeguards(server, config):
     except INPUT_ERRORS:
         result = {"state": "invalid"}
     audit = {k: result[k] for k in ("state", "anchored", "changed") if k in result}
-    return {"policy": policy, "restricted": restricted, "audit": audit, "source": server.source}
+    return {"limits": config.get("limits", {}), "policy": policy, "restricted": restricted, "audit": audit, "source": server.source}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -78,6 +79,13 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         host = f"127.0.0.1:{self.server.server_port}"
         if self.headers.get_all("Host") != [host] or self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+            return self._send(403)
+        try:
+            if generation(self.server.workspace) != self.server.generation:
+                self.server.expected = None
+        except INPUT_ERRORS:
+            self.server.expected = None
+        if self.server.expected is None:
             return self._send(403)
         auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin-1"), self.server.expected):
@@ -122,7 +130,9 @@ def make_server(workspace: Path, port: int, available: str | None, password: str
     assets = {"/" + name: (package.joinpath(name).read_bytes(), mime) for name, mime in (
         ("dashboard.css", "text/css"), ("dashboard.svg", "image/svg+xml"), ("geist.woff2", "font/woff2"),
     )}
+    epoch = generation(root)
     server = _LocalServer(("127.0.0.1", port), _Handler)
+    server.generation = epoch
     server.workspace = root
     server.audit_head = audit_head
     server.source = "Provided at launch"
@@ -134,6 +144,7 @@ def make_server(workspace: Path, port: int, available: str | None, password: str
 
 def serve(workspace, port, available, *, keyring=False, audit_head=None):
     from .core.credentials import lookup, prompt
+    epoch = generation(workspace)
     password = lookup(workspace) if keyring else os.environ.get("BOUNTY_DASHBOARD_PASSWORD")
     if not password and sys.stdin.isatty():
         password = prompt("Dashboard password (20–256 visible ASCII characters): ")
@@ -141,6 +152,8 @@ def serve(workspace, port, available, *, keyring=False, audit_head=None):
         print("Set BOUNTY_DASHBOARD_PASSWORD or start in a terminal.", file=sys.stderr)
         raise ValueError("password required")
     with make_server(workspace, port, available, password, audit_head=audit_head) as server:
+        if epoch != server.generation:
+            raise ValueError("credential changed during launch")
         server.source = "Linux keyring" if keyring else (
             "Environment" if os.environ.get("BOUNTY_DASHBOARD_PASSWORD") else "Hidden prompt")
         print(f"http://127.0.0.1:{server.server_port}/   User: maintenance", flush=True)

@@ -81,6 +81,24 @@ def check_budgets(report):
     return [key for key, limit in BUDGETS.items() if report[key]["p95_ms"] > limit]
 
 
+def compare(report, baseline):
+    """Ignore tiny timing differences. Compare only the same runtime and fixture format."""
+    for key in ("schema", "architecture", "python", "sqlite"):
+        if baseline[key] != report[key]:
+            raise ValueError("incompatible performance baseline")
+    changes = {}
+    for name, sample in report.items():
+        if not isinstance(sample, dict) or "p95_ms" not in sample:
+            continue
+        previous = baseline[name]["p95_ms"]
+        current = sample["p95_ms"]
+        if not math.isfinite(previous) or previous < 0:
+            raise ValueError("invalid baseline")
+        changes[name] = {"delta_ms": round(current - previous, 4),
+                         "review": current > max(previous + 5, previous * 1.25)}
+    return changes
+
+
 def recovery_sample(root: Path, rows: int, runs: int) -> dict:
     """Measure a full restore drill on a synthetic database with 1 KiB payloads."""
     database = root / "state/pipeline.db"
@@ -105,6 +123,7 @@ def recovery_sample(root: Path, rows: int, runs: int) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", type=Path, help="previous metrics JSON from the same host")
     parser.add_argument("--enforce", action="store_true", help="fail when provisional p95 limits are exceeded")
     parser.add_argument("--recovery", action="store_true", help="only profile restore drills at several database sizes")
     args = parser.parse_args()
@@ -178,6 +197,8 @@ def main():
         report["peak_rss_kib_linux"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         report["p95_limits_ms"] = BUDGETS
         report["over_budget"] = check_budgets(report)
+        if args.baseline:
+            report["comparison"] = compare(report, json.loads(args.baseline.read_bytes()))
         print(json.dumps(report, indent=2))
         if args.enforce and report["over_budget"]:
             raise SystemExit(1)

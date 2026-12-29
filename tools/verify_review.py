@@ -32,19 +32,22 @@ def _authenticated(review: Path, signers: Path, identity: str, namespace: str) -
     return checksums
 
 
-def verify_admin(review: Path, signers: Path, identity: str, version: str) -> dict:
+def verify_admin(review: Path, signers: Path, identity: str, version: str, *, test_only=False) -> dict:
     """Check the single, version-pinned standalone wheel without executing candidate code."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("invalid release version")
-    checksums = _authenticated(review, signers, identity, "workspace-care-release")
+    if test_only != (identity == "cybersnipe-offline-test"):
+        raise ValueError("test signature requires explicit test mode")
+    namespace = "workspace-care-test" if test_only else "workspace-care-release"
+    checksums = _authenticated(review, signers, identity, namespace)
     name = f"workspace_care-{version}-py3-none-any.whl"
     expected = f"{_digest(_read(review, name))}  {name}\n".encode()
     if checksums != expected:
         raise ValueError("standalone artifact mismatch")
-    return {"version": version, "artifacts_verified": 1}
+    return {"version": version, "artifacts_verified": 1, "test_only": test_only}
 
 
-def install_admin(review: Path, signers: Path, identity: str, version: str, destination: Path) -> dict:
+def install_admin(review: Path, signers: Path, identity: str, version: str, destination: Path, *, test_only=False) -> dict:
     """Verify a private copy and install only those bytes in a fresh local environment."""
     import os
     import sys
@@ -61,7 +64,7 @@ def install_admin(review: Path, signers: Path, identity: str, version: str, dest
         stage = Path(folder)
         for name in (wheel, "SHA256SUMS", "SHA256SUMS.sig"):
             (stage / name).write_bytes(_read(review, name))
-        result = verify_admin(stage, signers.resolve(strict=True), identity, version)
+        result = verify_admin(stage, signers.resolve(strict=True), identity, version, test_only=test_only)
         target.mkdir(mode=0o700)
         venv.EnvBuilder(with_pip=True).create(target)
         python = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
@@ -116,14 +119,17 @@ if __name__ == "__main__":
     mode.add_argument("--artifacts", type=Path)
     mode.add_argument("--admin-version", help="expected standalone wheel version")
     parser.add_argument("--install-to", type=Path, help="install a verified standalone wheel into a new venv")
+    parser.add_argument("--test-only", action="store_true", help="accept disposable test signatures only")
     args = parser.parse_args()
+    if args.test_only and not args.admin_version:
+        parser.error("--test-only requires --admin-version")
     if args.install_to and not args.admin_version:
         parser.error("--install-to requires --admin-version")
     try:
         if args.install_to:
-            result = install_admin(args.review, args.signers, args.identity, args.admin_version, args.install_to)
+            result = install_admin(args.review, args.signers, args.identity, args.admin_version, args.install_to, test_only=args.test_only)
         elif args.admin_version is not None:
-            result = verify_admin(args.review, args.signers, args.identity, args.admin_version)
+            result = verify_admin(args.review, args.signers, args.identity, args.admin_version, test_only=args.test_only)
         else:
             result = verify(args.review, args.signers, args.identity, artifacts=args.artifacts)
         print(json.dumps(result))

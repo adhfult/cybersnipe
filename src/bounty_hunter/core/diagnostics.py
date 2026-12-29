@@ -8,6 +8,7 @@ import sys
 from time import perf_counter, process_time
 
 from .config import inspect_loaded
+from .policy import limits
 from .settings import load_maintenance_config
 from .schema import StoreBindingError
 from .recovery import database_health, restore_drill
@@ -52,6 +53,8 @@ def status(workspace: Path, *, include_controls=False) -> dict:
                   "warnings": sum(d.level == "warn" for d in diagnostics)}
         if include_controls:
             config["controls"] = _controls(cfg)
+            if not config["failures"]:
+                config["limits"] = limits(cfg).hours()
         if providers is not None:
             config["providers"] = providers
     except Exception:

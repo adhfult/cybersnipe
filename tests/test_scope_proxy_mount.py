@@ -161,7 +161,8 @@ class ProxyEndToEndTests(unittest.TestCase):
         now = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
 
         def connect(addr, timeout=None):
-            ours, _theirs = socket.socketpair()
+            ours, peer = socket.socketpair()
+            peer.close()
             return ours
 
         proxy = scope_proxy.ScopeProxy(make_scope(), now=now, connect=connect)

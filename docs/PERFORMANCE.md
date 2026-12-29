@@ -263,3 +263,13 @@ ipaddress, typing and importlib.resources.abc, each under 3.3 ms. These
 results support keeping dashboard imports lazy and reading current settings
 on every health check. See the native language experiments above for
 the separate audit-processing results.
+
+## Comparing local runs
+
+From the same host and interpreter, retain the JSON from
+`PYTHONPATH=src python -m tools.bench_offline --enforce` in a private results
+directory. Pass that file to a later run with `--baseline previous.json`.
+The comparison flags p95 increases above both 25 percent and 5 ms for review.
+Repeat flagged runs on an idle host before diagnosing a regression. Only the
+fixed budgets affect exit status. Host load and storage can distort tails.
+Never compare a short stability check with an endurance run.

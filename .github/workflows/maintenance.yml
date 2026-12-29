@@ -1,6 +1,8 @@
 name: Offline maintenance
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -59,3 +61,16 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Check local health and temporary backup recovery without dependencies
         run: python -I -S tests/test_portable_maintenance.py
+
+  release_checks:
+    name: CyberSnipe release checks
+    needs: [linux, portable]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Require all platform checks
+        env:
+          LINUX: ${{ needs.linux.result }}
+          PORTABLE: ${{ needs.portable.result }}
+        run: test "$LINUX" = success && test "$PORTABLE" = success

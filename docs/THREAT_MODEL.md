@@ -20,7 +20,7 @@ as untrusted. The local dashboard and standalone wheel do not run agents.
    references, program metadata and owner decisions. External data may be
    stale or misleading. Reviewers must check authorization independently.
 2. The approval store checks the case, finding, current program, scope and
-   decision under a SQLite write lock. A terminal owner decision cannot be
+   decision, recipient and approved material digest under a SQLite write lock. A terminal owner decision cannot be
    consumed again through this API. The operator remains responsible for
    verifying the final report text, recipients and attachments.
 3. The maintenance process reads selected workspace files and SQLite
@@ -37,10 +37,10 @@ as untrusted. The local dashboard and standalone wheel do not run agents.
 | Risk | Safeguard and evidence | Residual responsibility |
 |---|---|---|
 | Revoked permission, changed scope or stale program record | Transactional checks require current matching hashes, open status, verified cash eligibility and a timezone-aware verification time within 24 hours. See test_approval_policy.py. | A local timestamp cannot confirm the current external policy. Check the source independently and follow shorter limits. |
-| Approval replay or concurrent use | The store checks revocation, expiry, binding and consumption in one transaction. Tests exercise concurrent consumers. | A restored older database can contain previously used decisions. Reconcile external records and retire outstanding approvals before resuming. |
-| Untrusted model output or accidental disclosure | Keep scheduling paused and dispatch disabled. Keep approval decisions outside model control. | Review the exact text and evidence. A case and scope binding does not authenticate report bytes. Review provider data retention before disclosing confidential material. |
+| Approval replay or concurrent use | The store checks revocation, expiry, binding and consumption in one transaction. Tests exercise concurrent consumers. | Current snapshots quarantine restored data and retire unused approvals. Arbitrary disk rollbacks still require an external checkpoint. |
+| Untrusted model output or accidental disclosure | Keep scheduling paused and dispatch disabled. Keep approval decisions outside model control. | Review the exact text and evidence. Approved files are hashed at review and checked again locally. A separate manual upload could still differ. Review provider data retention before disclosing confidential material. |
 | Misleading or modified local records | Private chained snapshots cover approval rows, associated program and case scope fields, local config files and saved plan choices. Test truncation, edits and rollback against an external head. | Snapshot intervals leave gaps. Local administrators can rewrite the workspace. Keep a separate protected copy of each accepted head. |
-| Browser or credential disclosure | Local binding, host checks, authentication, no write routes, restrictive content policy and optional Linux Secret Service. See test_local_admin.py and test_assurance.py. | HTTP Basic is unencrypted. No forwarding, shared hosts or public access. Stop the server to revoke its cached password. |
+| Browser or credential disclosure | Local binding, host checks, authentication, no write routes, restrictive content policy and optional Linux Secret Service. See test_local_admin.py and test_assurance.py. | HTTP Basic is unencrypted. No forwarding, shared hosts or public access. Revoke credentials with the local CLI and stop any legacy listeners. |
 | Lost data or compromised backup | Verify snapshots and exercise recovery in temporary storage. | Integrity checks establish consistency only. Protect, encrypt and expire backup copies according to retention policy. |
 | Altered release | Pinned dependencies, reviewed source hashes, reproducible builds, separate signature namespaces and verified installation. | Independently verify publisher identity and expected version. A colocated key cannot establish provenance. |
 

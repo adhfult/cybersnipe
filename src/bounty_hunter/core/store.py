@@ -91,6 +91,9 @@ class Store:
         try:
             self.conn.execute("PRAGMA busy_timeout=30000")
             inspect_schema(self.conn, allow_empty=True)
+            from .recovery import on_hold
+            if on_hold(self.conn):
+                raise StoreBindingError("restored database requires owner reconciliation")
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
@@ -456,7 +459,7 @@ class Store:
 
     # --- Approvals (atomic single-use) ---
 
-    def save_approval(self, approval: ApprovalRecord) -> None:
+    def save_approval(self, approval: ApprovalRecord, *, material_hash: str | None = None) -> None:
         if approval.approved_at.utcoffset() is None:
             raise ValueError("approval time must be timezone-aware")
         if type(approval.approved) is not bool or type(approval.consumed) is not bool:
@@ -466,8 +469,8 @@ class Store:
                 """
                 INSERT INTO approvals (
                     approval_id, case_id, finding_id, approver, action,
-                    approved, consumed, scope_hash, approved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    approved, consumed, scope_hash, approved_at, material_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     approval.approval_id,
@@ -478,7 +481,7 @@ class Store:
                     int(approval.approved),
                     int(approval.consumed),
                     approval.scope_hash,
-                    _iso(approval.approved_at) or "",
+                    _iso(approval.approved_at) or "", material_hash,
                 ),
             )
 
@@ -504,6 +507,11 @@ class Store:
         scope_hash: str,
         now: Optional[datetime] = None,
         max_age: timedelta = CEILING,
+        scope_age: timedelta = CEILING,
+        material_hash: str | None = None,
+        recipient: tuple[str, str, str] | None = None,
+        approved_at: str | None = None,
+        preview: bool = False,
     ) -> bool:
         """Check under a write lock, then record a single terminal transition."""
         current = now or utc_now()
@@ -511,7 +519,7 @@ class Store:
             raise ValueError("now must be timezone-aware")
         with self.write_txn():
             row = self.conn.execute(
-                """SELECT a.*, p.verified_at AS program_verified FROM approvals AS a JOIN cases AS c ON c.case_id = a.case_id
+                """SELECT a.*, p.platform, p.handle, p.program_url, p.verified_at AS program_verified FROM approvals AS a JOIN cases AS c ON c.case_id = a.case_id
                    JOIN programs AS p ON p.program_key = c.program_key
                    WHERE a.approval_id = ? AND c.scope_hash = a.scope_hash
                      AND p.scope_hash = a.scope_hash AND p.submission_state = 'open'
@@ -520,7 +528,10 @@ class Store:
                      AND a.consumed = 0 AND a.approved = 1""",
                 (approval_id,),
             ).fetchone()
-            if row is None:
+            if row is None or row["material_hash"] != material_hash:
+                return False
+            if material_hash is not None and (approved_at != row["approved_at"] or
+                    recipient != (row["platform"], row["handle"], row["program_url"])):
                 return False
             try:
                 stamp = datetime.fromisoformat(row["approved_at"])
@@ -528,7 +539,9 @@ class Store:
                 return False
             if stamp.utcoffset() is None:
                 return False
-            if current.astimezone(timezone.utc) - stamp > CEILING:
+            if current.astimezone(timezone.utc) - stamp > min(max_age, CEILING):
+                if preview:
+                    return False
                 self.conn.execute(
                     "UPDATE approvals SET approved = 0, expired_at = ? WHERE approval_id = ?",
                     (_iso(current), approval_id),
@@ -542,7 +555,7 @@ class Store:
                 age = current.astimezone(timezone.utc) - verified.astimezone(timezone.utc)
             except (ValueError, TypeError, OverflowError):
                 return False
-            if not timedelta(0) <= age <= CEILING:
+            if not timedelta(0) <= age <= min(scope_age, CEILING):
                 return False
             record = ApprovalRecord(
                 approval_id=row["approval_id"], case_id=row["case_id"], finding_id=row["finding_id"],
@@ -554,6 +567,8 @@ class Store:
                 revoked=row["revoked_at"] is not None, now=current, max_age=max_age,
             ):
                 return False
+            if preview:
+                return True
             return self.conn.execute(
                 """UPDATE approvals SET consumed = 1, consumed_at = ?
                    WHERE approval_id = ? AND approved = 1 AND consumed = 0

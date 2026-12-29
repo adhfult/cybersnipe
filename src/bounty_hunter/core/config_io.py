@@ -35,9 +35,9 @@ def _parse_scalar(raw: str) -> Any:
         return [_parse_scalar(part) for part in inner.split(",")]
     if val.startswith("{") and val.endswith("}"):
         try:
-            return json.loads(val)
+            return json.loads(val, object_pairs_hook=_unique)
         except ValueError:
-            return {}
+            raise ValueError("invalid inline configuration mapping") from None
     try:
         if val.startswith("0") and len(val) > 1 and val[1].isdigit():
             return val
@@ -56,17 +56,10 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
     if not stripped:
         return {}
     if stripped.startswith("{"):
-        parsed = json.loads(stripped)
+        parsed = json.loads(stripped, object_pairs_hook=_unique)
         return parsed if isinstance(parsed, dict) else {}
 
-    lines: list[tuple[int, str]] = []
-    for raw_line in text.splitlines():
-        cleaned = _strip_yaml_comment(raw_line).rstrip()
-        if not cleaned.strip():
-            continue
-        indent = len(cleaned) - len(cleaned.lstrip(" "))
-        lines.append((indent, cleaned.strip()))
-
+    lines = _lines(text)
     def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
         if idx >= len(lines):
             return {}, idx
@@ -111,9 +104,10 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
                 break
             key, sep, val = cur_line.partition(":")
             if not sep:
-                idx += 1
-                continue
+                raise ValueError("invalid YAML mapping")
             key = key.strip()
+            if key in mapping:
+                raise ValueError("duplicate YAML key")
             val = val.strip()
             idx += 1
             if val:
@@ -126,8 +120,19 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
                     mapping[key] = {}
         return mapping, idx
 
-    result, _ = parse_block(0, 0)
-    return result if isinstance(result, dict) else {}
+    result, end = parse_block(0, 0)
+    if end != len(lines) or not isinstance(result, dict):
+        raise ValueError("invalid YAML document")
+    return result
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate setting")
+        result[key] = value
+    return result
 
 
 def load_yaml_file(path: Path | str) -> dict[str, Any]:
@@ -137,16 +142,31 @@ def load_yaml_file(path: Path | str) -> dict[str, Any]:
         raise ValueError(f"refusing symlink config file: {p}")
     text = p.read_text(encoding="utf-8")
     if p.suffix == ".json":
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_unique)
     else:
         try:
             import yaml  # type: ignore[import-untyped]
         except ImportError:
             data = _stdlib_yaml_load(text)
         else:
-            data = yaml.safe_load(text)
+            class StrictLoader(yaml.SafeLoader):
+                def construct_mapping(self, node, deep=False):
+                    return _unique(self.construct_pairs(node, deep=deep))
+            data = yaml.load(text, Loader=StrictLoader)
             if data is None:
                 data = {}
     if not isinstance(data, Mapping):
         raise ValueError(f"config file {p} must decode to a mapping")
     return dict(data)
+
+
+def _lines(text):
+    lines: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        lines.append((indent, cleaned.strip()))
+
+    return lines

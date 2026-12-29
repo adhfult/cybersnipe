@@ -21,7 +21,7 @@ before running the commands. A trusted checkout also has the verifier at
 ```sh
 ssh-keygen -Y verify -f test-signers -I cybersnipe-offline-test -n cybersnipe-review-test -s REVIEW.sha256.sig < REVIEW.sha256
 sha256sum --strict -c REVIEW.sha256
-python3 -I verify_review.py . --signers test-signers --identity cybersnipe-offline-test --admin-version 0.3.0
+python3 -I verify_review.py . --signers test-signers --identity cybersnipe-offline-test --test-only --admin-version 0.4.0
 ```
 
 Optional installation uses a private copy of the verified bytes in a fresh
@@ -31,7 +31,7 @@ in a production environment.
 
 ```sh
 REVIEW_ROOT="$(mktemp -d)"
-python3 -I verify_review.py . --signers test-signers --identity cybersnipe-offline-test --admin-version 0.3.0 --install-to "$REVIEW_ROOT/env"
+python3 -I verify_review.py . --signers test-signers --identity cybersnipe-offline-test --test-only --admin-version 0.4.0 --install-to "$REVIEW_ROOT/env"
 mkdir -m 700 "$REVIEW_ROOT/workspace"
 export BOUNTY_WORKSPACE="$REVIEW_ROOT/workspace"
 "$REVIEW_ROOT/env/bin/workspace-care" doctor --json

@@ -13,7 +13,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-import uuid
+from contextlib import closing
 from urllib.parse import urlsplit
 from datetime import timedelta
 from pathlib import Path
@@ -23,7 +23,7 @@ from bounty_hunter.browser.engine import find_lightpanda_binary
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
-from bounty_hunter.core.models import ApprovalRecord, Role, TaskRecord, TaskStatus, utc_now
+from bounty_hunter.core.models import Role, TaskRecord, TaskStatus, utc_now
 from bounty_hunter.core.notifications import NotificationDispatcher, NotificationOutbox
 from bounty_hunter.core.orchestrator import Orchestrator, TaskRunner, read_available_ram_mb
 from bounty_hunter.core.prompts import PromptComposer
@@ -463,47 +463,11 @@ def _build_task_runner(
             return TaskStatus.BLOCKED
 
         if task.role == Role.SUBMITTER:
-            findings_dir = case_dir / "findings"
-            fdirs = sorted([p for p in findings_dir.iterdir() if p.is_dir()]) if findings_dir.is_dir() else []
-            if not fdirs:
-                return TaskStatus.BLOCKED
-            finding_dir = fdirs[0]
-            rev_path = finding_dir / "review.json"
-            appr_path = finding_dir / "approval.json"
-            if not rev_path.is_file() or not appr_path.is_file():
-                outbox.enqueue(
-                    "submission_blocker",
-                    f"owner_approval:{task.case_id}:{finding_dir.name}",
-                    {
-                        "code": "owner_approval",
-                        "case_id": task.case_id,
-                        "finding_id": finding_dir.name,
-                        "message": "Run bounty-hunter approve before staging submission.",
-                    },
-                )
-                return TaskStatus.BLOCKED
-            review_obj = json.loads(rev_path.read_text(encoding="utf-8"))
-            approval_obj = json.loads(appr_path.read_text(encoding="utf-8"))
-            sub = await pipeline.submitter.run(
-                case_dir,
-                finding_dir,
-                review=review_obj,
-                approval=approval_obj,
-                case_id=task.case_id,
-            )
-            if sub.status == "blocked":
-                outbox.enqueue(
-                    "submission_blocker",
-                    f"submit_blocked:{task.case_id}:{finding_dir.name}",
-                    {
-                        "code": sub.blocker.code if sub.blocker else "submission_blocked",
-                        "case_id": task.case_id,
-                        "finding_id": finding_dir.name,
-                        "message": sub.blocker.message if sub.blocker else "Submission blocked",
-                    },
-                )
-                return TaskStatus.BLOCKED
-            return TaskStatus.DONE
+            # Never infer a recipient or choose the first finding for the owner.
+            outbox.enqueue("submission_blocker", f"owner_approval:{task.case_id}:{task.task_id}",
+                           {"code": "owner_approval", "case_id": task.case_id,
+                            "message": "Manual review required. Verify the exact finding locally."})
+            return TaskStatus.BLOCKED
 
         if task.role == Role.PLANNER:
             await pipeline.planner.plan(case_dir, case_id=task.case_id, task_id=task.task_id)
@@ -843,103 +807,17 @@ def _run_board(args: argparse.Namespace) -> int:
 
 
 def _run_approve(args: argparse.Namespace) -> int:
-    ws = _default_workspace(args.workspace)
+    from bounty_hunter.security import disclosure
+    ws = _default_workspace(args.workspace).resolve()
     try:
-        case_id = validate_case_id(args.case_id.strip())
-        finding_id = validate_case_id(args.finding_id.strip())
-    except SandboxPolicyError as exc:
-        print(f"DENIED: {exc}", file=sys.stderr)
+        case = ws / "cases" / validate_case_id(args.case_id.strip())
+        finding = case / "findings" / validate_case_id(args.finding_id.strip())
+        with closing(Store(_db_path(ws))) as store:
+            result = disclosure.approve(store, case, finding, args.accept, utc_now())
+    except Exception:
+        print("DENIED: verify the workspace, scope, independent review and material digest.")
         return 1
-
-    cases_root = (ws / "cases").resolve()
-    case_dir = (cases_root / case_id).resolve()
-    try:
-        case_dir.relative_to(cases_root)
-    except ValueError:
-        print(f"DENIED: case_id escapes cases directory: {case_id!r}", file=sys.stderr)
-        return 1
-
-    scope_path = case_dir / contracts.SCOPE_NAME
-    if scope_path.is_symlink() or not scope_path.is_file():
-        print(f"DENIED: missing {scope_path}", file=sys.stderr)
-        return 1
-
-    scope = json.loads(scope_path.read_text(encoding="utf-8"))
-    try:
-        contracts.check_cash(scope)
-    except contracts.ContractDenied as exc:
-        print(f"DENIED: scope failed cash eligibility: {exc}", file=sys.stderr)
-        return 1
-
-    scope_hash = contracts.scope_hash(scope)
-    now = utc_now()
-    approval_id = f"appr-{uuid.uuid4().hex[:16]}"
-    record = ApprovalRecord(
-        approval_id=approval_id,
-        case_id=case_id,
-        finding_id=finding_id,
-        approver="owner",
-        action="submit-public-report",
-        approved=True,
-        consumed=False,
-        scope_hash=scope_hash,
-        approved_at=now,
-    )
-
-    store = Store(_db_path(ws))
-    try:
-        if store.get_case(case_id) is None:
-            from bounty_hunter.security.scope_guard import program_key as derive_pkey
-
-            pkey = str(scope.get("program_key") or derive_pkey(scope))
-            if store.get_program_row(pkey) is None:
-                print(f"DENIED: program {pkey!r} not in store", file=sys.stderr)
-                return 1
-            from bounty_hunter.core.models import CaseRecord
-
-            store.upsert_case(
-                CaseRecord(
-                    case_id=case_id,
-                    program_key=pkey,
-                    workspace_path=str(case_dir),
-                    scope_hash=scope_hash,
-                )
-            )
-        store.save_approval(record)
-    finally:
-        store.close()
-
-    approval_payload = {
-        "approval_id": approval_id,
-        "case_id": case_id,
-        "finding_id": finding_id,
-        "approver": "owner",
-        "action": "submit-public-report",
-        "approved": True,
-        "consumed": False,
-        "scope_hash": scope_hash,
-        "approved_at": now.isoformat(),
-    }
-    if args.out:
-        out_path = Path(args.out).resolve()
-    else:
-        findings_root = (case_dir / "findings").resolve()
-        out_path = (findings_root / finding_id / "approval.json").resolve()
-        try:
-            out_path.relative_to(findings_root)
-        except ValueError:
-            print(f"DENIED: finding_id escapes findings directory: {finding_id!r}", file=sys.stderr)
-            return 1
-    if out_path.is_symlink():
-        print(f"DENIED: refusing symlink approval path: {out_path}", file=sys.stderr)
-        return 1
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(approval_payload, indent=2) + "\n", encoding="utf-8")
-
-    if args.json:
-        print(json.dumps({"approval": approval_payload, "path": str(out_path)}, indent=2))
-    else:
-        print(f"Approved {case_id}/{finding_id}: {approval_id} (scope_hash={scope_hash[:12]}...) -> {out_path}")
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -963,24 +841,18 @@ def _run_verify(args: argparse.Namespace) -> int:
         elif kind == "pipeline":
             if case_dir is None or finding_dir is None:
                 raise contracts.ContractDenied("--case-dir and --finding-dir are required for pipeline verification")
-            fid = contracts.check_pipeline(case_dir, finding_dir)
+            from bounty_hunter.core.policy import limits
+            cfg = load_workspace_config(case_dir.parent.parent)
+            fid = contracts.check_pipeline(case_dir, finding_dir, max_age=limits(cfg).scope)
             ok, message = True, f"pipeline packet valid: {fid}"
         elif kind == "submit":
-            if case_dir is None or finding_dir is None:
-                raise contracts.ContractDenied("--case-dir and --finding-dir are required for submit verification")
-            cid = args.case_id or case_dir.name
-            review = json.loads((finding_dir / "review.json").read_text(encoding="utf-8"))
-            approval = json.loads((finding_dir / "approval.json").read_text(encoding="utf-8"))
-            fid, aid = contracts.submit_gate(
-                case_dir,
-                finding_dir,
-                review,
-                approval,
-                cid,
-                args.author,
-                researcher_family=args.researcher_family,
-            )
-            ok, message = True, f"submit_gate ok: finding={fid} approval={aid}"
+            from bounty_hunter.security import disclosure
+            if case_dir is None or finding_dir is None or args.case_id not in (None, case_dir.name):
+                raise contracts.ContractDenied("exact case and finding required")
+            with closing(Store(_db_path(case_dir.parent.parent))) as store:
+                disclosure.verify(store, case_dir, finding_dir, utc_now(), author=args.author,
+                                  family=args.researcher_family)
+            ok, message = True, "Current approval verified for manual review only"
     except Exception as exc:  # noqa: BLE001
         ok = False
         message = str(exc)
@@ -1066,7 +938,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="bounty-hunter",
         description="CyberSnipe for authorized bug bounty research and review",
     )
-    parser.add_argument("--version", action="version", version="bounty-hunter 0.3.0")
+    parser.add_argument("--version", action="version", version="bounty-hunter 0.4.0")
     sub = parser.add_subparsers(dest="command")
 
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")
@@ -1113,11 +985,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--case-id")
     p_board.add_argument("--json", action="store_true")
 
-    p_app = sub.add_parser("approve", help="Mint a fresh scope_hash-bound owner approval for one finding")
+    p_app = sub.add_parser("approve", help="Preview material or explicitly approve the reviewed digest")
     p_app.add_argument("--workspace", help="Workspace root override")
     p_app.add_argument("--case-id", required=True)
     p_app.add_argument("--finding-id", required=True)
-    p_app.add_argument("--out", help="Output approval JSON path override")
+    p_app.add_argument("--accept", help="Exact SHA-256 from the reviewed preview")
     p_app.add_argument("--json", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Verify scout handoff, fix packet, pipeline packet, or submit_gate")

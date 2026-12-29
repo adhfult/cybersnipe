@@ -66,14 +66,17 @@ sensitive application data. It is outside diagnostic retention.
 For an upgrade, stop writers, take the snapshot and verify its success before
 opening the store with the new code. Schema 1 adds notification attempt counts.
 Schema 2 adds revocation and expiry timestamps and protects terminal approval
-decisions. The upgrade acquires a write lock, checks the schema again and
+decisions. Schema 3 adds an immutable material digest and retires outstanding
+legacy approvals. The upgrade acquires a write lock, checks the schema again and
 commits the ordered changes together. Unsupported or incomplete stores are
 refused. Do not run different writer versions against one file.
 
 To restore, stop writers and use the same backup command with the verified
 snapshot as source and a **new, empty workspace's** `state/pipeline.db` as
 destination. Create that private state directory first. Validate the result
-with status. An older snapshot preserves its schema and needs its matching
+with status. Current backups retire pending approvals in the private copy
+and mark it as requiring recovery. Follow [the recovery procedure](ASSURANCE.md#restore-quarantine)
+before opening a restored workspace. An older snapshot preserves its schema and needs its matching
 release or a writable upgrade. Reconcile any actions since the snapshot
 before resuming use. A restore cannot know which approvals were consumed
 or revoked after the backup. Never reuse a restored authorization without
@@ -84,7 +87,9 @@ checking the current decision independently.
 Maintenance uses the selected workspace and packaged defaults. It ignores
 checkout fallback files, integration configuration and Hermes variables.
 The general application loader resolves workspace YAML, workspace JSON and checkout YAML
-in order, followed by packaged restrictive pipeline settings. No example
+for integration sections. Pipeline settings use only the selected workspace
+or packaged defaults unless examples are explicitly selected. Providing both
+pipeline JSON and YAML is an error. No example
 provider or job configuration is implicitly selected by this loader. Passing
 `allow_example_fallback=True` explicitly enables example files for inspection.
 Passing False disables packaged fallbacks as well. Keep real provider accounts
@@ -130,8 +135,7 @@ owns transaction boundaries. Versioned migrations own schema changes.
 Recovery uses SQLite independently to avoid upgrades during inspection.
 The approval policy enforces the 24-hour maximum even when a caller asks for
 a longer interval. Once expiry beyond that maximum is observed and committed,
-clock rollback cannot revive the decision. A shorter caller window only
-restricts that check. Use `Store.revoke_approval` to revoke an unused decision.
+clock rollback cannot revive the decision. A shorter window also applies at consumption. Use `Store.revoke_approval` to revoke an unused decision.
 
 ## Test coverage
 

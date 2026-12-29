@@ -2,7 +2,20 @@
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+TERMINAL_SQL = """CREATE TRIGGER approval_terminal BEFORE UPDATE ON approvals
+        WHEN OLD.consumed != 0 OR OLD.revoked_at IS NOT NULL OR OLD.expired_at IS NOT NULL
+            OR NEW.approved > OLD.approved OR NEW.approval_id != OLD.approval_id
+            OR NEW.case_id != OLD.case_id OR NEW.finding_id != OLD.finding_id
+            OR NEW.approver != OLD.approver OR NEW.action != OLD.action
+            OR NEW.scope_hash != OLD.scope_hash OR NEW.approved_at != OLD.approved_at
+        BEGIN
+            SELECT RAISE(ABORT, 'approval decision cannot be reused or rebound');
+        END"""
+
+MATERIAL_SQL = """CREATE TRIGGER approval_material BEFORE UPDATE OF material_hash ON approvals
+        BEGIN SELECT RAISE(ABORT, 'immutable approval material'); END"""
+
+SCHEMA_VERSION = 3
 TABLES = {"programs", "scope_assets", "scope_diffs", "cases", "tasks", "task_edges",
           "task_events", "checklists", "approvals", "cost_ledger", "notifications_outbox"}
 
@@ -27,9 +40,18 @@ def inspect_schema(conn: sqlite3.Connection, *, allow_empty: bool = False) -> in
     if ("attempts" in outbox) != (version >= 1):
         raise StoreBindingError("outbox version mismatch")
     if version >= 2:
-        trigger = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='approval_terminal' AND tbl_name='approvals'"
-        ).fetchone()
-        if not trigger or not {"expired_at", "revoked_at"} <= columns:
+        _check_trigger(conn, "approval_terminal", TERMINAL_SQL)
+        if not {"expired_at", "revoked_at"} <= columns:
             raise StoreBindingError("missing approval safeguards")
+    if version >= 3:
+        _check_trigger(conn, "approval_material", MATERIAL_SQL)
+        if "material_hash" not in columns:
+            raise StoreBindingError("missing material binding")
     return version
+
+
+def _check_trigger(conn, name, expected):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=? AND tbl_name='approvals'",
+                       (name,)).fetchone()
+    if not row or row[0].strip() != expected:
+        raise StoreBindingError("missing or changed approval safeguard")
