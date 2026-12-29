@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.2 candidate
+
+- Keep full CLI previews read-only, including disabled dispatch. Require
+  agreement between the local dispatch marker and pipeline settings.
+  Show both in Safeguards and include the marker in checkpoint review.
+- Authenticate new current-workspace snapshots with a private identity and
+  adjacent manifest. Older backups require separate origin review.
+- Keep alert payloads out of delivery receipts and refuse webhook redirects.
+  Create private store files and show workspace permission warnings.
+- Reuse only successful dashboard integrity scans for up to 15 seconds,
+  invalidating them on database, WAL or journal changes. Maintenance jobs
+  still perform complete checks.
+
 ## 0.4.1 candidate
 
 - Check staged changes and full Git history for credentials. Recheck reviewed

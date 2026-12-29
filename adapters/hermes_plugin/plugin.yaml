@@ -1,5 +1,5 @@
 name: bwrap-sandbox
-version: 0.4.1
+version: 0.4.2
 description: Fail-closed Bubblewrap terminal sandbox backed by bounty_hunter.sandboxes.bwrap
 author: bounty-hunter contributors
 kind: backend

@@ -11,6 +11,26 @@ The examples below use the standalone command. The full installation uses
 trusted, canonical, private local directory. Leave jobs paused. Stop writers
 before taking checkpoints across the configuration files and the database.
 
+## Preview and dispatch checks
+
+In the full Python CLI, `tick --dry-run` and `run --dry-run` skip workspace
+locks, migrations, dead-worker recovery, notification delivery and providers.
+An empty workspace stays empty. A closed database is read as immutable.
+If committed changes remain in the WAL, the preview reads a private
+temporary copy of the database and WAL. Allow space on encrypted temporary
+storage. A changing, incompatible or quarantined database fails the preview.
+The queue shows eligibility at read time. No actions have been approved.
+
+An absent marker means off. The CLI requires agreement between
+`pipeline.dispatch_enabled` and the bounded regular file
+`state/scout_dispatch.enabled`. Missing declarations, malformed or linked
+markers and disagreements block the CLI and fail the health check.
+With dispatch off, ordinary tick and run requests also use preview mode.
+The checkpoint includes the marker state. A change requires review and
+reconciliation requires verified disabled dispatch. Previously recorded
+checkpoints with no marker remain comparable. The CLI gate is evaluated
+at launch. Stop existing workers and independent legacy Hermes jobs separately.
+
 ## Review decisions and settings
 
 On POSIX, a read-only preview returns a digest of the current snapshot and the
@@ -125,7 +145,10 @@ Use an encrypted volume and stop all writers. Verify the backup against a
 separately retained digest. Restore into a **new** private workspace using
 the maintenance backup command. Keep the original intact. Schema 3 copies
 retire unused approvals and block operational database opens. A successful
-restore drill proves structural readability only.
+drill verifies structural readability, origin and freshness relative to the
+workspace identity. It cannot establish that every write survived. A raw copy
+or restoration command alone does not authenticate the source. Keep the
+independent digest and trusted head available for disaster recovery.
 
 Reconcile decisions, queued notifications and policy changes against your
 external records. Keep dispatch and active testing disabled and scheduling
@@ -152,9 +175,15 @@ follow the same review procedure. No local file can prove its own freshness.
 |---|---|---|
 | Credentials | OS keyring or launch input | Revoke locally and rotate at each issuer after exposure |
 | Cases, evidence and approvals | Private workspace | Keep only for the approved program and legal retention window |
-| Backup copies | Sensitive, private file, no built-in encryption | Use encrypted storage, track copies and expire them separately |
+| Backup copies | Private database and manifest without encryption | Encrypt and expire pairs together. Keep the identity separately protected |
+| Delivery attempts | Receipt metadata only | Rotate private logs and review receiver retention before enabling a webhook |
 | Diagnostics | Local aggregates | Preview pruning with `workspace-care prune --days 30` and add `--apply` after review |
 | Checkpoints | Local digest chain | Store accepted heads independently, preserve through incident review |
 
 Provider location counts are declarations. Review provider contracts before
 disclosing any material. No automatic deletion of evidence or backups occurs.
+
+Use a dedicated OS account. Dashboard mode checks cover the workspace,
+state directory and database. They cannot inspect ACLs, encryption, provider
+retention or the identity behind a local reviewer label. Confirm these
+independently before relying on separation of duties.

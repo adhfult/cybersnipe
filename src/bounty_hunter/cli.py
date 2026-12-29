@@ -22,6 +22,7 @@ from typing import Any, Mapping, Optional, Sequence
 from bounty_hunter.browser.engine import find_lightpanda_binary
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
+from bounty_hunter.core.diagnostics import INPUT_ERRORS, dispatch_policy
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import Role, TaskRecord, TaskStatus, utc_now
 from bounty_hunter.core.notifications import NotificationDispatcher, NotificationOutbox
@@ -61,16 +62,6 @@ def _default_workspace(workspace_arg: Optional[str] = None) -> Path:
 
 def _db_path(ws: Path) -> Path:
     return ws / "state" / "pipeline.db"
-
-
-def _dispatch_enabled(ws: Path) -> bool:
-    flag = ws / "state" / "scout_dispatch.enabled"
-    if not flag.is_file() or flag.is_symlink():
-        return False
-    try:
-        return flag.read_text(encoding="utf-8").strip().lower() == "enabled"
-    except OSError:
-        return False
 
 
 def _run_version_probe(cmd: Sequence[str], *, timeout: int = 5) -> tuple[bool, str]:
@@ -575,11 +566,62 @@ def _run_diff(args: argparse.Namespace) -> int:
         store.close()
 
 
-def _run_tick(args: argparse.Namespace) -> int:
+def _queue_check(store, fsm):
+    queued = store.list_tasks(status=TaskStatus.QUEUED)
+    dispatchable: list[str] = []
+    blocked: list[dict[str, str]] = []
+    for task in queued:
+        try:
+            fsm.pre_dispatch_barrier(task.task_id)
+            dispatchable.append(task.task_id)
+        except Exception as exc:  # noqa: BLE001
+            blocked.append({"task_id": task.task_id, "reason": str(exc)})
+
+    return queued, dispatchable, blocked
+
+
+def _preview(args, ws, cfg, gate):
+    payload = {
+        "dispatch_enabled": gate == "Enabled", "dispatch_gate": gate, "dry_run": True,
+        "job": getattr(args, "job", None) or os.environ.get("BOUNTY_JOB_NAME") or None,
+        "recovered_dead_workers": [], "alerts_delivered": 0, "alerts_failed": 0,
+    }
+    try:
+        with Store.preview(_db_path(ws)) as view:
+            queued, ready, blocked = _queue_check(view, StateMachine(view)) if view else ([], [], [])
+            payload.update(queued_total=len(queued), dispatchable=ready, blocked=blocked)
+            if args.command == "run":
+                payload["queued_tasks"] = [t.task_id for t in queued]
+                payload["effective_concurrency"] = Orchestrator(
+                    view, StateMachine(view),
+                    max_workers=args.max_workers if args.max_workers is not None else cfg.max_concurrent_workers,
+                    min_free_ram_mb_per_worker=cfg.min_free_ram_mb_per_worker,
+                ).effective_concurrency()
+    except INPUT_ERRORS:
+        payload = {"dry_run": True, "dispatch_enabled": False, "error": "preview_unavailable"}
+        print(json.dumps(payload) if args.json else "[DRY-RUN] Cannot read a stable, current queue.")
+        return 1
+    print(json.dumps(payload, indent=2) if args.json else
+          f"[DRY-RUN] dispatch gate={gate} queued={len(queued)} dispatchable={len(ready)}")
+    return int(gate == "Blocked")
+
+
+def _run_queue_command(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
-    cfg = load_workspace_config(ws)
-    dispatch_on = _dispatch_enabled(ws)
-    dry_run = bool(args.dry_run or not dispatch_on)
+    try:
+        cfg = load_workspace_config(ws)
+        gate = dispatch_policy(cfg)["effective"]
+    except Exception:
+        # Parser errors may echo secrets from configuration files.
+        error = {"dispatch_enabled": False, "error": "invalid_configuration"}
+        print(json.dumps(error) if args.json else "Dispatch blocked. Check workspace configuration.")
+        return 1
+    if args.dry_run or gate != "Enabled":
+        return _preview(args, ws, cfg, gate)
+    return _run_tick(args, ws, cfg) if args.command == "tick" else _run_orchestrator(args, ws, cfg)
+
+
+def _run_tick(args, ws, cfg) -> int:
     try:
         lock = WorkspaceLock(ws, "tick")
         lock_ctx = lock.__enter__()
@@ -590,20 +632,11 @@ def _run_tick(args: argparse.Namespace) -> int:
     try:
         fsm = StateMachine(store)
         recovered = recover_dead_workers(store)
-        queued = store.list_tasks(status=TaskStatus.QUEUED)
-        dispatchable: list[str] = []
-        blocked: list[dict[str, str]] = []
-        for task in queued:
-            try:
-                fsm.pre_dispatch_barrier(task.task_id)
-                dispatchable.append(task.task_id)
-            except Exception as exc:  # noqa: BLE001
-                blocked.append({"task_id": task.task_id, "reason": str(exc)})
-
+        queued, dispatchable, blocked = _queue_check(store, fsm)
         delivery = _build_dispatcher(ws, store, cfg).flush()
         payload = {
-            "dispatch_enabled": dispatch_on,
-            "dry_run": dry_run,
+            "dispatch_enabled": True,
+            "dry_run": False,
             "job": getattr(args, "job", None) or os.environ.get("BOUNTY_JOB_NAME", "") or None,
             "recovered_dead_workers": recovered,
             "queued_total": len(queued),
@@ -615,19 +648,14 @@ def _run_tick(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            mode = "DRY-RUN" if dry_run else "LIVE"
-            print(f"[{mode}] queued={len(queued)} dispatchable={len(dispatchable)} recovered={len(recovered)}")
+            print(f"[LIVE] queued={len(queued)} dispatchable={len(dispatchable)} recovered={len(recovered)}")
         return 0
     finally:
         store.close()
         lock_ctx.release()
 
 
-def _run_orchestrator(args: argparse.Namespace) -> int:
-    ws = _default_workspace(args.workspace)
-    cfg = load_workspace_config(ws)
-    dispatch_on = _dispatch_enabled(ws)
-    dry_run = bool(args.dry_run or not dispatch_on)
+def _run_orchestrator(args, ws, cfg) -> int:
     job_name = getattr(args, "job", None) or os.environ.get("BOUNTY_JOB_NAME", "").strip() or None
     max_workers = args.max_workers if args.max_workers is not None else cfg.max_concurrent_workers
     poll_interval = (
@@ -647,28 +675,6 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
     try:
         fsm = StateMachine(store)
         recovered = recover_dead_workers(store)
-        if dry_run:
-            orch = Orchestrator(
-                store,
-                fsm,
-                max_workers=max_workers,
-                min_free_ram_mb_per_worker=cfg.min_free_ram_mb_per_worker,
-            )
-            queued = store.list_tasks(status=TaskStatus.QUEUED)
-            payload = {
-                "dispatch_enabled": dispatch_on,
-                "dry_run": True,
-                "job": job_name,
-                "recovered_dead_workers": recovered,
-                "effective_concurrency": orch.effective_concurrency(),
-                "queued_tasks": [t.task_id for t in queued],
-            }
-            if args.json:
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"[DRY-RUN] dispatch_enabled={dispatch_on} concurrency={payload['effective_concurrency']} queued={len(queued)}")
-            return 0
-
         dispatcher = _build_dispatcher(ws, store, cfg)
         runner = _build_task_runner(ws, store, fsm, cfg, job_name=job_name)
         orch = Orchestrator(
@@ -713,7 +719,7 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
 
         asyncio.run(_execute_live())
         payload = {
-            "dispatch_enabled": dispatch_on,
+            "dispatch_enabled": True,
             "dry_run": False,
             "once": bool(args.once),
             "job": job_name,
@@ -743,7 +749,7 @@ def _run_status(args: argparse.Namespace) -> int:
         daily_spend = store.get_daily_spend()
         payload = {
             "workspace": str(ws),
-            "dispatch_enabled": _dispatch_enabled(ws),
+            "dispatch_enabled": dispatch_policy(load_workspace_config(ws))["effective"] == "Enabled",
             "tasks_total": len(tasks),
             "tasks_by_status": by_status,
             "programs_total": prog_count,
@@ -938,7 +944,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="bounty-hunter",
         description="CyberSnipe for authorized bug bounty research and review",
     )
-    parser.add_argument("--version", action="version", version="bounty-hunter 0.4.1")
+    parser.add_argument("--version", action="version", version="bounty-hunter 0.4.2")
     sub = parser.add_subparsers(dest="command")
 
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")
@@ -1035,10 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_sync(args)
     if cmd == "diff":
         return _run_diff(args)
-    if cmd == "tick":
-        return _run_tick(args)
-    if cmd == "run":
-        return _run_orchestrator(args)
+    if cmd in ("tick", "run"):
+        return _run_queue_command(args)
     if cmd == "status":
         return _run_status(args)
     if cmd == "board":

@@ -5,9 +5,11 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from . import provenance
 from .schema import SCHEMA_VERSION, StoreBindingError, inspect_schema
 
 
@@ -36,13 +38,49 @@ def verify(db: sqlite3.Connection) -> int:
     return version
 
 
-def database_health(path: Path) -> dict:
-    """Summarize one consistent snapshot without returning content or identifiers."""
+def database_generation(path):
+    """Detect replacement or writes, including transactions still in the WAL."""
+    def fingerprint(file):
+        try:
+            info = file.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("unsafe database path")
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return tuple(fingerprint(Path(str(path) + suffix)) for suffix in ("", "-wal", "-journal"))
+
+
+class IntegrityCache:
+    """One successful scan per dashboard instance, never used by maintenance jobs."""
+    def __init__(self):
+        self.generation = None
+        self.checked = 0.0
+
+
+def database_health(path: Path, *, cache=None) -> dict:
+    """Always read current schema, recovery hold and counters in one transaction."""
     if not path.exists() and not path.is_symlink():
+        if cache is not None:
+            cache.generation = None
         return {"state": "absent"}
     with read_only(path) as db:
+        if cache is None:
+            db.execute("BEGIN")
+            return _summary(db, verify(db))
+        previous, cache.generation = cache.generation, None
+        before = database_generation(path)
+        started = monotonic()
+        reuse = previous == before and 0 <= started - cache.checked < 15
         db.execute("BEGIN")
-        return _summary(db, verify(db))
+        result = _summary(db, inspect_schema(db) if reuse else verify(db))
+        if not before[0] or database_generation(path) != before:
+            raise StoreBindingError("database changed during dashboard check")
+        cache.generation = before
+        if not reuse:
+            cache.checked = started
+        result["integrity_age_seconds"] = int(monotonic() - cache.checked)
+        return result
 
 
 def on_hold(db):
@@ -107,7 +145,7 @@ def snapshot(source: Path, destination: Path) -> int:
     dest = destination.absolute()
     if dest.parent.resolve() != dest.parent or not dest.parent.is_dir():
         raise ValueError("invalid destination directory")
-    if any(os.path.lexists(str(dest) + suffix) for suffix in ("", "-wal", "-shm", "-journal")):
+    if any(os.path.lexists(str(dest) + suffix) for suffix in ("", "-wal", "-shm", "-journal", provenance.SUFFIX)):
         raise FileExistsError("destination or sidecar already exists")
     with TemporaryDirectory(dir=dest.parent) as staging:
         candidate = Path(staging) / "snapshot.db"
@@ -117,11 +155,15 @@ def snapshot(source: Path, destination: Path) -> int:
             src.backup(target, pages=256, progress=_progress_guard())
             target.execute("PRAGMA trusted_schema=OFF")
             target.execute("PRAGMA journal_mode=DELETE")
-            if inspect_schema(target) == SCHEMA_VERSION and not on_hold(target):
+            current = inspect_schema(target) == SCHEMA_VERSION and not on_hold(target)
+            if current:
                 _quarantine(target)
             version = verify(target)
         # Both names are on the same filesystem. link fails if another publisher won.
-        os.link(candidate, dest)
+        if current and source.absolute().parts[-2:] == ("state", "pipeline.db"):
+            provenance.publish(source, candidate, dest, version)
+        else:
+            os.link(candidate, dest)
     return version
 
 
@@ -155,6 +197,21 @@ def restore_drill(backup: Path, live: Path, *, now: float, max_age_hours: int) -
         return {"state": "future_timestamp"}
     if age > max_age_hours * 3600:
         return {"state": "stale", "age_seconds": int(age)}
+    with read_only(backup) as db:
+        version = inspect_schema(db)
+        if version != SCHEMA_VERSION:
+            return {"state": "upgrade_required", "version": version}
+        if not on_hold(db):
+            return {"state": "unverified_origin"}
+    metadata = provenance.metadata_generation(live, backup)
+    origin, created = provenance.authenticate(live, backup, version)
+    if origin != "verified":
+        return {"state": origin}
+    if created > now:
+        return {"state": "future_timestamp"}
+    age = max(age, now - created)
+    if age > max_age_hours * 3600:
+        return {"state": "stale", "age_seconds": int(age)}
     with TemporaryDirectory() as scratch:
         copy = Path(scratch).resolve() / "restored.db"
         version = snapshot(backup, copy)
@@ -164,7 +221,8 @@ def restore_drill(backup: Path, live: Path, *, now: float, max_age_hours: int) -
             db.execute("BEGIN")
             restored = _summary(db, inspect_schema(db))
     after = _standalone(backup)
-    if (not os.path.samestat(before, after) or before.st_size != after.st_size
+    if (metadata != provenance.metadata_generation(live, backup)
+            or not os.path.samestat(before, after) or before.st_size != after.st_size
             or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
         return {"state": "changed_during_check"}
     if version != restored["version"]:

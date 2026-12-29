@@ -13,7 +13,8 @@ from urllib.parse import parse_qsl
 
 from .core.credentials import generation
 from .core.reports import summary, window
-from .core.diagnostics import INPUT_ERRORS, resolve_workspace
+from .core.diagnostics import INPUT_ERRORS, resolve_workspace, restricted
+from .core.recovery import IntegrityCache
 from .dashboard_view import render
 
 
@@ -31,12 +32,26 @@ def _filters(query):
     return start, end, theme
 
 
+def _permissions(root):
+    """Report observable mode bits only. ACLs and disk encryption are external."""
+    if os.name != "posix":
+        return "Check OS permissions"
+    try:
+        for path in (root, root / "state", root / "state/pipeline.db"):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return "Review permissions"
+    except OSError:
+        return "Check OS permissions"
+    return "Owner only"
+
+
 def _safeguards(server, config):
     from .core import checkpoints
     policy = config.get("controls", {})
-    restricted = (not config["failures"] and policy == {
-        "dispatch": "Disabled", "scheduled": "Paused", "testing": "Disabled",
-    })
     try:
         if server.audit_head or os.path.lexists(server.workspace / "state" / checkpoints.NAME):
             result = checkpoints.inspect(server.workspace, expect=server.audit_head)
@@ -45,7 +60,9 @@ def _safeguards(server, config):
     except INPUT_ERRORS:
         result = {"state": "invalid"}
     audit = {k: result[k] for k in ("state", "anchored", "changed") if k in result}
-    return {"limits": config.get("limits", {}), "policy": policy, "restricted": restricted, "audit": audit, "source": server.source}
+    modes = _permissions(server.workspace)
+    return {"permissions": modes, "limits": config.get("limits", {}), "policy": policy, "dispatch": config.get("dispatch", {}),
+            "restricted": restricted(config) and modes == "Owner only", "audit": audit, "source": server.source}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -101,7 +118,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(400, b"Invalid date range or display options.")
         try:
             report = summary(self.server.workspace, start=start, end=end, limit=500 if start or end else 48,
-                             include_controls=path == "/")
+                             include_controls=path == "/", integrity_cache=self.server.integrity_cache)
             if path == "/diagnostics.json":
                 body = json.dumps(report, allow_nan=False, indent=2).encode()
                 return self._send(200, body, "application/json")
@@ -132,6 +149,7 @@ def make_server(workspace: Path, port: int, available: str | None, password: str
     )}
     epoch = generation(root)
     server = _LocalServer(("127.0.0.1", port), _Handler)
+    server.integrity_cache = IntegrityCache()
     server.generation = epoch
     server.workspace = root
     server.audit_head = audit_head

@@ -23,6 +23,10 @@ read-only connection to `state/pipeline.db`. SQLite may maintain shared-memory
 sidecars for WAL. It never runs migrations. A full integrity check can take
 time on a large store. Exit code 0 indicates a current or absent database and
 no configuration failures. Exit code 1 indicates an error or required upgrade.
+The dashboard alone can reuse the last successful integrity scan for up to
+15 seconds. Changes to the database, WAL or journal invalidate it. The scan
+age appears in Safeguards. Each request reads policy and counters again.
+CLI status and scheduled jobs always run a fresh check.
 An empty workspace is valid for offline work. It has no configured providers.
 
 JSON schema 1 reports the operation, timestamp, elapsed time, CPU time,
@@ -62,6 +66,28 @@ Between SQLite copy batches, a guard checks for 60 seconds without progress
 or 300 seconds total copy time. Integrity checks and the rest of a recovery
 drill can extend total elapsed time beyond those limits. The snapshot contains
 sensitive application data. It is outside diagnostic retention.
+
+### Backup identity and storage
+
+A snapshot of a current, unquarantined `state/pipeline.db` creates an
+owner-only random identity in `state/backup-identity` on first use. Store a
+protected copy separately from the snapshots. Never commit it, send it to a
+reviewer, or clone it into an unrelated workspace. Keep each database and its
+adjacent `.manifest.json` together, including when moving or expiring them.
+The manifest authenticates a workspace identifier, creation time, application
+and schema versions, last local checkpoint head (or `empty`) and database
+SHA-256 using HMAC-SHA256. It contains no original file paths. The head is
+historical context and still needs an independent trusted record.
+
+Both names must be unused. A crash during publication can leave an orphan
+manifest. Preserve it for review and retry with a fresh destination name.
+If the identity is lost, recover the original from protected storage.
+A new identity cannot verify old copies. Earlier snapshots, arbitrary source
+filenames and copies made from a held database do not gain trusted origin
+by being copied again. Retain them for isolated manual recovery against an
+independent digest. Create a fresh backup of the current workspace to resume
+automated drills. Anyone controlling the account or identity can forge
+metadata. Encrypt the backup, workspace and scratch storage separately.
 
 For an upgrade, stop writers, take the snapshot and verify its success before
 opening the store with the new code. Schema 1 adds notification attempt counts.

@@ -248,7 +248,8 @@ def test_checkup_requires_standalone_private_file(tmp_path):
     (-1, 1, "future_timestamp"), (3600, 1, "verified"), (3601, 1, "stale"),
     (0, 0, "invalid_or_unavailable"), (0, -1, "invalid_or_unavailable"),
 ])
-def test_checkup_freshness(tmp_path, age, limit, expected):
+def test_checkup_freshness(tmp_path, age, limit, expected, monkeypatch):
+    monkeypatch.setattr("bounty_hunter.core.provenance.time_ns", lambda: int((NOW.timestamp() - age) * 1e9))
     import os
     live = tmp_path / "state/pipeline.db"
     Store(live).close()
@@ -272,6 +273,7 @@ def test_checkup_refuses_changed_source(tmp_path, monkeypatch):
     def swap_source(source, target):
         version = snapshot(source, target)
         backup.rename(tmp_path / "previous.db")
+        (tmp_path / "backup.db.manifest.json").rename(tmp_path / "previous.db.manifest.json")
         snapshot(live, backup)
         return version
 
@@ -342,3 +344,78 @@ def test_checkup_verifies_each_database_once(tmp_path, monkeypatch):
     assert len(set(calls)) == len(calls) == 2
     assert str(live) in calls
     assert str(backup) not in calls
+
+
+def test_authenticated_snapshot_origin_and_freshness(tmp_path, monkeypatch):
+    import os
+    from bounty_hunter.core import provenance
+    a, b = tmp_path / "a", tmp_path / "b"
+    live = a / "state/pipeline.db"
+    other = b / "state/pipeline.db"
+    Store(live).close()
+    Store(other).close()
+    backup = tmp_path / "sample.db"
+    monkeypatch.setattr(provenance, "time_ns", lambda: int(NOW.timestamp() * 1e9))
+    snapshot(live, backup)
+    snapshot(other, tmp_path / "second.db")
+    receipt = provenance.manifest(backup)
+    identity = live.with_name(provenance.IDENTITY)
+    assert receipt.stat().st_mode & 0o077 == identity.stat().st_mode & 0o077 == 0
+    saved = receipt.read_bytes()
+    assert identity.read_bytes() not in saved and str(a).encode() not in saved
+
+    def check(root, expected, hours=0):
+        now = NOW + timedelta(hours=hours)
+        os.utime(backup, (now.timestamp(), now.timestamp()))
+        result = maintenance.checkup(root, backup, now=now, max_age_hours=1)
+        assert result["recovery"]["state"] == expected
+        assert result["healthy"] == (expected == "verified")
+        assert json.loads(saved)["workspace"] not in json.dumps(result)
+
+    check(a, "verified")
+    check(b, "workspace_mismatch")
+    check(a, "stale", 2)
+    receipt.write_bytes(saved.replace(b'"created_ns":1', b'"created_ns":2'))
+    check(a, "invalid_or_unavailable")
+    receipt.unlink()
+    check(a, "unverified_origin")
+    receipt.touch(mode=0o600)
+    receipt.write_bytes(saved)
+    before = backup.read_bytes()
+    with closing(sqlite3.connect(backup)) as conn:
+        conn.execute("CREATE TABLE harmless(value)")
+    check(a, "invalid_or_unavailable")
+    backup.write_bytes(before)
+    identity.chmod(0o644)
+    check(a, "invalid_or_unavailable")
+    identity.unlink()
+    check(a, "unverified_origin")
+    assert not identity.exists()
+
+
+def test_manifest_collision_does_not_publish_or_overwrite(tmp_path):
+    live = tmp_path / "state/pipeline.db"
+    Store(live).close()
+    receipt = tmp_path / "snapshot.db.manifest.json"
+    receipt.write_text("existing")
+    with pytest.raises(FileExistsError):
+        snapshot(live, tmp_path / "snapshot.db")
+    assert not (tmp_path / "snapshot.db").exists() and receipt.read_text() == "existing"
+
+
+def test_metadata_replacement_during_drill(tmp_path, monkeypatch):
+    from bounty_hunter.core import provenance, recovery
+    live = tmp_path / "state/pipeline.db"
+    Store(live).close()
+    backup = tmp_path / "backup.db"
+    snapshot(live, backup)
+
+    def remove_manifest(source, target):
+        version = snapshot(source, target)
+        provenance.manifest(backup).unlink()
+        return version
+
+    monkeypatch.setattr(recovery, "snapshot", remove_manifest)
+    result = maintenance.checkup(tmp_path, backup, max_age_hours=1, now=datetime.now(timezone.utc))
+    assert not result["healthy"]
+    assert result["recovery"]["state"] == "changed_during_check"

@@ -24,14 +24,14 @@ def window(start="", end=""):
     return first, until
 
 
-def summary(workspace, *, start="", end="", limit=48, include_controls=False):
+def summary(workspace, *, start="", end="", limit=48, include_controls=False, integrity_cache=None):
     workspace = resolve_workspace(workspace)
     first, until = window(start, end)
     now = datetime.now(timezone.utc)
-    report = status(workspace, include_controls=include_controls)
+    report = status(workspace, include_controls=include_controls, integrity_cache=integrity_cache)
     # Keep billing and operational counters out of downloadable reports.
     database = report["database"]
-    report["database"] = {k: database[k] for k in ("state", "version", "integrity", "bytes") if k in database}
+    report["database"] = {k: database[k] for k in ("state", "version", "integrity", "integrity_age_seconds", "bytes") if k in database}
     db = workspace / "state/diagnostics.sqlite3"
     records = history.recent(db, limit, start=first, end=until)
     for sample in records["samples"]:

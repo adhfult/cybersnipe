@@ -121,3 +121,50 @@ class OfflineReliability(unittest.TestCase):
                 expected = 0 <= age <= 86400 and owner and approved and not consumed and bound
                 self.assertEqual(store.consume_approval_atomic(str(n), **params), expected)
                 self.assertFalse(store.consume_approval_atomic(str(n), **params))
+
+    def test_receipts_omit_untrusted_content_and_reject_hardlinks(self):
+        box = NotificationOutbox(self.open_store())
+        box.enqueue("private-canary", "private-canary", {"body": "private-canary"})
+        sent = []
+        dispatcher = NotificationDispatcher(box, alerts_log=self.log, webhook_url="https://example.invalid",
+                                            webhook_sender=lambda _, record: sent.append(record) is None)
+        other = self.log.with_suffix(".other")
+        other.write_text("untouched")
+        self.log.hardlink_to(other)
+        self.assertEqual(dispatcher.flush().failed, 1)
+        self.assertEqual(other.read_text(), "untouched")
+        self.assertFalse(sent)
+        self.log.unlink()
+        self.assertEqual(dispatcher.flush().delivered, 1)
+        self.assertNotIn("private-canary", json.dumps(sent) + self.log.read_text())
+
+    def test_redirect_cannot_forward_webhook(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from bounty_hunter.core.notifications import _post_webhook_json
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                paths.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+
+            def do_GET(self):
+                paths.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                self.assertFalse(_post_webhook_json(f"http://127.0.0.1:{server.server_port}/", {}))
+                self.assertEqual(paths, ["/"])
+            finally:
+                server.shutdown()
+                thread.join()

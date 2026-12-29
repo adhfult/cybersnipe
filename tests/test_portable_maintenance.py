@@ -74,8 +74,8 @@ class PortableMaintenance(unittest.TestCase):
             self.assertEqual(report["recovery"]["version"], SCHEMA_VERSION)
             self.assertEqual(report["recovery"]["state"], "verified")
         self.assertEqual(before, (self.backup.read_bytes(), self.live.read_bytes()))
-        self.assertEqual(set(self.root.iterdir()), {self.workspace, self.backup})
-        self.assertEqual(list(self.live.parent.iterdir()), [self.live])
+        self.assertEqual(set(self.root.iterdir()), {self.workspace, self.backup, Path(str(self.backup) + ".manifest.json")})
+        self.assertEqual(set(self.live.parent.iterdir()), {self.live, self.live.with_name("backup-identity")})
 
     def test_recovery_rejects_stale_future_corrupt_and_live_copies(self):
         self.live.parent.mkdir()
