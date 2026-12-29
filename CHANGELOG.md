@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Speed up standalone maintenance `status` by skipping unrelated command
+  setup and deferring history and backup imports until needed.
 - Keep status, board, diff and dry runs read-only. Preserve local configuration
   on installation and require manual reconciliation after uncertain card creation.
 - Block incomplete reviews, missing findings and incomplete ACP sessions.

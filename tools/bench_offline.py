@@ -125,8 +125,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, help="previous metrics JSON from the same host")
     parser.add_argument("--enforce", action="store_true", help="fail when provisional p95 limits are exceeded")
-    parser.add_argument("--recovery", action="store_true", help="only profile restore drills at several database sizes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--recovery", action="store_true", help="only profile restore drills at several database sizes")
+    mode.add_argument("--startup-runs", type=int, default=21, help="fresh status processes to time (default 21)")
     args = parser.parse_args()
+    if args.startup_runs < 1:
+        parser.error("--startup-runs must be positive")
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         if args.recovery:
@@ -179,7 +183,7 @@ def main():
         report = {
             "schema": 2, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
             "architecture": platform.machine(),
-            "fresh_status": measure(startup, 21),
+            "fresh_status": measure(startup, args.startup_runs),
             "fresh_import": measure(lambda: subprocess.run(
                 [sys.executable, "-c", "import bounty_hunter.core.notifications"],
                 check=True, timeout=10), 11),

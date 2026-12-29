@@ -6,10 +6,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from tempfile import TemporaryDirectory
 from time import monotonic
 
-from . import provenance
 from .schema import SCHEMA_VERSION, StoreBindingError, inspect_schema
 
 
@@ -142,6 +140,9 @@ def _progress_guard():
 
 def snapshot(source: Path, destination: Path) -> int:
     """Publish only a verified, private, standalone file. Never overwrite an existing path."""
+    from tempfile import TemporaryDirectory
+    from . import provenance
+
     dest = destination.absolute()
     if dest.parent.resolve() != dest.parent or not dest.parent.is_dir():
         raise ValueError("invalid destination directory")
@@ -185,6 +186,9 @@ def _standalone(path: Path) -> os.stat_result:
 
 def restore_drill(backup: Path, live: Path, *, now: float, max_age_hours: int) -> dict:
     """Restore to private scratch space. Never replace, migrate or dispatch from a database."""
+    from tempfile import TemporaryDirectory
+    from . import provenance
+
     if type(max_age_hours) is not int or max_age_hours <= 0:
         raise ValueError("expected a positive backup age limit")
     if backup.absolute() == live.absolute():

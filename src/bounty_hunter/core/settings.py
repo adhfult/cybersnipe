@@ -1,8 +1,8 @@
 """Configuration data and resolution. Keep maintenance independent of integrations."""
 
 from dataclasses import dataclass, field
-from importlib.resources import files
 from pathlib import Path
+import stat
 from typing import Any, Optional
 
 from .config_io import load_yaml_file
@@ -96,11 +96,13 @@ def _resolve_config_file(
     candidates = [
         (workspace / "config" / f"{name}.yaml", "workspace"),
         (workspace / "config" / f"{name}.json", "workspace"),
-        (repo_root / "config" / f"{name}.yaml", "repo"),
     ]
+    if repo_root != workspace:
+        candidates.append((repo_root / "config" / f"{name}.yaml", "repo"))
     if allow_example_fallback:
         candidates.append((workspace / "config" / f"{name}.example.yaml", "workspace-example"))
-        candidates.append((repo_root / "config" / f"{name}.example.yaml", "repo-example"))
+        if repo_root != workspace:
+            candidates.append((repo_root / "config" / f"{name}.example.yaml", "repo-example"))
     for path, label in candidates:
         if path.is_file() and not path.is_symlink():
             return path, f"{label}:{path}"
@@ -124,14 +126,30 @@ def load_maintenance_config(workspace: Path) -> LoadedConfig:
     ws = workspace.resolve()
     sections = ("pipeline", "routing", "platforms")
     directory = ws / "config"
-    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+    try:
+        mode = directory.lstat().st_mode
+    except FileNotFoundError:
+        # Maintenance never searches outside the workspace for overrides.
+        loaded = LoadedConfig(workspace=ws, config_dir=directory, sources=dict.fromkeys(sections, "default"))
+        _load_packaged_pipeline(loaded)
+        return loaded
+    if not stat.S_ISDIR(mode):
         raise ValueError("invalid config directory")
-    for section in sections:
+    for section in ("routing", "platforms"):  # _load checks both pipeline files.
         for suffix in (".yaml", ".json"):
             path = directory / (section + suffix)
             if path.is_symlink() or (path.exists() and not path.is_file()):
                 raise ValueError("invalid config file")
     return _load(ws, ws, None, sections)
+
+
+def _load_packaged_pipeline(loaded: LoadedConfig) -> None:
+    # Both distributions install the defaults alongside the core package.
+    path = Path(__file__).parent.parent / "defaults" / "pipeline.example.json"
+    if not path.is_file():
+        raise FileNotFoundError("Missing packaged pipeline safety defaults")
+    loaded.pipeline = load_yaml_file(path)
+    loaded.sources["pipeline"] = "package:pipeline.example.json"
 
 
 def _load(ws: Path, root: Path, allow_example_fallback: bool | None, sections: tuple[str, ...]) -> LoadedConfig:
@@ -152,11 +170,8 @@ def _load(ws: Path, root: Path, allow_example_fallback: bool | None, sections: t
             allow_example_fallback=allow_example_fallback is True,
         )
         if section == "pipeline" and path is None and allow_example_fallback is not False:
-            resource = files(__package__.split(".")[0]).joinpath("defaults", "pipeline.example.json")
-            if not resource.is_file():
-                raise FileNotFoundError("Missing packaged pipeline safety defaults")
-            path = Path(str(resource))
-            source = "package:pipeline.example.json"
+            _load_packaged_pipeline(loaded)
+            continue
         loaded.sources[section] = source
         if path is not None:
             setattr(loaded, section, load_yaml_file(path))
