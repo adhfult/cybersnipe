@@ -10,9 +10,69 @@ This guide walks you from a clean machine to a working CyberSnipe installation w
 
 > **Safety reminder:** By default, all cron jobs are installed **paused**, live scout dispatch is **off**, and active target testing is **off** (source-only). Nothing contacts a live target or submits a report automatically.
 
+## Desktop beta / full CLI quick start (no Hermes)
+
+If you are testing the desktop beta or using the full CLI without Hermes
+profiles, start with [Desktop beta](STANDALONE.md#desktop-beta). The same
+launcher runs the full CLI:
+
+```sh
+./CyberSnipe setup --workspace ~/bounty-workspace
+./CyberSnipe doctor --workspace ~/bounty-workspace
+./CyberSnipe status --json
+```
+
+From a source checkout, use
+`PYTHONPATH=src python3 -m bounty_hunter.cli setup --workspace ~/bounty-workspace`
+or, after an editable `pip install -e .`,
+`bounty-hunter setup --workspace ~/bounty-workspace`.
+
+`setup` copies safe config examples into the workspace `config/`
+(`pipeline.yaml`, `routing.yaml`, `platforms.yaml`, `harnesses.yaml`,
+`sandboxes.yaml`), creates `.env.example` with variable names only and
+`prompts/`. It never overwrites existing files, supports `--dry-run` and
+`--json`, writes no secrets, leaves dispatch and active testing off, and does
+not create `state/`.
+
+Where settings live in the workspace:
+
+- `config/routing.yaml`: model providers and per-role models. Credentials are
+  environment variables named by `api_key_env` (for example
+  `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key.
+  Never put secrets in YAML.
+- `config/harnesses.yaml`: execution harnesses (`native` default, `hermes`,
+  `opencode`, `acp_t3`, `generic_cli`) and `mcp_server` tools including
+  `browser_job`. External CLIs and accounts are installed separately and stay
+  disabled unless enabled.
+- `config/sandboxes.yaml`: sandbox profiles and toolchains, including
+  `browser_lp` and browser engine configuration.
+- `config/platforms.yaml`: platform adapters, token environment variable
+  names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`), payability
+  rules and mirrors.
+- `config/pipeline.yaml`: autonomy and safety flags (`dispatch_enabled: false`,
+  `cron_paused: true`, `allow_active_testing_default: false`), jobs and prompt
+  overlays, budgets, concurrency and notifications.
+- `.env.example`: copy to a private `.env` (mode `0600`) for the systemd units
+  in `ops/systemd/`, which load `~/bounty-workspace/.env`, or export variables
+  in your shell for direct CLI use; never commit real values.
+- `prompts/` or `config/prompts/`: optional local prompt overlays; `prompt show`
+  previews composed prompts.
+
+The desktop **Maintenance page** button starts only the local loopback
+maintenance dashboard on `127.0.0.1` with username `maintenance`; it is not
+browser automation. Browser automation is separate: Lightpanda configured by
+the `browser_lp` sandbox profile and the `browser_job` tool, with an on-demand
+Chromium fallback. See [Desktop beta](STANDALONE.md#desktop-beta) for details.
+
+Tracks 1–3 below are for legacy Hermes profile installs (`profiles/`,
+`install.sh`, `sync_profiles.sh`) and keep cron paused and live dispatch off by
+default.
+
 ---
 
 ## Track 1: Ubuntu Linux (Native)
+
+*Legacy Hermes profile install. For the desktop beta or full CLI without Hermes, see [Desktop beta](STANDALONE.md#desktop-beta) above.*
 
 ### Step 1 — Install system prerequisites
 ```bash
@@ -149,6 +209,8 @@ printf 'enabled\n' > ~/bounty-workspace/state/scout_dispatch.enabled
 
 ## Track 2: Windows PowerShell + WSL2 Ubuntu (Recommended on Windows)
 
+*Legacy Hermes profile install. For the desktop beta or full CLI without Hermes, see [Desktop beta](STANDALONE.md#desktop-beta) above.*
+
 This keeps **full Linux Bubblewrap + scope-proxy network isolation** while letting you install and control everything from Windows PowerShell.
 
 ### Step 1 — Install WSL2 Ubuntu (skip if you already have Ubuntu in WSL2)
@@ -239,6 +301,8 @@ Then run `wsl --shutdown` once for it to take effect. *(Note: if Windows itself 
 ---
 
 ## Track 3: Native Windows PowerShell + Native Hermes (No WSL2)
+
+*Legacy Hermes profile install. For the desktop beta or full CLI without Hermes, see [Desktop beta](STANDALONE.md#desktop-beta) above.*
 
 > **Security notice:** Native Windows has **no Linux Bubblewrap (`bwrap`)** and **no Unix-socket scope-proxy mount**. Worker profiles run with `terminal.backend: local` (unsandboxed). Use this track **only** for source-only analysis, offline guard/test checks, and supervised manual sessions — use Track 1 or Track 2 for unattended autonomous hunting.
 

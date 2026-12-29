@@ -17,6 +17,64 @@ from workspace_care import __version__
 from workspace_care.core import diagnostics, history
 
 
+def guide_text():
+    return """CYBERSNIPE SETUP GUIDE
+
+1. CLI FROM THE SAME LAUNCHER
+The desktop launcher also runs the full command-line interface. Pass CLI arguments to the same launcher:
+  ./CyberSnipe --help
+  ./CyberSnipe setup --workspace ~/bounty-workspace
+  ./CyberSnipe doctor --workspace ~/bounty-workspace
+  ./CyberSnipe status --json
+  ./CyberSnipe sync
+  ./CyberSnipe diff
+  ./CyberSnipe tick
+  ./CyberSnipe run
+  ./CyberSnipe board
+  ./CyberSnipe prompt show
+  ./CyberSnipe approve
+  ./CyberSnipe verify
+  ./CyberSnipe notify flush
+On Windows, pass arguments to the CyberSnipe .exe from a console window. The launcher attaches and redirects output when a console is available; started without a console, CLI output has nowhere to appear. Use WSL, Linux or macOS for an interactive terminal, or redirect output to a file or pipe.
+
+2. WORKSPACE SETUP
+Run setup --workspace ~/bounty-workspace to prepare a private workspace. It copies safe example configuration files to:
+  config/pipeline.yaml
+  config/routing.yaml
+  config/platforms.yaml
+  config/harnesses.yaml
+  config/sandboxes.yaml
+It also creates .env.example (variable names only, no secrets) and prompts/. Existing files are never overwritten. Use --dry-run to preview changes and --json for machine-readable output.
+Never put secrets in YAML. Credentials are environment variables named by config fields such as api_key_env. Copy .env.example to a private .env for the systemd units, or export the variables in your shell for direct CLI use.
+
+3. PROVIDERS AND MODELS
+Edit config/routing.yaml. Under providers, each provider sets type, base_url, api_key_env, family and local. Under roles, assign a provider and model to each role, including escalation and second_opinion roles (second_opinion requires at least two provider families).
+Local llama.cpp (local_llama_server) needs no API key. Cloud providers read the environment variable named by api_key_env. Preview composed prompts with:
+  ./CyberSnipe prompt show
+
+4. EXTERNAL CLIs AND HARNESSES
+Edit config/harnesses.yaml. Harnesses include native (the default) and optional hermes, opencode, acp_t3 and generic_cli, configured with command and args. The mcp_server tools include browser_job. External binaries and accounts are operator-supplied and disabled by default; install and enable them explicitly.
+
+5. SANDBOXES AND TOOLS
+Edit config/sandboxes.yaml for sandbox profiles and toolchains. Use bwrap or container isolation for execution. Optional tools such as semgrep, ast-grep, gitleaks, foundry, slither, nuclei, ffuf, katana, httpx and ripgrep are operator-supplied; ./CyberSnipe doctor reports what is missing.
+
+6. AUTONOMY AND SAFE DEFAULTS
+run is the orchestrator loop. tick is a one-shot queue, reconcile and notifications pass. sync and diff refresh and compare scopes. Optional schedules are available as systemd units in ops/systemd/ or legacy Hermes schedules.
+Safe defaults in config/pipeline.yaml:
+  dispatch_enabled: false
+  cron_paused: true
+  allow_active_testing_default: false
+Autonomy is OFF until you explicitly change configuration and review the docs. No live targets or credentials are bundled. Public report submission is never autonomous: it requires independent review and explicit per-report owner approval.
+
+7. BROWSER AND MAINTENANCE PAGE
+The Maintenance page button starts only a local loopback maintenance dashboard (username maintenance, with the password you choose) for health checks and reports. It is not browser automation.
+Browser automation uses the config/sandboxes.yaml profile browser_lp with browser_engine: lightpanda and the config/harnesses.yaml tool browser_job. Install Lightpanda (~/.local/bin/lightpanda or on PATH) or Chromium for visual/parser fallback. Browser runs are scope-enforced and fail closed; browser binaries are external and not bundled.
+
+8. DOCUMENTATION
+See docs/STANDALONE.md, docs/SETUP.md and README.md.
+"""
+
+
 def _load_tk():
     global tk, filedialog, font, messagebox, simpledialog
     if tk is None:
@@ -49,7 +107,7 @@ def measure(workspace):
 
 
 def export(path, runs):
-    content = dict(product="CyberSnipe", version=__version__, mode="temporary demo", runs=runs)
+    content = dict(product="CyberSnipe", version=__version__, mode="local session", runs=runs)
     # Never replace a file, including a link selected in the save dialog.
     with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
         json.dump(content, stream, indent=2)
@@ -90,7 +148,7 @@ class Desktop:
         try:
             self.runs.insert(0, measure(self.workspace))
         except (ValueError, OSError, sqlite3.Error):
-            messagebox.showerror("Session stopped", "The demo workspace changed. Reopen CyberSnipe to start fresh.")
+            messagebox.showerror("Session stopped", "The session workspace changed. Reopen CyberSnipe to start fresh.")
             self.root.destroy()
             return
         del self.runs[100:]
@@ -119,8 +177,10 @@ class Desktop:
         from workspace_care import dashboard
 
         if self.server is None:
-            password = simpledialog.askstring("Open browser dashboard",
+            password = simpledialog.askstring("Open maintenance page",
                 "Choose a session password of 20–256 visible ASCII characters without spaces.\n"
+                "This opens only the local loopback maintenance dashboard for health checks and reports.\n"
+                "It is not browser automation.\n"
                 "In your browser, sign in as maintenance using that password.\n"
                 "Keep the desktop window open while using this local page.",
                 parent=self.root, show="*")
@@ -139,19 +199,28 @@ class Desktop:
         self.note.configure(text=address + "    Username  maintenance")
         webbrowser.open(address)
 
-    def notices(self):
+    def _plain_window(self, title, content):
         window = tk.Toplevel(self.root)
-        window.title("CyberSnipe  ·  Licenses")
+        window.title(title)
         text = tk.Text(window, wrap="word", padx=18, pady=14, width=80, height=28,
                        bg=self.card, fg=self.fg, borderwidth=0, font=(self.family, -13))
         bar = tk.Scrollbar(window, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
-        for path in sorted((ROOT / "notices").glob("*.txt")):
-            text.insert("end", path.stem + "\n\n" + path.read_text(encoding="utf-8", errors="replace") + "\n\n")
+        text.insert("end", content)
         text.configure(state="disabled")
         window.bind("<Escape>", lambda _: window.destroy())
+
+    def notices(self):
+        content = "".join(
+            path.stem + "\n\n" + path.read_text(encoding="utf-8", errors="replace") + "\n\n"
+            for path in sorted((ROOT / "notices").glob("*.txt"))
+        )
+        self._plain_window("CyberSnipe  ·  Licenses", content)
+
+    def guide(self):
+        self._plain_window("CyberSnipe  ·  Setup guide", guide_text())
 
     def label(self, parent, text, size=13, color=None, weight="normal", **kw):
         return tk.Label(parent, text=text, font=(self.family, -size, weight), fg=color or self.fg,
@@ -187,6 +256,7 @@ class Desktop:
         self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
         self.button(top, "Health" if self.cases.visible else "Cases", self.cases.toggle)
+        self.button(top, "Setup guide", self.guide)
         if self.cases.visible:
             self.cases.draw(top)
             return
@@ -198,14 +268,14 @@ class Desktop:
         for y, text, size, color in [
             (29, "LOCAL WORKSPACE   /   OVERVIEW", 11, "#99bfff"),
             (68, "Workspace healthy", 29, "#f3f7ff"),
-            (109, "Temporary session. No accounts or external services.", 14, "#c9d8ef"),
+            (109, "Local health check. Full CLI and Setup guide are included.", 14, "#c9d8ef"),
         ]:
             hero.create_text(27, y, text=text, fill=color, anchor="w", font=(self.family, -size, "bold" if y!=109 else "normal"))
         self.metrics()
         footer = tk.Frame(self.panel, bg=self.page)
         footer.pack(side="bottom", fill="x", padx=22, pady=10)
         self.button(footer, "Licenses", self.notices)
-        self.button(footer, "Browser view", self.browser)
+        self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, "Close to discard this session. Saved reports remain.", 12, self.muted)
         self.note.pack(side="left")
         self.label(footer, "v" + __version__, 12, self.muted).pack(side="right")
@@ -242,7 +312,7 @@ class Desktop:
         tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
         warnings = self.runs[0]["warnings"]
         self.label(card, f"{warnings} configuration notices", 13, self.blue, "bold").pack(anchor="w")
-        self.label(card, "No providers or roles configured.\nExpected in this demo.", 12, self.muted,
+        self.label(card, "No providers or roles configured.\nOpen Setup guide to create workspace config.", 12, self.muted,
                    justify="left").pack(anchor="w", pady=(5,0))
 
     def history(self, body):

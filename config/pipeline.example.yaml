@@ -1,5 +1,13 @@
-# Pipeline runtime, dynamic time tiers, watchdog, and RAM governor settings.
-# Safe by default: dispatch_enabled is false and cron jobs start paused.
+# Pipeline runtime, autonomy/safety controls, dynamic time tiers, watchdog, and RAM governor settings.
+# Copy to workspace config/pipeline.yaml (bounty-hunter setup does this).
+# Safe by default: dispatch_enabled is false, cron_paused is true, and
+# allow_active_testing_default is false. Enabling live dispatch or active testing
+# requires explicit operator review and fresh scope/grants; keep any
+# state/scout_dispatch.enabled marker consistent with dispatch_enabled.
+# Public report submission is never autonomous and requires independent review
+# plus per-report owner approval.
+# `jobs` holds per-job prompt overlays, and budgets/concurrency/notifications are
+# configured below. See docs/ASSURANCE.md and docs/AUTOMATION.md before changes.
 
 pipeline:
   dispatch_enabled: false
@@ -14,6 +22,7 @@ pipeline:
 # Standing per-cron / per-job prompt overlays.
 # Pass `--job <name>` or set `BOUNTY_JOB_NAME=<name>` so every role running under that
 # scheduled job automatically loads its optimization instructions on top of the base contract.
+# Overlay files live under config/prompts/ or the workspace prompts/ directory.
 jobs:
   scout_hourly:
     prompt_files:
@@ -31,6 +40,7 @@ notifications:
   webhook_url_env: BOUNTY_ALERT_WEBHOOK_URL
   webhook_token_env: BOUNTY_ALERT_WEBHOOK_TOKEN
 
+# Evidence-scaled per-case budgets (see README.md and docs/STANDALONE.md).
 budget_tiers:
   tier_0_quick_screen:
     duration_seconds: 420      # 7 min initial screen (5-8m target)
@@ -53,6 +63,7 @@ watchdog:
   transient_backoff_base_seconds: 2.0
   permanent_max_retries: 0
 
+# Concurrency limits and the RAM governor.
 concurrency:
   ram_governor_enabled: true
   min_free_ram_mb_per_worker: 768

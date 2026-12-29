@@ -22,6 +22,7 @@ from typing import Any, Mapping, Optional, Sequence
 from bounty_hunter.browser.engine import find_lightpanda_binary
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
+from bounty_hunter.core.config_io import load_yaml_file
 from bounty_hunter.core.diagnostics import INPUT_ERRORS, dispatch_policy
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import Role, TaskRecord, TaskStatus, utc_now
@@ -29,6 +30,7 @@ from bounty_hunter.core.notifications import NotificationDispatcher, Notificatio
 from bounty_hunter.core.orchestrator import Orchestrator, TaskRunner, read_available_ram_mb
 from bounty_hunter.core.policy import limits
 from bounty_hunter.core.prompts import PromptComposer
+from bounty_hunter.core.settings import default_repo_root
 from bounty_hunter.core.state_machine import StateMachine, recover_dead_workers
 from bounty_hunter.core.store import Store
 from bounty_hunter.core.watchdog import Watchdog
@@ -127,6 +129,265 @@ def _discover_llama_health_url(
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+class _SetupError(Exception):
+    """Expected, user-facing setup failure."""
+
+
+_EXAMPLE_SECTIONS = ("pipeline", "routing", "platforms", "harnesses", "sandboxes")
+
+
+def _setup_workspace(raw_workspace: Optional[str]) -> Path:
+    raw = (raw_workspace or "").strip() or os.environ.get("BOUNTY_WORKSPACE", "").strip() or "~/bounty-workspace"
+    expanded = Path(raw).expanduser()
+    # abspath normalizes without resolving symlinks, so lstat can still see them.
+    return Path(os.path.abspath(str(expanded)))
+
+
+def _setup_dir_state(path: Path, label: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _SetupError(f"cannot inspect {label}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise _SetupError(f"{label} must not be a symlink")
+    if not stat.S_ISDIR(st.st_mode):
+        raise _SetupError(f"{label} must be a directory")
+    return True
+
+
+def _setup_destination_present(path: Path, rel: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _SetupError(f"cannot inspect destination: {rel}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise _SetupError(f"refusing non-regular destination: {rel}")
+    return True
+
+
+def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
+    repo_root = default_repo_root()
+    examples: dict[str, tuple[Path, bytes]] = {}
+    for name in _EXAMPLE_SECTIONS:
+        src = repo_root / "config" / f"{name}.example.yaml"
+        try:
+            st = os.lstat(src)
+        except OSError as exc:
+            raise _SetupError(f"missing example config: {name}.example.yaml") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise _SetupError(f"example config is not a regular file: {name}.example.yaml")
+        try:
+            examples[name] = (src, src.read_bytes())
+        except OSError as exc:
+            raise _SetupError(f"unreadable example config: {name}.example.yaml") from exc
+    return examples
+
+
+def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
+    parsed: dict[str, Mapping[str, Any]] = {}
+    for name in ("pipeline", "routing", "platforms"):
+        src = examples[name][0]
+        try:
+            parsed[name] = load_yaml_file(src)
+        except Exception as exc:  # noqa: BLE001
+            raise _SetupError(f"invalid example config: {name}.example.yaml") from exc
+
+    names: set[str] = set()
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip())
+
+    providers = parsed["routing"].get("providers") or {}
+    if isinstance(providers, Mapping):
+        for pcfg in providers.values():
+            if isinstance(pcfg, Mapping):
+                add(pcfg.get("api_key_env"))
+
+    platforms = parsed["platforms"].get("platforms") or {}
+    if isinstance(platforms, Mapping):
+        for pcfg in platforms.values():
+            if isinstance(pcfg, Mapping):
+                add(pcfg.get("api_token_env"))
+                add(pcfg.get("pat_env"))
+
+    notifications = parsed["pipeline"].get("notifications") or {}
+    if isinstance(notifications, Mapping):
+        add(notifications.get("webhook_url_env"))
+        add(notifications.get("webhook_token_env"))
+    return sorted(names)
+
+
+def _setup_env_template(names: Sequence[str]) -> bytes:
+    lines = [
+        "# CyberSnipe environment variables (template).",
+        "# Copy to .env (on POSIX: cp .env.example .env && chmod 600 .env) for the",
+        "# systemd units, or export these variables in your shell for direct CLI use.",
+        "# Keep real values local only; never commit real credentials or put secrets in YAML.",
+        "# Each line below is intentionally empty.",
+        "",
+    ]
+    lines.extend(f"{name}=" for name in names)
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _setup_create_dir(path: Path, label: str, *, parents: bool = False) -> None:
+    try:
+        if parents:
+            os.makedirs(str(path), mode=0o700, exist_ok=True)
+        else:
+            os.mkdir(str(path), 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise _SetupError(f"cannot create {label}") from exc
+    if not _setup_dir_state(path, label):
+        raise _SetupError(f"cannot create {label}")
+    try:
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        raise _SetupError(f"cannot secure {label} permissions") from exc
+
+
+def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        if _setup_destination_present(path, rel):
+            return False
+        raise _SetupError(f"cannot create destination: {rel}") from None
+    except OSError as exc:
+        raise _SetupError(f"cannot create destination: {rel}") from exc
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+    except OSError as exc:
+        raise _SetupError(f"cannot write destination: {rel}") from exc
+    finally:
+        os.close(fd)
+    return True
+
+
+def _setup_next_steps(ws: Path) -> list[str]:
+    return [
+        "Copy .env.example to .env (chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
+        "Edit config/routing.yaml for providers/models; api_key_env variables are listed in .env.example.",
+        "Edit config/harnesses.yaml for external CLI harnesses.",
+        "Edit config/sandboxes.yaml for sandboxes and the browser_lp profile.",
+        f"Run: ./CyberSnipe doctor --workspace {ws} (or bounty-hunter doctor if installed on PATH).",
+        f"Preview commands: ./CyberSnipe sync, status, board, prompt show (use --workspace {ws}).",
+        "Autonomy stays off until explicitly enabled: dispatch_enabled=false, cron_paused=true, allow_active_testing_default=false.",
+        "Public report submission is never autonomous; independent review and explicit owner approval are required.",
+        "Browser automation is separate from the GUI Maintenance page; Lightpanda/Chromium binaries are external.",
+    ]
+
+
+def _run_setup(args: argparse.Namespace) -> int:
+    dry_run = bool(args.dry_run)
+    ws = _setup_workspace(getattr(args, "workspace", None))
+    try:
+        examples = _setup_read_examples()
+        env_names = _setup_env_names(examples)
+        env_template = _setup_env_template(env_names)
+
+        ws_exists = _setup_dir_state(ws, "workspace")
+        config_dir = ws / "config"
+        prompts_dir = ws / "prompts"
+        config_exists = _setup_dir_state(config_dir, "workspace/config")
+        prompts_exists = _setup_dir_state(prompts_dir, "workspace/prompts")
+
+        planned_files: list[tuple[str, Path, bytes]] = []
+        for name in _EXAMPLE_SECTIONS:
+            rel = f"config/{name}.yaml"
+            planned_files.append((rel, ws / rel, examples[name][1]))
+        planned_files.append((".env.example", ws / ".env.example", env_template))
+
+        skipped: list[str] = []
+        to_create: list[tuple[str, Path, bytes]] = []
+        for rel, dest, data in planned_files:
+            if _setup_destination_present(dest, rel):
+                skipped.append(rel)
+            else:
+                to_create.append((rel, dest, data))
+
+        planned = [rel for rel, _dest, _data in to_create]
+        created: list[str] = []
+
+        if not dry_run:
+            if not ws_exists:
+                _setup_create_dir(ws, "workspace", parents=True)
+            if not config_exists:
+                _setup_create_dir(config_dir, "workspace/config")
+            if not prompts_exists:
+                _setup_create_dir(prompts_dir, "workspace/prompts")
+            for rel, dest, data in to_create:
+                if _setup_write_new(dest, rel, data):
+                    created.append(rel)
+                else:
+                    skipped.append(rel)
+    except _SetupError as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        message = "setup failed: workspace or config files could not be read or written"
+        if args.json:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+        else:
+            print(f"ERROR: {message}", file=sys.stderr)
+        return 1
+
+    safe_defaults = {
+        "dispatch_enabled": False,
+        "cron_paused": True,
+        "allow_active_testing_default": False,
+    }
+    next_steps = _setup_next_steps(ws)
+    payload = {
+        "ok": True,
+        "workspace": str(ws),
+        "dry_run": dry_run,
+        "created": created,
+        "skipped": skipped,
+        "planned": planned,
+        "env_example": ".env.example",
+        "safe_defaults": safe_defaults,
+        "next_steps": next_steps,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Workspace: {ws}")
+        if dry_run:
+            print("Dry run: nothing was created or modified.")
+        print("Created: " + (", ".join(created) if created else "none"))
+        print("Skipped (existing files left unchanged): " + (", ".join(skipped) if skipped else "none"))
+        if dry_run:
+            print("Would create: " + (", ".join(planned) if planned else "none"))
+        print("Existing files are never overwritten; skipped files were left unchanged.")
+        print(
+            "Safe defaults: dispatch_enabled=false, cron_paused=true, "
+            "allow_active_testing_default=false (autonomy stays off until explicitly enabled)."
+        )
+        print("Next steps:")
+        for step in next_steps:
+            print(f"  - {step}")
+    return 0
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
@@ -233,7 +494,10 @@ def _run_doctor(args: argparse.Namespace) -> int:
             {
                 "name": "cli_entrypoint",
                 "status": "warn",
-                "detail": "bounty-hunter not installed on PATH or ~/.local/bin (run `pip install -e .` before enabling systemd)",
+                "detail": (
+                    "bounty-hunter not installed on PATH or ~/.local/bin (use the ./CyberSnipe launcher, "
+                    "or run `pip install -e .` and `bounty-hunter setup` before enabling systemd)"
+                ),
             }
         )
 
@@ -933,6 +1197,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version="bounty-hunter 0.4.2")
     sub = parser.add_subparsers(dest="command")
 
+    p_setup = sub.add_parser(
+        "setup",
+        help="Create a safe workspace with example configs and .env.example (never overwrites existing files)",
+    )
+    p_setup.add_argument("--workspace", help="Workspace root override")
+    p_setup.add_argument("--dry-run", action="store_true")
+    p_setup.add_argument("--json", action="store_true")
+
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")
     p_doc.add_argument("--workspace", help="Workspace root override")
     p_doc.add_argument("--llama-url", help="Optional local llama.cpp /health URL")
@@ -1021,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:
     if cmd is None:
         parser.print_help()
         return 0
+    if cmd == "setup":
+        return _run_setup(args)
     if cmd == "doctor":
         return _run_doctor(args)
     if cmd == "sync":

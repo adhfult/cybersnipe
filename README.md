@@ -16,6 +16,27 @@ submission paths. Live sync, intel and model calls need network access and
 your own credentials, browser binaries, sandboxes and external tools; public
 submission is never autonomous.
 
+**Beta setup at a glance:** The same launcher runs the CLI, for example
+`./CyberSnipe setup --workspace ~/bounty-workspace`, then
+`./CyberSnipe doctor --workspace ~/bounty-workspace`. `setup` copies the safe
+examples into workspace `config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`,
+creates `.env.example` (variable names only) and `prompts/`, and never
+overwrites existing files. Configure model providers and per-role models in
+`config/routing.yaml` (credentials are environment variables named by
+`api_key_env`; never put secrets in YAML), harnesses and external CLIs in
+`config/harnesses.yaml`, sandboxes and the browser engine in
+`config/sandboxes.yaml`, platforms and token env var names in
+`config/platforms.yaml`, and autonomy/safety flags in `config/pipeline.yaml`.
+Autonomy is off by default (`dispatch_enabled: false`, `cron_paused: true`,
+`allow_active_testing_default: false`); live dispatch and active testing
+require explicit review and fresh scope/grants, and public submission is never
+autonomous. The GUI **Maintenance page** button (formerly **Browser view**)
+starts only the local loopback maintenance dashboard; browser automation is a
+separate Lightpanda `browser_job` feature configured by the `browser_lp`
+sandbox profile. The GUI **Setup guide** points to these files. See the
+[desktop beta guide](docs/STANDALONE.md#desktop-beta) and the
+[setup guide](docs/SETUP.md).
+
 **Just want to check a workspace?** The standalone CyberSnipe dashboard shows
 local health, maintenance runs and backup checks. It runs without a model
 account, Hermes or a connection to a bounty platform. Existing installations
@@ -74,7 +95,7 @@ isolation options include Bubblewrap and a scope proxy on a Unix socket.
 - **Layered Per-Job & Per-Model Prompt Overlays (`src/bounty_hunter/core/prompts.py`, `config/prompts/`):**
   - Automatically composes prompts in cache-friendly order: base fail-closed role contract → model-family prompt (`config/prompts/families/<family>.md`, e.g. `deepseek.md`, `llama_cpp.md`) → exact model prompt → per-cron/per-job playbook (`config/prompts/jobs/<job>.md` via `--job` or `BOUNTY_JOB_NAME`) → `$BOUNTY_WORKSPACE/prompts/` local overrides. Preview anytime with `bounty-hunter prompt show`.
 - **Unified CLI (`bounty-hunter`) & Portable Ops (`ops/systemd/`):**
-  - `run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`.
+  - `setup`, `run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`.
   - Exclusive `flock` locking across `sync`/`tick`/`run`, graceful `SIGTERM`/`SIGINT` proxy reaping, durable `0600` `state/alerts.jsonl` + optional HTTPS webhook delivery, and portable systemd user units in `ops/systemd/`, disabled/paused by default.
 
 ---
@@ -100,7 +121,14 @@ python3 -m pip install -e ".[dev]"
 PYTHONPATH=src python3 -m bounty_hunter.cli doctor
 ```
 
-Copy the example configs you want to customize:
+Create a workspace with the safe example configs, `.env.example` and `prompts/`:
+```bash
+PYTHONPATH=src python3 -m bounty_hunter.cli setup --workspace ~/bounty-workspace
+# Or, after an editable install (or in the desktop beta):
+bounty-hunter setup --workspace ~/bounty-workspace
+```
+
+Or copy the example configs manually into an existing workspace:
 ```bash
 cp config/pipeline.example.yaml config/pipeline.yaml
 cp config/routing.example.yaml config/routing.yaml
@@ -157,7 +185,7 @@ A mismatch blocks the CLI and requires review in Safeguards. See the
 | `src/bounty_hunter/sandboxes/` | Standalone `bwrap.py` (`PYTHONSAFEPATH=1`, `/sandbox/helpers:ro`), task profiles (`reviewer_ro` RO/RW split), `WorkspaceManager`, `ContainerSandbox` |
 | `src/bounty_hunter/harnesses/` | `NativeHarness`, `MCPServer`, `HermesHarness`, `OpenCodeHarness`, `ACPHarness`, `GenericCLIHarness` |
 | `src/bounty_hunter/roles/` | All 9 pipeline roles, `PipelineRunner`, and neutral Markdown role prompts (`roles/prompts/`) |
-| `src/bounty_hunter/cli.py` | Unified CLI (`run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`) |
+| `src/bounty_hunter/cli.py` | Unified CLI (`setup`, `run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`) |
 | `adapters/hermes_plugin/` | Thin Hermes `bwrap-sandbox` plugin wrapper delegating to `bounty_hunter.sandboxes.bwrap` |
 | `sandbox_backend/` & `scripts/` | Legacy Hermes compatibility shims and cron/guard utilities |
 | `ops/systemd/` | Portable systemd user units (`%h`, `BOUNTY_WORKSPACE`, safe-by-default) |
