@@ -5,6 +5,8 @@ restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
 The separate wheel contains no agents, platform adapters, model clients,
 writable operational store or operational schema upgrades. It has no runtime
 package dependencies. Use JSON configuration for predictable standalone parsing.
+The full desktop beta below packages the full application; the standalone wheel
+remains maintenance-only.
 
 The project uses the same reviewed source files for both CLIs. The separate
 wheel installs the `workspace_care` Python namespace and `workspace-care`
@@ -13,28 +15,91 @@ command. In the [maintenance instructions](AUTOMATION.md) substitute
 
 ## Desktop beta
 
-The desktop app opens a temporary case workspace. It includes Python,
-SQLite, Tk, fonts and application assets. Your tester needs no terminal,
-Python installation, administrator access, Hermes profile or API key.
-The app shares CyberSnipe’s case store, checklist and review record types.
-The desktop comparison checks user-supplied values locally. It does not
-run research workers, access targets, use model accounts, submit reports
-or open an existing operational workspace.
+The desktop beta is a distributable, full-feature beta. By default it opens a
+local case and health dashboard with three sample cases. It bundles Python,
+SQLite, Tk, fonts, PyYAML and the full CyberSnipe application code. A tester
+needs no terminal, Python installation, administrator access, Hermes profile or
+API key to use the local dashboard and sample workflow.
+
+The launcher behaves as follows:
+
+- No arguments or `--gui` opens the local case/health dashboard (GUI).
+- `--self-test` runs the GUI self-test.
+- Any other arguments run the full `bounty-hunter` CLI, for example
+  `./CyberSnipe --help`, `doctor --json`, `tick --workspace ... --json`,
+  `status --json`, `board`, `approve`, `verify`, `prompt show`,
+  `notify flush`, `run`, `sync` or `diff`.
+
+### Downloads
+
+Required artifacts in `dist/desktop-full/`:
+
+```text
+CyberSnipe-Beta-Windows-x64.exe
+CyberSnipe-Beta-Windows-ARM64.exe
+CyberSnipe-Beta-Mac-Intel.zip
+CyberSnipe-Beta-Mac-Apple-Silicon.zip
+CyberSnipe-Beta-Linux-x64.tar.gz
+SHA256SUMS
+```
 
 | Computer | Download | Start |
 | --- | --- | --- |
-| Windows 10/11, Intel or AMD | `CyberSnipe-Cases-Windows-x64.exe` | Double-click the file |
-| Windows on ARM | `CyberSnipe-Cases-Windows-ARM64.exe` | Double-click the file |
-| macOS 13+, Apple silicon | `CyberSnipe-Cases-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
-| macOS 13+, Intel | `CyberSnipe-Cases-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
-| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Cases-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
+| Windows 10/11, Intel or AMD | `CyberSnipe-Beta-Windows-x64.exe` | Double-click the file |
+| Windows on ARM | `CyberSnipe-Beta-Windows-ARM64.exe` | Double-click the file |
+| macOS 13+, Apple silicon | `CyberSnipe-Beta-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
+| macOS 13+, Intel | `CyberSnipe-Beta-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
+| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Beta-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
 
 Use a private computer with enough free temporary space for the runtime
 (allow 200 MB). Keep the original download separate from personal data.
-Use the checksum from the sender to check the download. These beta builds
-have no trusted publisher signature or Apple notarization. If the system
-blocks the download or launch, stop and report the warning. Leave security
-controls enabled. Some Linux hosts restrict running temporary files.
+Verify the downloads against `SHA256SUMS` with
+`(cd dist/desktop-full && sha256sum -c SHA256SUMS)` or use the checksum from
+the sender. These beta builds have no trusted publisher signature or Apple
+notarization. If the system blocks the download or launch, stop and report the
+warning. Leave security controls enabled. Some Linux hosts restrict running
+temporary files.
+
+### Full beta capabilities
+
+- `bounty-hunter` CLI: `run`, `sync`, `diff`, `tick`, `verify`, `doctor`,
+  `status`, `board`, `approve`, `prompt show` and `notify flush`.
+- Discovery modules: `ast_sweep`, `js_miner`, `exposure_scanner`,
+  `advisory_miner`, `scope_diff_sniper` and `lead_queue`.
+- Intel adapters: `crtsh`, `github_gitlab`, `nvd_epss`, `osv`, `wayback` and
+  `sourcify_defillama`.
+- Platform adapters and submission paths. Public submission remains
+  approval-gated and is never autonomous.
+- Role/LLM pipeline, browser automation, sandboxes, model accounts and harness
+  configuration, and reconnaissance/research workflows.
+- Vendored PyYAML supports YAML configuration and prompt overlays in the
+  isolated runtime. Other optional integrations remain optional or fall back:
+  `httpx`/`urllib` fallback, and optional `litellm`, `websockets` and `ruamel`.
+
+The beta preserves fail-closed behavior and approval-gated submissions. It
+ships no credentials or live targets. The local case and health dashboard and
+the sample workflow remain available by default.
+
+### External requirements and limitations
+
+- Network access for sync, intel feeds and model APIs.
+- API and model credentials supplied through environment variables or
+  configuration.
+- Browser binaries (`Lightpanda` or `Chromium`) and external tools such as
+  `semgrep`, `ast-grep`, `nuclei`, `ffuf`, `gitleaks`, `katana`, `httpx`,
+  `slither`, `foundry` and `ripgrep`.
+- OS sandbox facilities (`bwrap` or containers) for isolated execution.
+- Model accounts for LLM-backed roles.
+
+The beta bundles Python, SQLite, Tk, fonts, PyYAML and application code, but
+not these external tools, credentials, browser binaries or live targets.
+
+**Windows CLI console note:** The Windows launcher is a GUI-subsystem binary
+using `pythonw.exe` with `-H=windowsgui`. For CLI commands and `--self-test` it
+attaches to the parent console when one is available and wires standard input,
+output and error; redirected or piped output also works. If it is started
+without a console, CLI output has nowhere to appear. Use WSL, Linux or macOS
+for an interactive terminal, or redirect output to a file or pipe.
 
 ### Try the case workflow
 
@@ -73,32 +138,36 @@ saved exports separately.
 
 ### Rebuild the five downloads
 
-On a Linux x86-64 build machine use Python 3.12 with Pillow 13.0.0,
-fonttools 4.61.1 and Brotli 1.2.0, rsvg-convert 2.60, GNU tar and zstd.
-Install the version of Go pinned in `standalone/native/runtimes.json`
-and use `go install github.com/tc-hib/go-winres@v0.3.3` for Windows
-resource compilation. Put both tools on PATH. They are build tools only.
+On a Linux x86-64 build machine use host Python 3.12 or 3.13 in a build
+virtual environment with Pillow, fonttools, Brotli, zstd, GNU tar and curl.
+`tools/build_native.py` extracts the Go toolchain pinned in
+`standalone/native/runtimes.json`; no host Go installation is required.
+`rsvg-convert` and `go-winres` are optional: scene art falls back to PIL when
+`rsvg-convert` is unavailable, and Windows resource compilation is skipped
+when `go-winres` is unavailable. These are build tools only.
 
 ```sh
-python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop
-(cd dist/desktop && sha256sum -c SHA256SUMS)
+python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop-full
+(cd dist/desktop-full && sha256sum -c SHA256SUMS)
 ```
 
 Choose a cache outside the checkout for shared builds. Omit `--fetch` for
 offline rebuilds from populated archives. A digest mismatch fails the build.
 Use a fresh output folder and optionally select targets with `--target`
 (`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
-sources from the release manifest and uses separate allowlists for maintenance
-and the local case data layer.
+sources from the release manifest. The output directory must contain the five
+`CyberSnipe-Beta-*` artifacts and `SHA256SUMS`.
 The launcher checks the embedded payload digest before extracting it to a
-fresh temporary directory and starting the isolated GUI interpreter.
+fresh temporary directory and starting the isolated interpreter.
 Bundled licenses are available through **Licenses**.
 
-On each target desktop, exercise launch, case creation, review, reopening,
-repeat checks, both themes, export,
-browser login and normal shutdown. Running the executable with `--self-test`
-exercises batch comparison, review, draft generation, the health GUI and a
-temporary diagnostic export, then exits with a status code.
+On each target desktop, exercise launch, the case and health dashboard, case
+creation, review, reopening, repeat checks, both themes, export, browser login
+and normal shutdown. Also exercise the packaged CLI (`--help`, `doctor --json`,
+`status --json`) where a console is available; on Windows see the CLI console
+note above. Running the executable with `--self-test` exercises the GUI
+self-test, including batch comparison, review, draft generation, the health
+GUI and a temporary diagnostic export, then exits with a status code.
 Cross-compilation and checksums alone cannot verify native launch,
 platform permission prompts or publisher trust.
 

@@ -7,15 +7,29 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 import sys
-import tkinter as tk
-from tkinter import filedialog, font, messagebox, simpledialog
+
+tk = filedialog = font = messagebox = simpledialog = None
 
 ROOT = Path(__file__).resolve().parent
-if __name__ == "__main__":
-    sys.path.insert(0, str(ROOT))
+sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
 
 from workspace_care import __version__
 from workspace_care.core import diagnostics, history
+
+
+def _load_tk():
+    global tk, filedialog, font, messagebox, simpledialog
+    if tk is None:
+        import tkinter as tk_module
+        from tkinter import filedialog as filedialog_module, font as font_module
+        from tkinter import messagebox as messagebox_module, simpledialog as simpledialog_module
+
+        tk = tk_module
+        filedialog = filedialog_module
+        font = font_module
+        messagebox = messagebox_module
+        simpledialog = simpledialog_module
+    return tk
 
 
 def measure(workspace):
@@ -43,6 +57,7 @@ def export(path, runs):
 
 class Desktop:
     def __init__(self, root, workspace):
+        _load_tk()
         from case_view import Cases
         self.root = root
         self.workspace = workspace
@@ -252,6 +267,17 @@ class Desktop:
 def main():
     if not sys.flags.isolated or not sys.flags.no_site:
         raise RuntimeError("Use the desktop launcher")
+    packaged_parts = [str(path) for path in (ROOT / "vendor", ROOT / "src", ROOT)]
+    existing_parts = [part for part in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                      if part and part not in packaged_parts]
+    os.environ["PYTHONPATH"] = os.pathsep.join(packaged_parts + existing_parts)
+    args = sys.argv[1:]
+    if args not in ([], ["--gui"], ["--self-test"]):
+        if not os.environ.get("BOUNTY_WORKSPACE"):
+            os.environ["BOUNTY_WORKSPACE"] = os.getcwd()
+        from bounty_hunter.cli import main as cli_main
+        raise SystemExit(cli_main(args))
+    _load_tk()
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -260,7 +286,7 @@ def main():
     root = tk.Tk(className="CyberSnipe")
     app = Desktop(root, workspace)
     try:
-        if sys.argv[1:] == ["--self-test"]:
+        if args == ["--self-test"]:
             root.update()
             app.cases.run_pending()
             book = app.cases.book
