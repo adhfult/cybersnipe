@@ -83,10 +83,8 @@ Search:
 
 ### Q6: Can you prove impact beyond "technically possible"?
 
-- XSS → show actual cookie theft or session hijack, not just `alert(1)` or `alert(document.domain)`
-- SSRF → hit an internal endpoint that returns data, not just DNS ping
-- SQLi → show actual data exfil from a real table, not just error message
-- IDOR → show actual other-user's data in response, not just a 200 status code
+Use synthetic data and approved test accounts only. Stop if a check would expose another person's
+records, credentials or session. Record the limitation and leave the impact unverified.
 
 **If you can only show "technically possible" → DOWNGRADE severity, not kill.**
 
@@ -163,7 +161,7 @@ Run in sequence. ALL 4 must PASS.
 ```
 [ ] Can answer: "What can attacker DO that they couldn't before?"
 [ ] Answer is more than "see non-sensitive data" (unless program pays for info disclosure)
-[ ] Real victim: another user's data, company's data, financial loss
+[ ] Impact demonstrated with an authorized synthetic fixture
 [ ] Not relying on victim doing something unlikely
 ```
 
@@ -378,7 +376,6 @@ The 7Q gate is the single highest-ROI artifact in this skill. Phase 2D's hardene
 3. **Server policy mistaken for state oracle** — `download.aspx?file=foo.config` always returns "blocked" regardless of whether the file exists. Q6 (impact beyond technically possible) kills it: there's no oracle, just a deny-list.
 4. **200 OK without leak** — status code differs from baseline 403; body is byte-identical. Body-Diff Rule + Q6 kill it.
 
-Without the 7Q gate, expect 10-20% submission validity loss across an engagement. With it, retraction rates trend to single digits.
 
 ### Pre-Severity Gate before reporting Critical
 

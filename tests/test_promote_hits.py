@@ -47,15 +47,16 @@ class ProgramLookupTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def _env(self, tmp, hits, programs, promoted=None):
+    def setUp(self):
+        self.enterContext(mock.patch.object(ph, 'next_executor', return_value=ph.EXECUTORS[0]))
+
+    def _env(self, tmp, hits, promoted=None):
         hitsp = Path(tmp) / 'hits.json'
         hitsp.write_text(json.dumps({'results': [{'repo': 'acme/api', 'hits': len(hits), 'top': hits}]}))
-        pp = Path(tmp) / 'sp.json'
-        pp.write_text(json.dumps({'programs': programs}))
         pro = Path(tmp) / 'promoted.json'
         if promoted:
             pro.write_text(json.dumps(promoted))
-        return hitsp, pp, pro
+        return hitsp, pro
 
     def test_one_card_per_pass_and_dedupe_persisted(self):
         calls = []
@@ -65,13 +66,16 @@ class RunTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps({'id': 't_new'}), '')
 
         with tempfile.TemporaryDirectory() as tmp:
-            hitsp, pp, pro = self._env(tmp, [hit(score=9), hit(score=9, line=43)], [{'handle': 'acme', 'repos': ['acme/api']}])
+            hitsp, pro = self._env(tmp, [hit(score=9), hit(score=9, line=43)])
             with mock.patch.object(ph, 'repo_program', lambda repo, *a: 'acme'):
                 made = ph.run(floor=8, cap=1, runner=runner, hits_path=hitsp, promoted_path=pro)
                 self.assertEqual(len(made), 1)
                 made2 = ph.run(floor=8, cap=1, runner=runner, hits_path=hitsp, promoted_path=pro)
             self.assertEqual(len(made2), 1)          # next pass promotes the other line, one per pass
-            self.assertIn('t_new', pro.read_text())  # state persisted the promoted key
+            self.assertEqual([made[0]['hit']['line'], made2[0]['hit']['line']], [42, 43])
+            keys = json.loads(pro.read_text())['keys']
+            self.assertEqual(set(keys), {'acme/api:src/authz/acl.py:42', 'acme/api:src/authz/acl.py:43'})
+            self.assertEqual({v['card'] for v in keys.values()}, {'t_new'})
             self.assertTrue(any('--skill' in c and 'sdlc-review' in c for c in calls))
 
     def test_same_line_is_never_promoted_twice(self):
@@ -83,7 +87,7 @@ class RunTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             key = 'acme/api:src/authz/acl.py:42'
-            hitsp, pp, pro = self._env(tmp, [hit()], [{'handle': 'acme', 'repos': ['acme/api']}],
+            hitsp, pro = self._env(tmp, [hit()],
                                        promoted={'keys': {key: {'card': 't_old'}}})
             with mock.patch.object(ph, 'repo_program', lambda repo, *a: 'acme'):
                 made = ph.run(floor=8, cap=1, runner=runner, hits_path=hitsp, promoted_path=pro)
@@ -98,24 +102,24 @@ class RunTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, '{}', '')
 
         with tempfile.TemporaryDirectory() as tmp:
-            hitsp, pp, pro = self._env(tmp, [hit()], [{'handle': 'other', 'repos': ['x/y']}])
+            hitsp, pro = self._env(tmp, [hit()])
             with mock.patch.object(ph, 'repo_program', lambda repo, *a: ''):
                 made = ph.run(floor=8, cap=1, runner=runner, hits_path=hitsp, promoted_path=pro)
             self.assertEqual(made, [])
             self.assertEqual(calls, [])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ExecutorRotationTests(unittest.TestCase):
     def test_executors_default_to_deepseek_and_persist(self):
-        import tempfile as _tf
-        from pathlib import Path as _P
-        with _tf.TemporaryDirectory() as tmp:
-            st = _P(tmp) / 'r.json'
+        with tempfile.TemporaryDirectory() as tmp:
+            st = Path(tmp) / 'r.json'
             a = ph.next_executor(st)
+            self.assertEqual(json.loads(st.read_text())['turn'], 1)
             b = ph.next_executor(st)
+            self.assertEqual(json.loads(st.read_text())['turn'], 2)
         self.assertEqual(a, ('deepseek-v4.1-flash', 'opencode-go'))
         self.assertEqual(b, ('deepseek-v4.1-flash', 'opencode-go'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-import re
 import resource
 import shutil
 import signal
@@ -56,7 +54,6 @@ CHROMIUM_MINIMAL_FLAGS: tuple[str, ...] = (
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-_DEVTOOLS_WS_RE = re.compile(r"DevTools listening on (ws://127\.0\.0\.1:\d+/[^\s]+)")
 
 
 def validate_loopback_proxy_url(proxy_url: Optional[str]) -> Optional[str]:

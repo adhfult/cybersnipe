@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -394,7 +393,6 @@ class SDKModuleTests(unittest.TestCase):
                 self.assertFalse(real_res.used_fallback)
                 self.assertGreaterEqual(len(real_res.findings), 2)
 
-            # Mocked semgrep & slither parse JSON findings and pass --metrics=off
             seen_sg_cmds = []
 
             def sg_runner(cmd, **kw):
@@ -1074,7 +1072,6 @@ class DiscoveryLaneTests(unittest.TestCase):
         import threading
         import urllib.request
         from bounty_hunter.discovery.exposure_scanner import ExposureScanner
-        from bounty_hunter.intel._http import default_fetch
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
@@ -1152,7 +1149,6 @@ class DiscoveryLaneTests(unittest.TestCase):
             # Also verify _proxied_fetcher does NOT follow 302 redirects
             proxied = ExposureScanner._proxied_fetcher("http://127.0.0.1:18080")
             self.assertTrue(callable(proxied))
-            _unused = default_fetch
         finally:
             srv.shutdown()
             srv.server_close()

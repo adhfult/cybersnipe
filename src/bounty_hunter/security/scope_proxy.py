@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import socket
 import socketserver
 import ssl
@@ -93,10 +92,6 @@ def _read_head_and_leftover(sock: socket.socket) -> tuple[bytes, bytes]:
     return head + sep, leftover
 
 
-def _read_head(sock: socket.socket) -> bytes:
-    """Return strictly the request head bytes up to and including ``\\r\\n\\r\\n``."""
-    head, _ = _read_head_and_leftover(sock)
-    return head
 
 
 def _validate_framing_headers(head: bytes, method: str) -> None:
@@ -264,8 +259,6 @@ class ScopeProxy:
                     raise ProxyDenied(
                         f"CONNECT is not permitted when {origin} has excluded_paths"
                     )
-        except ProxyDenied:
-            raise
         except (ValueError, TypeError) as exc:
             raise ProxyDenied(str(exc)) from exc
         return norm_host

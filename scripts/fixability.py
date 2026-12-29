@@ -27,7 +27,6 @@ _GENERATED_FILE = re.compile(
     r"(\.min\.js|\.bundle\.js|\.chunk\.js|\.map|\.pb\.go|_pb2\.py|\.generated\.\w+|"
     r"\.g\.dart|\.designer\.cs)$", re.I)
 
-# Languages we can build and test inside the sandbox with the toolchain we ship.
 _BUILDABLE = {
     ".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node", ".ts": "node",
     ".go": "go", ".rb": "ruby", ".php": "php", ".java": "java", ".kt": "kotlin",
@@ -92,8 +91,6 @@ def assess_fixability(paths: Iterable[str]) -> dict[str, Any]:
     score = source_ratio
     if not buildable:
         score *= 0.25
-    if not fixable:
-        score = 0.0
 
     return {
         'score': round(score, 3),
@@ -131,7 +128,6 @@ def main(argv=None):
     parser.add_argument('--ref', help='pinned ref (required with --repo)')
     args = parser.parse_args(argv)
 
-    paths = []
     if args.list:
         try:
             with open(args.list, encoding='utf-8') as fh:

@@ -4,7 +4,6 @@ The two failure modes this guards: a duplicate query that silently drops the pro
 turned "no such report" into two unrelated hits) and an eligibility answer that treats a wildcard or
 the SLSA supply-chain row as covering application logic.
 """
-import json
 import sys
 import tempfile
 import unittest
@@ -34,7 +33,6 @@ class EligibilityTests(unittest.TestCase):
     def test_wildcard_does_not_cover_source(self):
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(h1, 'CACHE', Path(tmp)), \
-             mock.patch.object(h1, '_cache_path', lambda h: Path(tmp) / 'c.json'), \
              self._with(ROWS_SLSA):
             ok, why = h1.eligibility('x', hint='connectors', app_logic=True)
             self.assertFalse(ok)
@@ -45,7 +43,6 @@ class EligibilityTests(unittest.TestCase):
                              'eligible_for_bounty': True}]
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(h1, 'CACHE', Path(tmp)), \
-             mock.patch.object(h1, '_cache_path', lambda h: Path(tmp) / 'c.json'), \
              self._with(rows):
             ok, why = h1.eligibility('x', hint='connectors')
             self.assertTrue(ok)
@@ -54,7 +51,6 @@ class EligibilityTests(unittest.TestCase):
     def test_no_eligible_rows(self):
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(h1, 'CACHE', Path(tmp)), \
-             mock.patch.object(h1, '_cache_path', lambda h: Path(tmp) / 'c.json'), \
              self._with([{'asset_type': 'OTHER', 'asset_identifier': 'Other', 'eligible_for_bounty': False}]):
             ok, why = h1.eligibility('x', hint='anything')
             self.assertFalse(ok)
@@ -63,7 +59,6 @@ class EligibilityTests(unittest.TestCase):
     def test_no_bounties_offered(self):
         with tempfile.TemporaryDirectory() as tmp, \
              mock.patch.object(h1, 'CACHE', Path(tmp)), \
-             mock.patch.object(h1, '_cache_path', lambda h: Path(tmp) / 'c.json'), \
              self._with(ROWS_SLSA, offers=False):
             ok, why = h1.eligibility('x')
             self.assertFalse(ok)

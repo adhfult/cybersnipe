@@ -139,7 +139,6 @@ def rotate(repos: list[str], max_repos: int = MAX_REPOS_PER_RUN,
     repos = [r for r in (repos or []) if r]
     if len(repos) <= max_repos:
         return repos
-    start = 0
     try:
         start = int(json.loads(Path(state_path).read_text(encoding='utf-8')).get('offset') or 0)
     except (OSError, ValueError, AttributeError, TypeError):
@@ -159,7 +158,6 @@ def queue_candidates(repos: list[str], days: int = 14, limit: int = 5,
                      fetcher=fetch, now=None, queue_path: Path = QUEUE,
                      max_repos: int = MAX_REPOS_PER_RUN) -> list[dict]:
     """Mine every repo, merge with the unconsumed tail of the queue, keep ``limit`` newest."""
-    existing = []
     try:
         data = json.loads(Path(queue_path).read_text(encoding='utf-8'))
         existing = [c for c in (data.get('candidates') or []) if not c.get('consumed')]

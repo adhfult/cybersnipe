@@ -5,9 +5,11 @@ from __future__ import annotations
 import abc
 import asyncio
 import inspect
+import json
 import re
 import subprocess
 import time
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -327,3 +329,92 @@ async def wait_process_bounded(
 ) -> int:
     """Wait for ``proc`` exit without blocking the event loop."""
     return await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=max(0.05, float(timeout_seconds)))
+
+
+def write_private_config(directory: Path, prefix: str, payload: Mapping[str, Any]) -> Path:
+    """Allocate a separate private config per invocation, including concurrent retries."""
+    directory.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                prefix=prefix, suffix=".json", delete=False)
+    path = Path(stream.name)
+    try:
+        with stream:
+            json.dump(payload, stream, indent=2)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+async def collect_cli_output(
+    proc: subprocess.Popen[str], req: WorkerRequest, bridge: HarnessTelemetryBridge,
+    *, command: str, timeout_message: str,
+) -> WorkerOutcome:
+    """Observe every event while retaining only the final summary line."""
+    last_line = ""
+    turns = 0
+    eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
+    try:
+        if proc.stdout is not None:
+            async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
+                line = raw.strip()
+                if not line:
+                    continue
+                last_line = line
+                turns += 1
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    obj = None
+                if isinstance(obj, Mapping) and obj.get("tool"):
+                    wd_ev = await bridge.observe_action(
+                        str(obj["tool"]),
+                        obj.get("args") or {},
+                        str(obj.get("output") or "")[:160],
+                        has_progress=bool(obj.get("has_progress", False)),
+                        turn=turns,
+                    )
+                    if wd_ev.action == WatchdogAction.KILL_BRANCH:
+                        terminate_process(proc)
+                        return WorkerOutcome(
+                            status="killed_by_watchdog",
+                            summary=wd_ev.reason,
+                            final_tier=bridge.budget.tier,
+                            turns_used=turns,
+                            watchdog_events=list(bridge.watchdog_events),
+                            error=wd_ev.reason,
+                        )
+                else:
+                    await bridge.emit(
+                        HarnessEvent(
+                            kind="llm_response",
+                            task_id=req.task_id,
+                            branch_id=req.branch_id,
+                            turn=turns,
+                            message=line[:500],
+                        )
+                    )
+        rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
+    except (asyncio.TimeoutError, subprocess.TimeoutExpired):
+        terminate_process(proc)
+        return WorkerOutcome(
+            status="killed_by_watchdog",
+            summary=timeout_message,
+            final_tier=bridge.budget.tier,
+            turns_used=turns,
+            watchdog_events=list(bridge.watchdog_events),
+            error="timeout",
+        )
+    except BaseException:
+        terminate_process(proc)
+        raise
+
+    summary = last_line or f"{command} exited with code {rc}"
+    return WorkerOutcome(
+        status="completed" if rc == 0 else "error",
+        summary=summary,
+        final_tier=bridge.budget.tier,
+        turns_used=turns,
+        watchdog_events=list(bridge.watchdog_events),
+        error=None if rc == 0 else summary,
+    )

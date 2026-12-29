@@ -269,6 +269,10 @@ the separate audit-processing results.
 From the same host and interpreter, retain the JSON from
 `PYTHONPATH=src python -m tools.bench_offline --enforce` in a private results
 directory. Pass that file to a later run with `--baseline previous.json`.
+For startup investigations, add `--startup-runs 200` to both runs. The
+default 21 launches put p95 at the second slowest observation. With 200
+launches, p95 is the 190th fastest. Time the entire process because the
+status report's own elapsed time excludes imports and argument parsing.
 The comparison flags p95 increases above both 25 percent and 5 ms for review.
 Repeat flagged runs on an idle host before diagnosing a regression. Only the
 fixed budgets affect exit status. Host load and storage can distort tails.

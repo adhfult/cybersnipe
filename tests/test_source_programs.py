@@ -70,7 +70,7 @@ class SweepTests(unittest.TestCase):
     def test_ranking_prefers_severity_then_repo_count(self):
         crit_many = {'handle': 'x', 'source_rows': [dict(SRC)], 'repos': ['a/b', 'a/c']}
         crit_one = {'handle': 'y', 'source_rows': [dict(SRC)], 'repos': ['a/d']}
-        low = {'handle': 'z', 'source_rows': [dict(SRC, max_severity='low')], 'repos': ['a/e']}
+        low = {'handle': 'z', 'source_rows': [dict(SRC, max_severity='low')], 'repos': ['a/e', 'a/f', 'a/g']}
         ranked = sorted([low, crit_one, crit_many], key=sp.score, reverse=True)
         self.assertEqual([p['handle'] for p in ranked], ['x', 'y', 'z'])
 
@@ -80,19 +80,15 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(data['repos'], ['gitlab-org/gitlab'])
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class PageBudgetTests(unittest.TestCase):
     def test_pages_counts_requests_not_programs(self):
         calls = []
 
         def gql(query):
             calls.append(query)
-            return page([node(f'h{len(calls)}', [SRC])], more=True, cursor=f'c{len(calls)}')
+            return page([node(f'h{len(calls)}-{i}', [SRC]) for i in range(2)], more=True, cursor=f'c{len(calls)}')
 
-        sp.sweep(pages=3, page_size=100, gql=gql)
+        self.assertEqual(len(sp.sweep(pages=3, page_size=100, gql=gql)), 6)
         self.assertEqual(len(calls), 3)   # three pages, not three programs
 
 
@@ -101,3 +97,7 @@ class ArchivedRowTests(unittest.TestCase):
         archived = dict(SRC, archived_at='2023-07-04T22:46:34.148Z')
         self.assertEqual(sp.eligible_source([archived]), [])
         self.assertEqual(sp.eligible_source([dict(SRC, archived_at=None)]), [dict(SRC, archived_at=None)])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -11,8 +11,6 @@ from bounty_hunter.core.models import BudgetTier, Hypothesis, StrategyBranch, ut
 
 _SETTLED_PREFIXES = (
     "rejected",
-    "confirmed",
-    "finding",
     "not a vulnerability",
     "falsified",
     "false",
@@ -22,13 +20,9 @@ _SETTLED_PREFIXES = (
     "not exploitable",
     "unreproducible",
     "real",
-    "not submittable",
     "not security",
-    "not payable",
-    "informational",
     "by design",
     "intended",
-    "wontfix",
     "won't fix",
     "duplicate",
 )
@@ -49,7 +43,7 @@ def _map_status(outcome: str) -> str:
         return "half_finding"
     if low.startswith(("note", "clue", "recon note", "informational")):
         return "note"
-    if low.startswith(("won't pursue", "wontfix", "not payable", "not submittable")):
+    if low.startswith(("won_t_pursue", "won't pursue", "wontfix", "not payable", "not submittable")):
         return "won_t_pursue"
     if low.startswith("blocked"):
         return "blocked"
@@ -153,7 +147,6 @@ class HypothesisChecklist:
             }
         )
 
-        target: Optional[Hypothesis] = None
         if next_hypothesis_id is not None:
             target = self.get_hypothesis(next_hypothesis_id)
         else:
@@ -309,7 +302,7 @@ class HypothesisChecklist:
             hid = m_row.group("id")
             statement = cells[0]
             approach = cells[1] if len(cells) > 1 else ""
-            outcome_raw = cells[2] if len(cells) > 2 else (cells[-1] if cells else "untested")
+            outcome_raw = cells[2] if len(cells) > 2 else (cells[-1])
             evidence = [cells[3]] if len(cells) > 3 and cells[3] not in ("", "-") else []
             hyps.append(
                 Hypothesis(

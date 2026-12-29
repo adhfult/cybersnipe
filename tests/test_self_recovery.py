@@ -25,7 +25,7 @@ def completed(payload, returncode=0):
 
 def blocked_card(card_id='t_x', age_s=7200, error=None, recurrences=0, assignee=None,
                  started_s=None):
-    card = {'id': card_id, 'status': 'blocked', 'created_at': time.time() - age_s,
+    card = {'id': card_id, 'status': 'blocked', 'created_at': time.time() - age_s, 'blocked_at': time.time() - age_s,
             'last_failure_error': error, 'block_recurrences': recurrences}
     if assignee is not None:
         card['assignee'] = assignee
@@ -44,7 +44,8 @@ class ReapStaleBlocksTests(unittest.TestCase):
                 return completed('', returncode=unblock_rc)
             return completed(cards)
 
-        with mock.patch.object(tick, '_block_kinds', return_value=kinds or {}), \
+        with mock.patch.object(tick, '_block_kinds', return_value=kinds if kinds is not None else {
+                c['id']: '' if c['last_failure_error'] else 'initial_status' for c in cards}), \
              mock.patch.object(tick, '_completions_by_assignee',
                                return_value=completions or {}), \
              mock.patch.object(tick, '_live_profiles', return_value=live or set()), \
@@ -62,6 +63,14 @@ class ReapStaleBlocksTests(unittest.TestCase):
         freed, calls = self._run([blocked_card(error='worker crashed')])
         self.assertEqual(freed, [])
         self.assertFalse(any('unblock' in c for c in calls))
+
+    def test_creation_age_never_overrides_an_unknown_or_recent_hold(self):
+        for value in (None, time.time(), 'nan', '-inf'):
+            card = blocked_card()
+            card['blocked_at'] = value
+            self.assertEqual(self._run([card])[0], [])
+        for kinds in ({}, {'t_x': ''}, {'t_x': 'owner_hold'}):
+            self.assertEqual(self._run([blocked_card()], kinds=kinds)[0], [])
 
     def test_keeps_a_recent_block(self):
         freed, _ = self._run([blocked_card(age_s=60)])
@@ -177,13 +186,8 @@ class PublishLatestScopeTests(unittest.TestCase):
         self.assertIsNone(tick.publish_latest_research_scope(runner=runner))
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class GrantCheckTests(unittest.TestCase):
     def test_the_scout_is_told_to_check_the_grant_first(self):
-        import bounty_scout_tick as tick
         self.assertIn('GRANT CHECK', tick.BODY)
         self.assertIn('has_grant', tick.BODY)
         self.assertIn('do NOT create a research card', tick.BODY)
@@ -191,7 +195,6 @@ class GrantCheckTests(unittest.TestCase):
     def test_grantless_live_selection_is_parked(self):
         import json as _j, tempfile
         from pathlib import Path as _P
-        import bounty_scout_tick as tick
         with tempfile.TemporaryDirectory() as tmp:
             case = _P(tmp) / 'cases' / 'scout-2026-11-21T00'
             case.mkdir(parents=True)
@@ -207,7 +210,6 @@ class GrantCheckTests(unittest.TestCase):
     def test_a_granted_program_is_not_parked(self):
         import json as _j, tempfile
         from pathlib import Path as _P
-        import bounty_scout_tick as tick
         with tempfile.TemporaryDirectory() as tmp:
             case = _P(tmp) / 'cases' / 'scout-x'
             case.mkdir(parents=True)
@@ -216,3 +218,7 @@ class GrantCheckTests(unittest.TestCase):
                 'research_case': 'research-x'}))
             with mock.patch('active_testing_grant.has_grant', return_value=True):
                 self.assertEqual(tick.record_grantless_selections(workspace=_P(tmp)), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

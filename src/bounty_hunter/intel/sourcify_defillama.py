@@ -159,5 +159,4 @@ class SourcifyDefiLlamaClient:
             for p in all_protocols
             if p.slug in wanted or p.name.lower() in wanted
         ]
-        matched.sort(key=lambda p: p.tvl_usd, reverse=True)
         return matched

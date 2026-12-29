@@ -159,7 +159,6 @@ class YesWeHackAdapter(PlatformAdapter):
                 platform=self.platform_id,
                 handle=clean_handle,
                 program_url=f"https://yeswehack.com/programs/{clean_handle}",
-                policy_url=f"https://yeswehack.com/programs/{clean_handle}",
                 reason="YesWeHack REST API unavailable and no verified Layer-3 observation",
                 assets=mirror_assets,
                 accepted_payout_currencies=self.accepted_payout_currencies,
@@ -253,7 +252,4 @@ class YesWeHackAdapter(PlatformAdapter):
             severity_levels=("low", "medium", "high", "critical"),
             required_fields=("title", "asset", "severity", "cwe", "cvss_vector", "summary", "impact", "reproduction_steps"),
             optional_fields=("patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

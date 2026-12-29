@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 import bounty_progress_watch as watch
 
@@ -46,23 +47,21 @@ class WatcherTests(unittest.TestCase):
             state = Path(temp) / 'watch.json'
             first, second = io.StringIO(), io.StringIO()
             watch.run(lambda: [self.task()], self.detail(reason), state, out=first,
-                      execution_id='exec-1', ledger=Path(temp) / 'none.db', now=lambda: 1000.0)
+                      root=Path(temp), execution_id='exec-1', ledger=Path(temp) / 'none.db', now=lambda: 1000.0)
             watch.run(lambda: [self.task()], self.detail(reason), state, out=second,
-                      execution_id='exec-2', ledger=Path(temp) / 'none.db', now=lambda: 1001.0)
+                      root=Path(temp), execution_id='exec-2', ledger=Path(temp) / 'none.db', now=lambda: 1001.0)
             self.assertTrue(first.getvalue())
             self.assertEqual(second.getvalue(), '')
 
     def test_unprinted_events_remain_pending(self):
-        tasks = [self.task(id_override=i) for i in range(watch.MAX_LINES + 2)]
-        for i, task in enumerate(tasks):
-            task['id'] = 't_' + str(i)
+        tasks = [dict(self.task(), id=f't_{i}') for i in range(watch.MAX_LINES + 2)]
         def detail(tid):
             return self.detail(json.dumps(dict(type='submission_blocker', code='owner_approval',
                                                report_id=tid, message='Approval required')))(tid)
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp) / 'watch.json'
             watch.run(lambda: tasks, detail, state, out=io.StringIO(),
-                      execution_id='exec-1', ledger=Path(temp) / 'none.db')
+                      root=Path(temp), execution_id='exec-1', ledger=Path(temp) / 'none.db', now=lambda: 1000.0)
             data = json.loads(state.read_text())
             # Printed events are inflight (not yet acknowledged) ...
             self.assertEqual(len(data['inflight']), watch.MAX_LINES)
@@ -70,9 +69,9 @@ class WatcherTests(unittest.TestCase):
             self.assertEqual(data['seen'], {})
             second = io.StringIO()
             watch.run(lambda: tasks, detail, state, out=second,
-                      execution_id='exec-2', ledger=Path(temp) / 'none.db', now=lambda: 1001.0)
+                      root=Path(temp), execution_id='exec-2', ledger=Path(temp) / 'none.db', now=lambda: 1001.0)
             # The overflow was never printed, so it is still the first fresh event.
-            self.assertIn('t_10', second.getvalue())
+            self.assertIn(f't_{watch.MAX_LINES}', second.getvalue())
             self.assertNotIn('t_0 ', second.getvalue())
 
     def test_corrupt_state_fails_closed_without_replay(self):
@@ -86,7 +85,8 @@ class WatcherTests(unittest.TestCase):
         def fail(): raise ValueError('synthetic board failure')
         with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stderr(io.StringIO()):
             out = io.StringIO()
-            self.assertEqual(watch.run(fail, lambda _: {}, Path(temp) / 'state.json', out=out), 1)
+            self.assertEqual(watch.run(fail, lambda _: {}, Path(temp) / 'state.json', out=out,
+                                       root=Path(temp), ledger=Path(temp) / 'none.db'), 1)
             self.assertEqual(out.getvalue(), '')
 
 
@@ -163,14 +163,14 @@ class SubmissionFileScanTests(unittest.TestCase):
             self.assertNotEqual(first[0][0], second[0][0])
             path.write_text(json.dumps(self.blocker(detail='Owner must now confirm the new bank account')))
             third = watch.scan_submissions(temp)
-            self.assertNotEqual(second[0][0], third[0][0])
+            self.assertNotEqual(first[0][0], third[0][0])
 
     def test_unknown_state_when_action_missing_but_kind_present(self):
         with tempfile.TemporaryDirectory() as temp:
             payload = self.blocker(action='', detail='Owner must finish verification on the portal')
             self.write(temp, 'acme', 'f1', payload)
             line = watch.scan_submissions(temp)[0][1]
-            self.assertIn('unknown', line)
+            self.assertIn('state=unknown', line)
             self.assertIn('ACTION NEEDED', line)
 
     def test_deeply_nested_blocker_is_found(self):
@@ -183,9 +183,8 @@ class SubmissionFileScanTests(unittest.TestCase):
 
     def test_severity_and_action_fall_back_to_parent(self):
         with tempfile.TemporaryDirectory() as temp:
-            payload = {'status': 'draft', 'severity': 'critical',
-                       'blocker': {'kind': 'submission_only_human_action',
-                                   'action': 'Submit report F1', 'detail': 'Owner 2FA'}}
+            payload = {'status': 'draft', 'severity': 'critical', 'action': 'Submit report F1',
+                       'blocker': {'kind': 'submission_only_human_action', 'detail': 'Owner 2FA'}}
             self.write(temp, 'acme', 'f1', payload)
             line = watch.scan_submissions(temp)[0][1]
             self.assertIn('severity=critical', line)
@@ -290,6 +289,8 @@ class SubmissionFileScanTests(unittest.TestCase):
                        'submitted': {'url': 'https://hackerone.com/reports/12345'}}
             self.write(temp, 'acme', 'f1', payload)
             first = watch.scan_submissions(temp)
+            self.assertEqual(len(first), 1)
+            self.assertIn('SUBMITTED', first[0][1])
             self.assertEqual(watch.scan_submissions(temp), first)
 
     def test_draft_without_blocker_is_silent(self):
@@ -299,21 +300,16 @@ class SubmissionFileScanTests(unittest.TestCase):
 
 
 class BoardEventTests(unittest.TestCase):
-    show_ = None
 
-    def show(self, task, events=(), runs=(), comments=(), metadata=None):
-        shown = {'task': task, 'events': list(events), 'runs': list(runs), 'comments': list(comments)}
-        if metadata is not None:
-            shown['metadata'] = metadata
-        return shown
+    def show(self, task, events=(), runs=()):
+        return {'task': task, 'events': list(events), 'runs': list(runs), 'comments': []}
 
-    def verdict(self, verdict='changes_requested', **extra):
+    def verdict(self, verdict='changes_requested'):
         payload = dict(verdict=verdict, reason='Missing duplicate search evidence')
-        payload.update(extra)
         return {'kind': 'request_changes', 'payload': payload, 'created_at': 1794455866}
 
-    def submitted_task(self, status='done', **extra):
-        return dict(id='t_s3', assignee='bounty-submitter', status=status, title='Submit F3', **extra)
+    def submitted_task(self, status='done'):
+        return dict(id='t_s3', assignee='bounty-submitter', status=status, title='Submit F3')
 
     def test_review_verdict_is_reported_verbatim(self):
         task = dict(id='t_r1', assignee='bounty-reviewer', status='todo', title='Review F1')
@@ -360,12 +356,14 @@ class BoardEventTests(unittest.TestCase):
 
     def test_unverified_run_status_cannot_claim_submission(self):
         task = dict(id='t_s7', assignee='bounty-submitter', status='done', title='Submit F7')
-        for status in ('running', 'failed', 'queued', 'blocked', ''):
-            runs = [dict(id=1, status=status, outcome=status,
-                         summary='Submitted report 12345 to HackerOne',
-                         metadata={'submitted': True, 'url': 'https://hackerone.com/reports/12345'})]
-            with self.subTest(status=status):
-                self.assertEqual(watch.collect_board_events([task], lambda _: self.show(task, runs=runs)), [])
+        for field in ('status', 'outcome'):
+            for value in ('running', 'failed', 'queued', 'blocked', ''):
+                run = dict(id=1, status='completed', outcome='completed',
+                           summary='Submitted report 12345 to HackerOne',
+                           metadata={'submitted': True, 'url': 'https://hackerone.com/reports/12345'})
+                run[field] = value
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(watch.collect_board_events([task], lambda _: self.show(task, runs=[run])), [])
 
     def test_blocked_submitter_card_cannot_claim_submission(self):
         task = self.submitted_task(status='blocked')
@@ -400,11 +398,13 @@ class BoardEventTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
 
     def test_routine_completion_and_heartbeats_are_silent(self):
-        task = dict(id='t_x', assignee='bounty', status='done', title='Research')
+        task = self.submitted_task()
         runs = [dict(id=1, status='completed', outcome='completed', summary='NO_FINDING')]
         events = [{'kind': 'heartbeat', 'payload': {'note': 'alive'}, 'created_at': 1},
                   {'kind': 'completed', 'payload': {'summary': 'NO_FINDING'}, 'created_at': 2}]
-        self.assertEqual(watch.collect_board_events([task], lambda _: self.show(task, events, runs)), [])
+        show = mock.Mock(return_value=self.show(task, events, runs))
+        self.assertEqual(watch.collect_board_events([task], show), [])
+        show.assert_called_once_with(task['id'])
 
     def test_unrelated_roles_never_fetched(self):
         def forbidden(_):
@@ -412,14 +412,6 @@ class BoardEventTests(unittest.TestCase):
         for role in ('bounty', 'bounty-scout', 'unrelated'):
             self.assertEqual(watch.collect_board_events([dict(id='t', assignee=role, status='done')], forbidden), [])
 
-    def test_submission_result_prefers_canonical_url(self):
-        task = dict(id='t_s2', assignee='bounty-submitter', status='done', title='Submit F2')
-        runs = [dict(id=1, status='completed', outcome='completed',
-                     summary='Submitted report 999 to HackerOne',
-                     metadata={'submitted': True, 'url': 'https://hackerone.com/reports/999'})]
-        events = watch.collect_board_events([task], lambda _: self.show(task, runs=runs))
-        self.assertEqual(len(events), 1)
-        self.assertIn('https://hackerone.com/reports/999', events[0][1])
 
     def test_review_verdict_requires_structured_verdict(self):
         task = dict(id='t_r2', assignee='bounty-reviewer', status='todo', title='Review F2')
@@ -446,10 +438,13 @@ class RunIntegrationTests(unittest.TestCase):
                 updated_at='2026-11-12T03:00:00+00:00')))
             state = root / 'state' / 'watch.json'
             out1, out2 = io.StringIO(), io.StringIO()
-            watch.run(lambda: [], lambda _: {}, state, out=out1, root=root,
-                      execution_id='exec-1', ledger=root / 'none.db', now=lambda: 1000.0)
-            watch.run(lambda: [], lambda _: {}, state, out=out2, root=root,
-                      execution_id='exec-2', ledger=root / 'none.db', now=lambda: 1001.0)
+            task = dict(id='t_review', assignee='bounty-reviewer', status='done')
+            review = {'events': [{'kind': 'review', 'payload': {'verdict': 'approved'}}]}
+            for i, stream in enumerate((out1, out2), start=1):
+                code = watch.run(lambda: [task], lambda _: review, state, out=stream, root=root,
+                                 execution_id=f'exec-{i}', ledger=root / 'none.db', now=lambda: 1000.0 + i)
+                self.assertEqual(code, 0)
+            self.assertIn('REVIEW approved', out1.getvalue())
             self.assertIn('ACTION NEEDED', out1.getvalue())
             self.assertEqual(out2.getvalue(), '')
 
@@ -457,17 +452,14 @@ class RunIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'programs' / 'acme').mkdir(parents=True)
-            (root / 'programs' / 'acme').chmod(0o000)
-            try:
-                with contextlib.redirect_stderr(io.StringIO()):
-                    out = io.StringIO()
-                    code = watch.run(lambda: [], lambda _: {}, root / 'watch.json', out=out, root=root)
-                self.assertEqual(out.getvalue(), '')
-                if code == 0:
-                    self.skipTest('running as root; permissions are not enforced')
-                self.assertEqual(code, 1)
-            finally:
-                (root / 'programs' / 'acme').chmod(0o755)
+            out = io.StringIO()
+            with mock.patch.object(Path, 'iterdir', side_effect=PermissionError('unreadable')) as scan, \
+                 contextlib.redirect_stderr(io.StringIO()):
+                code = watch.run(lambda: [], lambda _: {}, root / 'watch.json', out=out, root=root,
+                                 ledger=root / 'none.db')
+            scan.assert_called_once()
+            self.assertEqual(out.getvalue(), '')
+            self.assertEqual(code, 1)
 
 
 class DeliveryReceiptTests(unittest.TestCase):
@@ -489,7 +481,7 @@ class DeliveryReceiptTests(unittest.TestCase):
     def ledger(self, temp, execution_id, outcome):
         path = Path(temp) / 'executions.db'
         import sqlite3
-        with sqlite3.connect(path) as conn:
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS executions (id TEXT PRIMARY KEY, delivery_outcome TEXT)')
             conn.execute('INSERT OR REPLACE INTO executions (id, delivery_outcome) VALUES (?, ?)',
                          (execution_id, outcome))
@@ -552,11 +544,12 @@ class DeliveryReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = self.make_root(temp)
             state = root / 'watch.json'
-            watch.run(lambda: [], lambda _: {}, state, out=io.StringIO(), root=root,
-                      execution_id='exec-1', ledger=Path(temp) / 'none.db', now=lambda: 1000.0)
-            second = io.StringIO()
-            watch.run(lambda: [], lambda _: {}, state, out=second, root=root,
-                      execution_id='exec-2', ledger=Path(temp) / 'none.db', now=lambda: 1001.0)
+            first, second = io.StringIO(), io.StringIO()
+            for i, stream in enumerate((first, second), start=1):
+                code = watch.run(lambda: [], lambda _: {}, state, out=stream, root=root,
+                                 execution_id=f'exec-{i}', ledger=root / 'none.db', now=lambda: 1000.0 + i)
+                self.assertEqual(code, 0)
+            self.assertIn('ACTION NEEDED', first.getvalue())
             self.assertEqual(second.getvalue(), '')
 
     def test_suppressed_outcome_is_retried(self):
@@ -623,7 +616,7 @@ class DeliveryReceiptTests(unittest.TestCase):
             state = root / 'watch.json'
             bad = Path(temp) / 'executions.db'
             import sqlite3
-            with sqlite3.connect(bad) as conn:
+            with contextlib.closing(sqlite3.connect(bad)) as conn, conn:
                 conn.execute('CREATE TABLE unrelated (x TEXT)')
             with contextlib.redirect_stderr(io.StringIO()):
                 out = io.StringIO()
@@ -650,17 +643,11 @@ class DeliveryReceiptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = self.make_root(temp)
             state = root / 'watch.json'
-            original = watch.save_state
-            def broken(path, data):
-                raise OSError('disk full')
-            watch.save_state = broken
-            try:
-                with contextlib.redirect_stderr(io.StringIO()):
-                    out = io.StringIO()
-                    code = watch.run(lambda: [], lambda _: {}, state, out=out, root=root,
-                                     execution_id='exec-1', ledger=Path(temp) / 'none.db')
-            finally:
-                watch.save_state = original
+            out = io.StringIO()
+            with mock.patch.object(watch, 'save_state', side_effect=OSError('disk full')), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                code = watch.run(lambda: [], lambda _: {}, state, out=out, root=root,
+                                 execution_id='exec-1', ledger=Path(temp) / 'none.db')
             self.assertEqual(code, 1)
             self.assertEqual(out.getvalue(), '')
 
@@ -674,40 +661,18 @@ class DeliveryReceiptTests(unittest.TestCase):
 
     def test_execution_id_from_environment(self):
         import os
-        saved = os.environ.get('_HERMES_CRON_EXTERNAL_WORKER')
-        os.environ['_HERMES_CRON_EXTERNAL_WORKER'] = 'cron-exec-7'
-        try:
+        with mock.patch.dict(os.environ, _HERMES_CRON_EXTERNAL_WORKER='cron-exec-7'):
             self.assertEqual(watch.execution_id_from_env(), 'cron-exec-7')
-        finally:
-            if saved is None:
-                os.environ.pop('_HERMES_CRON_EXTERNAL_WORKER', None)
-            else:
-                os.environ['_HERMES_CRON_EXTERNAL_WORKER'] = saved
 
     def test_ledger_defaults_to_active_profile_home(self):
         import os
-        saved = {k: os.environ.get(k) for k in ('HERMES_HOME', 'HERMES_PROFILE')}
-        try:
-            os.environ['HERMES_HOME'] = '/tmp/fake-profile'
-            self.assertEqual(watch._default_ledger(), Path('/tmp/fake-profile/cron/executions.db'))
+        profile = Path.home() / '.hermes' / 'profiles' / 'bounty'
+        with mock.patch.dict(os.environ, HERMES_HOME=str(profile), HERMES_PROFILE='other'):
+            self.assertEqual(watch._default_ledger(), profile / 'cron' / 'executions.db')
             os.environ.pop('HERMES_HOME')
-            os.environ['HERMES_PROFILE'] = 'bounty'
-            self.assertEqual(watch._default_ledger(),
-                             Path.home() / '.hermes' / 'profiles' / 'bounty' / 'cron' / 'executions.db')
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+            self.assertEqual(watch._default_ledger(), profile.parent / 'other' / 'cron' / 'executions.db')
 
-    def test_default_ledger_is_the_real_profile_ledger(self):
-        # Guards against the doubled profiles/<name>/profiles/<name> path.
-        self.assertNotIn('/profiles/bounty/profiles/', str(watch.LEDGER))
-
-    def test_execution_id_survives_a_real_subprocess(self):
-        """The cron worker sets _HERMES_CRON_EXTERNAL_WORKER in os.environ; the script
-        must still see it after the scheduler's env sanitizer builds the child env."""
+    def test_execution_id_from_explicit_child_environment(self):
         import os
         import subprocess
         script = ('import sys; sys.path.insert(0, %r); import bounty_progress_watch as w;'

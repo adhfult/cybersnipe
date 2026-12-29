@@ -47,10 +47,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $repoWin = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$repoWsl = (& wsl.exe @distroArgs -- wslpath -a $repoWin).Trim()
-if (-not $repoWsl) {
+$repoWsl = & wsl.exe @distroArgs --exec wslpath -a $repoWin
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($repoWsl)) {
     Fail "Failed to translate Windows path '$repoWin' into a WSL path."
 }
+$repoWsl = $repoWsl.Trim()
 
 Write-Host "=== Mode ===" -ForegroundColor Cyan
 if ($Apply) {
@@ -60,7 +61,11 @@ if ($Apply) {
 }
 
 # Check systemd inside WSL
-$pid1 = (& wsl.exe @distroArgs -- bash -lc "ps -p 1 -o comm=").Trim()
+$pid1 = & wsl.exe @distroArgs -- ps -p 1 -o comm=
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pid1)) {
+    Fail "Could not determine the WSL init process."
+}
+$pid1 = $pid1.Trim()
 if ($pid1 -ne "systemd") {
     Write-Host "WARN: WSL PID 1 is '$pid1', not 'systemd'." -ForegroundColor Yellow
     Write-Host "      Enable systemd by adding [boot] / systemd=true to /etc/wsl.conf, then run 'wsl --shutdown'." -ForegroundColor Yellow
@@ -68,30 +73,32 @@ if ($pid1 -ne "systemd") {
     Write-Host "ok: WSL systemd is active" -ForegroundColor Green
 }
 
-if (-not $Apply) {
-    Write-Host "WOULD: copy repository to WSL Linux ext4 at $Workspace and strip CRLF on .sh files"
-    Write-Host "WOULD: run ./install.sh --dry-run inside WSL"
-    & wsl.exe @distroArgs -- bash -lc "cd '$repoWsl' && sed 's/\r$//' install.sh | bash -s -- --dry-run --deliver '$Deliver'"
-    exit $LASTEXITCODE
-}
-
-# Copy cleanly to Linux ext4 (required for Unix domain sockets + fast I/O) and normalize shell line endings
-$copyCmd = @"
+# Keep the checkout on Windows. The installer merges pipeline files into the
+# Linux workspace and normalizes shell scripts without replacing local config.
+$mode = if ($Apply) { "--apply" } else { "--dry-run" }
+$installCmd = @'
 set -euo pipefail
-WS=$Workspace
-mkdir -p "`$WS"
-cp -a '$repoWsl'/. "`$WS"/
-find "`$WS" -maxdepth 3 -name '*.sh' -exec sed -i 's/\r$//' {} +
-chmod +x "`$WS"/*.sh "`$WS"/ops/*.sh "`$WS"/ops/bin/*.py 2>/dev/null || true
-cd "`$WS"
-./install.sh --apply --deliver '$Deliver'
-"@
+cd -- "$1"
+workspace=$2
+if [[ $workspace == '~/'* ]]; then workspace="$HOME/${workspace:2}"; fi
+if [[ $workspace != /* || $workspace == /mnt/* ]]; then
+    echo 'Choose an absolute Linux workspace or a path under ~/.' >&2
+    exit 2
+fi
+export BOUNTY_WORKSPACE="$workspace"
+sed 's/\r$//' install.sh | bash -s -- "$4" --deliver "$3"
+'@
 
-& wsl.exe @distroArgs -- bash -lc $copyCmd
+# Legacy PowerShell strips unescaped embedded quotes in native arguments.
+if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
+    $installCmd = $installCmd.Replace('"', '\"')
+}
+& wsl.exe @distroArgs --exec bash -c ($installCmd -replace "`r", "") -- $repoWsl $Workspace $Deliver $mode
 if ($LASTEXITCODE -ne 0) {
     Fail "WSL install.sh exited with code $LASTEXITCODE. Check prerequisites above (bubblewrap, git, python3, hermes)."
 }
 
+if (-not $Apply) { exit 0 }
 Write-Host ""
 Write-Host "Installed into WSL:$Workspace." -ForegroundColor Green
 Write-Host "Day-to-day PowerShell controls: .\windows\Bounty-WSL.ps1 -Action Status | Start | Test | Stop"

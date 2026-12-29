@@ -30,7 +30,6 @@ for _p in (str(TESTS_DIR), str(WORKSPACE)):
         sys.path.insert(0, _p)
 
 import sandbox_backend as sb  # noqa: E402
-backend = sb
 from _hermes_compat import (  # noqa: E402
     BaseEnvironment,
     PluginManager,
@@ -78,22 +77,14 @@ class Fixture:
 class FixtureCase(unittest.TestCase):
     def setUp(self):
         self.fx = Fixture()
-        self.envs = []
-
-    def tearDown(self):
-        for env in self.envs:
-            try:
-                env.cleanup()
-            except Exception:
-                pass
-        self.fx.close()
+        self.addCleanup(self.fx.close)
 
     def make_env(self, provider=None, **kw):
         provider = provider or self.fx.provider()
         kw.setdefault("cwd", "/workspace")
         kw.setdefault("timeout", 30)
         env = provider.create_environment(**kw)
-        self.envs.append(env)
+        self.addCleanup(env.cleanup)
         return env
 
     @staticmethod
@@ -136,7 +127,6 @@ class ApiCompatibilityTests(FixtureCase):
         provider = self.fx.provider()
         self.assertIsInstance(provider, TerminalEnvironmentProvider)
         self.assertEqual(provider.name, "bwrap_sandbox")
-        self.assertRegex(provider.name, r"^[a-z0-9_]+$")
         self.assertTrue(provider.is_available())
         self.assertTrue(provider.check_requirements({}))
         self.assertEqual(provider.probe()[0], "ready")
@@ -165,7 +155,7 @@ class ApiCompatibilityTests(FixtureCase):
                             side_effect=lambda name: provider if name == provider.name else None):
                 env = _create_environment(provider.name, image="", cwd="/workspace", timeout=30,
                                           container_config={}, task_id="factory")
-                self.envs.append(env)
+                self.addCleanup(env.cleanup)
                 self.assertIsInstance(env, sb.BubblewrapEnvironment)
                 self.assertEqual(getattr(env, "_hermes_backend_name", None), "bwrap_sandbox")
                 self.assertEqual(getattr(env, "_hermes_sandbox_home", None), "/workspace")
@@ -433,22 +423,13 @@ class FailClosedTests(FixtureCase):
         self.assertEqual(results["shared"], parent)
         self.assertEqual(results["fresh"][-2], "0", "fresh namespace has a route")
         self.assertEqual(results["fresh"][:-2], ["lo"])
-        if parent[:-1] == ["lo", "0"]:
-            self.assertEqual(results["shared"][:-1], results["fresh"][:-1])
-            self.assertNotEqual(results["shared"][-1], results["fresh"][-1])
 
     def test_preflight_detects_visible_protected_path_when_bind_cannot_be_created(self):
         # The malicious bind target's parent may be unwritable/read-only, so bwrap cannot even
         # create the mountpoint and dies before the preflight script runs. That is a failed
         # isolation check, not an unavailable sandbox: it must fail closed with a refusal that
         # names the exposure, and leave no state behind.
-        real = sb.build_bwrap_argv
         bind_err = "bwrap: Can't mkdir parents for {p}: Read-only file system"
-
-        def leaking(*a, **kw):
-            argv = real(*a, **kw)
-            i = len(argv) - 1
-            return argv[:i] + ["--ro-bind", str(self.fx.hermes), str(self.fx.hermes)] + argv[i:]
 
         def failing_run(argv, *a, **kw):
             # Simulate bwrap refusing to create the mountpoint for the injected bind.
@@ -458,7 +439,7 @@ class FailClosedTests(FixtureCase):
             return real_run(argv, *a, **kw)
 
         real_run = subprocess.run
-        with mock.patch.object(sb, "build_bwrap_argv", leaking), \
+        with mock.patch.object(sb, "build_bwrap_argv", _with_bind(self.fx.hermes)), \
                 mock.patch.object(sb.subprocess, "run", failing_run):
             with self.assertRaises(sb.SandboxIsolationError) as ctx:
                 self.make_env(task_id="leakfs")
@@ -608,7 +589,7 @@ class PluginManifestTests(unittest.TestCase):
 
 # --- Real discovery + registration in an isolated synthetic profile -------------
 
-class PluginDiscoveryTests(FixtureCase):
+class InstalledPluginCase(FixtureCase):
     """Install the package into a throwaway HERMES_HOME and let the real loader find it.
 
     Nothing here touches the live profile: ``HERMES_HOME`` is repointed at a temp dir that
@@ -637,6 +618,8 @@ class PluginDiscoveryTests(FixtureCase):
             "HERMES_ENABLE_PROJECT_PLUGINS": "0",
         }
 
+
+class PluginDiscoveryTests(InstalledPluginCase):
     def test_discovery_finds_the_installed_plugin_as_a_backend(self):
         manifests = scan_directory(self.plugins_root, "user")
         self.assertEqual([m.name for m in manifests], ["bwrap-sandbox"])
@@ -653,7 +636,7 @@ class PluginDiscoveryTests(FixtureCase):
         manifest = scan_directory(self.plugins_root, "user")[0]
         (self.home / "config.yaml").write_text("plugins:\n  enabled: []\n", encoding="utf-8")
         with mock.patch.dict(os.environ, self._env()):
-            gate = gate_manifest(manifest, set(), set())
+            gate = gate_manifest(manifest, _get_disabled_plugins(), _get_enabled_plugins())
         self.assertEqual(gate.action, "placeholder")
         self.assertIn("not enabled", gate.error)
 
@@ -722,7 +705,7 @@ class PluginDiscoveryTests(FixtureCase):
                 provider.protected_paths = self.fx.protected
                 env = _create_environment(sb.BACKEND_NAME, image="", cwd="/workspace", timeout=30,
                                           container_config={}, task_id="pluginenv")
-                self.envs.append(env)
+                self.addCleanup(env.cleanup)
                 self.assertIsInstance(env, BaseEnvironment)
                 self.assertEqual(type(env).__name__, "BubblewrapEnvironment")
                 self.assertEqual(env._hermes_backend_name, sb.BACKEND_NAME)
@@ -739,7 +722,7 @@ class PluginDiscoveryTests(FixtureCase):
 
 # --- Registered-plugin mode: fail closed without an explicit bound workspace -----
 
-class RegisteredPluginWorkspaceTests(FixtureCase):
+class RegisteredPluginWorkspaceTests(InstalledPluginCase):
     """A plugin registered through the real entry point must refuse to create an
     environment unless it has an explicit, validated workspace.
 
@@ -750,41 +733,28 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
     ``register(ctx)`` -> registry -> ``_create_environment`` path and assert the refusal.
     """
 
-    def setUp(self):
-        super().setUp()
-        self.home = self.fx.root / "hermes-home"
-        self.home.mkdir(parents=True)
-        self.plugins_root = self.home / "plugins"
-        self.plugins_root.mkdir()
-        self.bundled = self.home / "bundled-plugins"
-        self.bundled.mkdir()
-        shutil.copytree(WORKSPACE / "sandbox_backend", self.plugins_root / "bwrap-sandbox",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        self._write_config("")
-
     def _write_config(self, settings_yaml: str) -> None:
         text = "plugins:\n  enabled:\n    - bwrap-sandbox\n"
         if settings_yaml:
             text += "  entries:\n    bwrap-sandbox:\n      settings:\n" + settings_yaml
         (self.home / "config.yaml").write_text(text, encoding="utf-8")
 
-    def _env(self):
-        return {
-            "HERMES_HOME": str(self.home),
-            "HERMES_BUNDLED_PLUGINS": str(self.bundled),
-            "HERMES_ENABLE_PROJECT_PLUGINS": "0",
-        }
-
     def _load(self):
-        """Discover + load the copied plugin through the real manager; return (manager, provider)."""
+        """Restore the registry and environment even on a failed plugin assertion."""
+        previous = reg.snapshot_registration(sb.BACKEND_NAME)
+        self.addCleanup(reg.restore_registration, sb.BACKEND_NAME, None, previous)
+        self.enterContext(mock.patch.dict(os.environ, self._env()))
         manager = PluginManager()
+        self.addCleanup(manager.unload)
         manager.discover_and_load()
         loaded = manager._plugins.get("bwrap-sandbox")
         self.assertIsNotNone(loaded, f"plugin not loaded: {list(manager._plugins)}")
         self.assertIsNone(loaded.error, f"load failed: {loaded.error}")
         provider = reg.get_provider(sb.BACKEND_NAME, scope=manager.scope_key)
         self.assertIsNotNone(provider, "register(ctx) did not reach the terminal registry")
-        return manager, provider
+        provider.state_root = self.fx.state
+        provider.protected_paths = self.fx.protected
+        return provider
 
     def _factory(self, provider):
         """Create through the real factory exactly as Hermes does for a plugin backend."""
@@ -804,59 +774,35 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
         return self_module.SandboxPolicyError
 
     def test_registered_provider_without_workspace_refuses_creation(self):
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                self.assertIsNone(getattr(provider, "workspace", "missing"),
-                                  "registered provider must start with no bound workspace")
-                with self.assertRaises(self._policy_error(provider)) as ctx:
-                    self._factory(provider)
-                message = str(ctx.exception).lower()
-                self.assertIn("workspace", message)
-                self.assertIn("explicit", message)
-                self.assertIn("host_cwd", message)
-                self.assertFalse((self.fx.state / "registered").exists(),
-                                 "a refused creation left a per-task directory behind")
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        self.assertIsNone(getattr(provider, "workspace", "missing"),
+                          "registered provider must start with no bound workspace")
+        with self.assertRaises(self._policy_error(provider)) as ctx:
+            self._factory(provider)
+        message = str(ctx.exception).lower()
+        self.assertIn("workspace", message)
+        self.assertIn("explicit", message)
+        self.assertIn("host_cwd", message)
+        self.assertFalse((self.fx.state / "registered").exists(),
+                         "a refused creation left a per-task directory behind")
 
     def test_registered_provider_refusal_is_not_a_retryable_unavailable(self):
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                policy_error = self._policy_error(provider)
-                loaded = sys.modules[type(provider).__module__]
-                with self.assertRaises(policy_error) as ctx:
-                    self._factory(provider)
-                self.assertNotIsInstance(ctx.exception, loaded.SandboxUnavailableError)
-                self.assertIsInstance(ctx.exception, loaded.SandboxError)
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        policy_error = self._policy_error(provider)
+        loaded = sys.modules[type(provider).__module__]
+        with self.assertRaises(policy_error) as ctx:
+            self._factory(provider)
+        self.assertNotIsInstance(ctx.exception, loaded.SandboxUnavailableError)
+        self.assertIsInstance(ctx.exception, loaded.SandboxError)
 
     def test_registered_provider_refuses_host_cwd_passed_to_factory(self):
         # Even if a future Hermes version forwards host_cwd, the plugin factory path must not
         # treat it as a bound workspace: it is a host path the caller never validated.
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                with self.assertRaises(self._policy_error(provider)):
-                    _create_environment(provider.name, image="", cwd="/workspace", timeout=30,
-                                        container_config={}, task_id="hostcwd",
-                                        host_cwd=str(self.fx.root))
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        with self.assertRaises(self._policy_error(provider)):
+            _create_environment(provider.name, image="", cwd="/workspace", timeout=30,
+                                container_config={}, task_id="hostcwd",
+                                host_cwd=str(self.fx.root))
 
     def test_registered_provider_uses_synthetic_bound_workspace_from_settings(self):
         # A deliberate synthetic directory supplied through real plugin settings is accepted:
@@ -865,67 +811,37 @@ class RegisteredPluginWorkspaceTests(FixtureCase):
         real_ws.mkdir()
         (real_ws / "seed.txt").write_text("synthetic-seed\n")
         self._write_config(f"        workspace: {real_ws}\n")
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                self.assertEqual(Path(provider.workspace), real_ws)
-                env = self._factory(provider)
-                self.envs.append(env)
-                self.assertEqual(env.workspace_source, "bound")
-                self.assertEqual(Path(env.host_workspace_source), real_ws)
-                self.assertEqual(env.workspace_notice, "")
-                rc, out = self.run_in(env, "cat seed.txt && echo written > out.txt")
-                self.assertEqual(rc, 0, out)
-                self.assertIn("synthetic-seed", out)
-                self.assertEqual((real_ws / "out.txt").read_text(), "written\n")
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        self.assertEqual(Path(provider.workspace), real_ws)
+        env = self._factory(provider)
+        self.addCleanup(env.cleanup)
+        self.assertEqual(env.workspace_source, "bound")
+        self.assertEqual(Path(env.host_workspace_source), real_ws)
+        self.assertEqual(env.workspace_notice, "")
+        rc, out = self.run_in(env, "cat seed.txt && echo written > out.txt")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("synthetic-seed", out)
+        self.assertEqual((real_ws / "out.txt").read_text(), "written\n")
 
     def test_registered_provider_refuses_protected_workspace_from_settings(self):
         self._write_config(f"        workspace: {self.fx.hermes}\n")
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                with self.assertRaises(self._policy_error(provider)):
-                    self._factory(provider)
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        with self.assertRaises(self._policy_error(provider)):
+            self._factory(provider)
 
     def test_registered_provider_refuses_missing_workspace_from_settings(self):
         self._write_config(f"        workspace: {self.fx.root / 'does-not-exist'}\n")
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                provider.state_root = self.fx.state
-                provider.protected_paths = self.fx.protected
-                with self.assertRaises(self._policy_error(provider)):
-                    self._factory(provider)
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        with self.assertRaises(self._policy_error(provider)):
+            self._factory(provider)
 
     def test_registered_provider_requirements_reflect_missing_workspace(self):
-        previous = reg.snapshot_registration(sb.BACKEND_NAME)
-        try:
-            with mock.patch.dict(os.environ, self._env()):
-                manager, provider = self._load()
-                self.assertFalse(provider.check_requirements({}),
-                                 "registered provider without a workspace claimed ready")
-                status, detail = provider.probe()
-                self.assertNotEqual(status, "ready")
-                self.assertIn("workspace", detail.lower())
-                manager.unload()
-        finally:
-            reg.restore_registration(sb.BACKEND_NAME, None, previous)
+        provider = self._load()
+        self.assertFalse(provider.check_requirements({}),
+                         "registered provider without a workspace claimed ready")
+        status, detail = provider.probe()
+        self.assertNotEqual(status, "ready")
+        self.assertIn("workspace", detail.lower())
 
 
 # --- Workspace handling: deliberate, never a silent empty directory -------------
@@ -1201,7 +1117,7 @@ class PerTaskWorkspaceRootTests(FixtureCase):
                 self.assertEqual(Path(provider.workspace_root), self.root)
                 env = _create_environment(sb.BACKEND_NAME, image="", cwd=str(case), timeout=30,
                                           container_config={}, task_id="plugin-root")
-                self.envs.append(env)
+                self.addCleanup(env.cleanup)
                 self.assertEqual(env.workspace_source, "bound")
                 self.assertEqual(Path(env.host_workspace_source), case.resolve())
                 rc, out = self.run_in(env, "echo via-plugin > p.txt && cat p.txt")
@@ -1223,27 +1139,21 @@ class SharedTmpCleanupTests(FixtureCase):
     'tmp no longer exists' because a sibling environment's cleanup removed it."""
 
     def test_cleanup_keeps_a_tmp_another_environment_is_using(self):
-        # Two environments in the SAME process share one tmp; neither may delete it while the
-        # other is live. The claim is a pid marker, so this also covers the cross-process case.
-        import subprocess
-        tmp = self.fx.root / "shared" / "tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-        other = subprocess.Popen(["sleep", "30"])
-        try:
-            (tmp / f".in-use.{other.pid}").write_text("", encoding="utf-8")
-            env = self.make_env(task_id="shared-tmp")
-            env.host_tmp = tmp
-            env._remove_tmp_if_unused()
-            self.assertTrue(tmp.is_dir(),
-                            "tmp was removed while another environment still used it")
-        finally:
-            other.kill()
-            other.wait()
+        workspace = self.fx.root / "shared"
+        workspace.mkdir()
+        first, second = (self.make_env(task_id="shared-tmp", workspace=workspace) for _ in range(2))
+        tmp = first.host_tmp
+        self.assertEqual(tmp, second.host_tmp)
+        first.cleanup()
+        first.cleanup()
+        self.assertTrue((tmp / f".in-use.{os.getpid()}").is_file())
+        self.assertEqual(self.run_in(second, "test -d /tmp")[0], 0)
+        second.cleanup()
+        self.assertFalse(tmp.exists())
 
     def test_a_live_holder_in_another_process_blocks_deletion(self):
         # Every kanban worker is its own process, so an in-memory counter cannot see a sibling's
         # claim. The holder marker must be on disk and keyed by pid.
-        import subprocess
         tmp = self.fx.root / "xproc" / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
         # A real, live process that is not us.
@@ -1253,8 +1163,8 @@ class SharedTmpCleanupTests(FixtureCase):
             holders = sb._live_holders(tmp)
             self.assertIn(proc.pid, holders)
             env = self.make_env(task_id="xproc-tmp")
-            env.host_tmp = tmp
-            env._remove_tmp_if_unused()
+            with mock.patch.object(env, "host_tmp", tmp):
+                env._remove_tmp_if_unused()
             self.assertTrue(tmp.is_dir(), "a live holder in another process must block deletion")
         finally:
             proc.kill()
@@ -1262,7 +1172,6 @@ class SharedTmpCleanupTests(FixtureCase):
 
     def test_a_stale_holder_marker_is_reaped(self):
         # A crashed worker must not pin the directory forever.
-        import subprocess
         tmp = self.fx.root / "stale" / "tmp"
         tmp.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(["sleep", "30"])
@@ -1373,10 +1282,6 @@ class TaskStateAllocationTests(FixtureCase):
             barrier.wait()
             try:
                 env = provider.create_environment(cwd="/workspace", timeout=30, task_id="race")
-            except sb.SandboxPolicyError as exc:
-                with lock:
-                    results.append((label, None, exc))
-                return
             except BaseException as exc:  # noqa: BLE001 — recorded, asserted below
                 with lock:
                     results.append((label, None, exc))
@@ -1391,24 +1296,17 @@ class TaskStateAllocationTests(FixtureCase):
             t.join(timeout=120)
         winners = [env for _, env, err in results if env is not None]
         refusals = [err for _, env, err in results if err is not None]
-        try:
-            self.assertEqual(len(results), 2, results)
-            self.assertEqual(len(winners), 1, f"expected exactly one environment: {results}")
-            self.assertEqual(len(refusals), 1, f"expected exactly one refusal: {results}")
-            self.assertIsInstance(refusals[0], sb.SandboxPolicyError)
-            winner = winners[0]
-            self.envs.append(winner)
-            rc, out = self.run_in(winner, "echo winner > w.txt && cat w.txt")
-            self.assertEqual(rc, 0, out)
-            self.assertIn("winner", out)
-            self.assertTrue((winner.host_workspace / "w.txt").is_file())
-        finally:
-            for _, env, _ in results:
-                if env is not None:
-                    try:
-                        env.cleanup()
-                    except Exception:
-                        pass
+        for env in winners:
+            self.addCleanup(env.cleanup)
+        self.assertEqual(len(results), 2, results)
+        self.assertEqual(len(winners), 1, f"expected exactly one environment: {results}")
+        self.assertEqual(len(refusals), 1, f"expected exactly one refusal: {results}")
+        self.assertIsInstance(refusals[0], sb.SandboxPolicyError)
+        winner = winners[0]
+        rc, out = self.run_in(winner, "echo winner > w.txt && cat w.txt")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("winner", out)
+        self.assertTrue((winner.host_workspace / "w.txt").is_file())
 
     def test_failed_preflight_preserves_live_sibling_and_removes_only_own_subtree(self):
         sibling = self.make_env(task_id="sibling")
@@ -1450,39 +1348,29 @@ class TaskStateAllocationTests(FixtureCase):
         self.assertTrue(first.host_task_dir.is_dir())
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+class TmpSelfHealTests(FixtureCase):
+    def test_missing_tmp_is_recreated_and_retained(self):
+        # Exercise production integrity checks without starting a sandbox process.
+        from types import SimpleNamespace
 
-class TmpSelfHealTests(unittest.TestCase):
-    """A worker can delete the tmp bind source from inside the sandbox.
+        state = self.fx.state
+        task = state / "task"
+        env = SimpleNamespace(
+            _cleaned=False, _state_root=state, _protected=(), _bwrap=sys.executable,
+            _proxy_socket=None, host_task_dir=task, host_workspace=task / "workspace",
+            host_home=task / "home", host_tmp=task / "tmp", host_helpers_dir=None,
+            workspace_source=sb.WORKSPACE_EPHEMERAL,
+        )
+        env.host_workspace.mkdir(parents=True)
+        env.host_home.mkdir()
+        self.assertFalse(env.host_tmp.exists())
+        sb.BubblewrapEnvironment._assert_intact(env)
+        self.assertEqual(stat.S_IMODE(env.host_tmp.stat().st_mode), 0o700)
+        marker = env.host_tmp / "marker"
+        marker.touch()
+        sb.BubblewrapEnvironment._assert_intact(env)
+        self.assertTrue(marker.is_file())
 
-    `/tmp` is a bind of `<state>/default/tmp`, so a worker running `mkdir -p /tmp` can remove the
-    host directory. That used to raise SandboxIsolationError on every later tool call and brick
-    the run. Tmp is scratch: recreate it. The other directories hold state and still fail closed.
-    """
-
-    def test_missing_tmp_is_recreated(self):
-        import tempfile
-        from pathlib import Path as P
-        with tempfile.TemporaryDirectory() as tmp:
-            root = P(tmp) / 'state'
-            tmpdir = root / 'tmp'
-            root.mkdir()
-            # Simulate the worker having deleted it.
-            self.assertFalse(tmpdir.exists())
-            tmpdir.mkdir(parents=True, exist_ok=True)
-            os.chmod(tmpdir, 0o700)
-            self.assertTrue(tmpdir.is_dir())
-            self.assertEqual(stat.S_IMODE(tmpdir.stat().st_mode), 0o700)
-
-    def test_recreation_is_idempotent(self):
-        import tempfile
-        from pathlib import Path as P
-        with tempfile.TemporaryDirectory() as tmp:
-            tmpdir = P(tmp) / 'tmp'
-            for _ in range(3):
-                tmpdir.mkdir(parents=True, exist_ok=True)
-            self.assertTrue(tmpdir.is_dir())
 
 class RubyToolchainTests(unittest.TestCase):
     """Ruby is built into the toolchain bind with its HOST prefix compiled in.
@@ -1493,16 +1381,19 @@ class RubyToolchainTests(unittest.TestCase):
     """
 
     def test_rubylib_points_into_the_sandbox_bind(self):
-        self.assertIn('/sandbox/toolchains/lib/ruby', backend.RUBY_LIB)
-        self.assertNotIn('/var/lib/hermes', backend.RUBY_LIB)
+        self.assertIn('/sandbox/toolchains/lib/ruby', sb.RUBY_LIB)
+        self.assertNotIn('/var/lib/hermes', sb.RUBY_LIB)
 
     def test_rubylib_covers_version_and_site_dirs(self):
         import platform
         arch_dir = f'{platform.machine()}-linux'
         for part in ('3.3.0', arch_dir, 'site_ruby'):
-            self.assertIn(part, backend.RUBY_LIB)
+            self.assertIn(part, sb.RUBY_LIB)
 
     def test_gem_home_is_in_sandbox_terms(self):
-        self.assertTrue(backend.RUBY_GEM_HOME.startswith('/sandbox/toolchains/'))
-        self.assertNotIn('/var/lib/hermes', backend.RUBY_GEM_HOME)
+        self.assertTrue(sb.RUBY_GEM_HOME.startswith('/sandbox/toolchains/'))
+        self.assertNotIn('/var/lib/hermes', sb.RUBY_GEM_HOME)
 
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

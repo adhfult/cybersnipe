@@ -15,6 +15,7 @@ from bounty_hunter.core.models import WatchdogAction
 from bounty_hunter.core.watchdog import Watchdog
 from bounty_hunter.harnesses.base import (
     AgentHarness,
+    write_private_config,
     EventCallback,
     HarnessEvent,
     HarnessTelemetryBridge,
@@ -55,9 +56,6 @@ class OpenCodeHarness(AgentHarness):
         if not exe:
             raise FileNotFoundError(f"opencode executable {self.command!r} not found")
         profile = req.profile_name or role_to_default_profile(req.role)
-        cfg_dir = Path(config_dir)
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = cfg_dir / f".opencode-mcp-{req.task_id}.json"
         proxy_sock = req.metadata.get("proxy_socket")
         mcp_cfg = {
             "$schema": "https://opencode.ai/config.json",
@@ -70,7 +68,7 @@ class OpenCodeHarness(AgentHarness):
                 }
             },
         }
-        cfg_path.write_text(json.dumps(mcp_cfg, indent=2), encoding="utf-8")
+        cfg_path = write_private_config(config_dir, ".opencode-mcp-", mcp_cfg)
         argv = [exe, *self.args, req.prompt]
         return argv, cfg_path
 
@@ -92,21 +90,25 @@ class OpenCodeHarness(AgentHarness):
         except (FileNotFoundError, ValueError) as exc:
             return WorkerOutcome(status="error", summary=str(exc), error=str(exc))
 
-        env = os.environ.copy()
-        env["OPENCODE_CONFIG"] = str(cfg_path)
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(case_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            shell=False,
-        )
+        try:
+            env = os.environ.copy()
+            env["OPENCODE_CONFIG"] = str(cfg_path)
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(case_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+            )
 
+        except BaseException:
+            cfg_path.unlink(missing_ok=True)
+            raise
         turns = 0
         last_text = ""
         eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
@@ -184,11 +186,11 @@ class OpenCodeHarness(AgentHarness):
                 watchdog_events=list(bridge.watchdog_events),
                 error="timeout",
             )
+        except BaseException:
+            terminate_process(proc)
+            raise
         finally:
-            try:
-                cfg_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            cfg_path.unlink(missing_ok=True)
 
         return WorkerOutcome(
             status="completed" if rc == 0 else "error",

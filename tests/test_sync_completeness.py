@@ -8,7 +8,6 @@ imports against the crew copy.
 """
 import ast
 import os
-import sys
 import unittest
 from pathlib import Path
 
@@ -59,5 +58,5 @@ class SyncCompletenessTests(unittest.TestCase):
 
     def test_copies_are_byte_identical(self):
         stale = [p.name for p in SCRIPTS.glob('*.py')
-                 if (CREW / p.name).exists() and (CREW / p.name).read_bytes() != p.read_bytes()]
+                 if not (CREW / p.name).is_file() or (CREW / p.name).read_bytes() != p.read_bytes()]
         self.assertEqual(stale, [], f'crew copies out of date: {stale}')

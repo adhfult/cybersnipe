@@ -7,7 +7,6 @@ all unless it is explicitly enabled.
 No network is contacted. The proxy's ``connect`` is a stub that records and refuses.
 """
 import datetime
-import json
 import sys
 import unittest
 from pathlib import Path

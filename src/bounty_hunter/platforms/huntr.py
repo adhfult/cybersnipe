@@ -140,7 +140,6 @@ class HuntrAdapter(PlatformAdapter):
                 platform=self.platform_id,
                 handle=clean_handle,
                 program_url=f"https://huntr.com/repos/{clean_handle}",
-                policy_url=f"https://huntr.com/repos/{clean_handle}",
                 reason="Huntr catalog unavailable and no verified Layer-3 observation",
                 accepted_payout_currencies=self.accepted_payout_currencies,
             )
@@ -250,7 +249,4 @@ class HuntrAdapter(PlatformAdapter):
             severity_levels=("low", "medium", "high", "critical"),
             required_fields=("title", "asset", "severity", "vuln_class", "cwe", "summary", "impact", "reproduction_steps"),
             optional_fields=("cvss_vector", "cve_requested", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

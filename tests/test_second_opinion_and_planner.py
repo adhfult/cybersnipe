@@ -4,7 +4,6 @@ Both exist for the same reason: one model family reviewing its own work is how a
 through. The second opinion is deliberately a different family and only runs on PASSed candidates;
 the planner pass is the one expensive model in the loop, so it runs once per mined commit and caches.
 """
-import json
 import subprocess
 import sys
 import tempfile
@@ -46,9 +45,12 @@ class SecondOpinionTests(unittest.TestCase):
                 out = so.write_opinion(case)
             self.assertEqual(out.name, 'second-opinion.md')
             self.assertIn('CONCUR', out.read_text())
-            import time as _t; _t.sleep(0.01); (case / 'review.md').touch()
+            self.assertTrue(so.is_fresh(case)[0])
+            (case / 'review.md').write_text('DECISION: PASS\nchanged')
+            out.touch()
             ok, reason = so.is_fresh(case)
-            self.assertFalse(ok)          # review newer than the opinion => stale
+            self.assertFalse(ok)
+            self.assertIn('match', reason)
 
     def test_opinion_without_verdict_line_is_not_fresh(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -57,6 +59,15 @@ class SecondOpinionTests(unittest.TestCase):
             ok, reason = so.is_fresh(case)
             self.assertFalse(ok)
             self.assertIn('SECOND OPINION', reason)
+
+    def test_missing_or_dissenting_response_returns_failure(self):
+        self.assertEqual(so._ask("stub", "stub", "", runner=mock.Mock(
+            return_value=completed("SECOND OPINION: CONCUR", 1))), "")
+        for response in ("", "SECOND OPINION: DISSENT", "SECOND OPINION: CONCUR\nSECOND OPINION: CONCUR"):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(so, "_refresh"), \
+                    mock.patch.object(so, "_ask", side_effect=["SECOND OPINION: CONCUR", response]):
+                self.assertEqual(so.main([str(self._case(tmp))]), 1)
 
     def test_refuses_when_the_review_did_not_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,7 +109,7 @@ class PlannerTests(unittest.TestCase):
 
 
 class EligibilityGateTests(unittest.TestCase):
-    def _rows(self, case, status='ready'):
+    def _rows(self, case):
         return [{'id': 't_r', 'assignee': 'bounty-researcher', 'workspace_path': str(case)}]
 
     def test_ineligible_asset_is_blocked(self):
@@ -110,9 +121,10 @@ class EligibilityGateTests(unittest.TestCase):
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: self._rows(case) if s == 'ready' else []), \
                  mock.patch.object(dws, '_resolve_program', return_value='elastic'), \
                  mock.patch.object(h1_scope, 'eligibility', return_value=(False, 'SLSA row only')), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_ineligible_assets_live(), ['t_r'])
-            self.assertTrue(run.called)
+            self.assertIn('block', run.call_args.args[0])
+            self.assertIn('t_r', run.call_args.args[0])
 
     def test_network_failure_does_not_block(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +135,7 @@ class EligibilityGateTests(unittest.TestCase):
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: self._rows(case) if s == 'ready' else []), \
                  mock.patch.object(dws, '_resolve_program', return_value='x'), \
                  mock.patch.object(h1_scope, 'eligibility', side_effect=h1_scope.H1Error('offline')), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_ineligible_assets_live(), [])
             run.assert_not_called()
 
@@ -136,25 +148,23 @@ class SecondOpinionGateTests(unittest.TestCase):
             (case / 'review.md').write_text('DECISION: PASS\n', encoding='utf-8')
             cards = [{'id': 't_s', 'assignee': 'bounty-submitter', 'workspace_path': str(case)}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_unseconded_submitters(), ['t_s'])
-            self.assertTrue(run.called)
+            self.assertIn('block', run.call_args.args[0])
+            self.assertIn('t_s', run.call_args.args[0])
 
     def test_submitter_with_a_fresh_opinion_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             case = Path(tmp) / 'cases' / 'research-x-20260101T00'
             case.mkdir(parents=True)
             (case / 'review.md').write_text('DECISION: PASS\n', encoding='utf-8')
-            (case / 'second-opinion.md').write_text('SECOND OPINION: CONCUR\n', encoding='utf-8')
+            with mock.patch.object(so, '_refresh'), mock.patch.object(so, '_ask', return_value='SECOND OPINION: CONCUR'):
+                so.write_opinion(case)
             cards = [{'id': 't_s', 'assignee': 'bounty-submitter', 'workspace_path': str(case)}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_unseconded_submitters(), [])
             run.assert_not_called()
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class RoleSkillsTests(unittest.TestCase):
@@ -190,3 +200,7 @@ class RoleSkillsTests(unittest.TestCase):
             self.assertEqual(_j.loads(got['t_s']), ['evidence-hygiene', 'report-writing'])
             self.assertEqual(caps['t_r'], dws.DEFAULT_ROLE_RUNTIME_S)   # uncapped card gets a bound
             self.assertEqual(caps['t_s'], 1800)                        # existing cap untouched
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -99,7 +99,7 @@ class ReviewerRole:
         evidence_confirmed = False
         finding_data: dict[str, Any] = {}
         try:
-            finding_data = json.loads((fdir / "finding.json").read_text(encoding="utf-8"))
+            finding_data = contracts._load_json(fdir / "finding.json")
             ev_list = finding_data.get("evidence") or []
             if not isinstance(ev_list, list) or not ev_list:
                 raise contracts.ContractDenied("finding.evidence is empty")
@@ -119,6 +119,7 @@ class ReviewerRole:
         if (
             isinstance(dup, dict)
             and dup.get("status") == "completed"
+            and not dup.get("errors")
             and isinstance(dup.get("queries"), list)
             and dup.get("queries")
             and str(dup.get("sources") or "").strip()
@@ -143,21 +144,21 @@ class ReviewerRole:
             if not pf.ok:
                 scope_notes.append(f"reviewer_ro preflight failed: {pf.details}")
             else:
-                repro_ok = True
-                if poc_command:
+                if not poc_command or not poc_command.strip():
+                    scope_notes.append("independent reproduction was not run: no command supplied")
+                else:
                     poc_cwd = "/workspace/case" if sandbox.is_isolated else str(cdir)
                     res = await sandbox.aexecute(poc_command, cwd=poc_cwd)
                     poc_output = res.output[:2000]
-                    if res.returncode != 0:
-                        repro_ok = False
+                    independent_reproduction = res.returncode == 0 and not res.timed_out
+                    if not independent_reproduction:
                         scope_notes.append(f"PoC command failed (rc={res.returncode}): {poc_output[:300]}")
                 if (fdir / fix_guard.PATCH_NAME).exists() or (fdir / fix_guard.FIX_NAME).exists():
                     try:
                         fix_guard.verify_fix(fdir)
                     except fix_guard.FixError as exc:
-                        repro_ok = False
+                        independent_reproduction = False
                         scope_notes.append(f"fix_guard failed: {exc}")
-                independent_reproduction = repro_ok
         finally:
             sandbox.cleanup()
 
@@ -268,9 +269,10 @@ class ReviewerRole:
         for target_p in (rev_json_review, rev_md_review, finding_rev_json, case_rev_md):
             if target_p.is_symlink():
                 raise contracts.ContractDenied(f"refusing to overwrite symlink: {target_p}")
-        rev_json_review.write_text(json.dumps(review_record, indent=2) + "\n", encoding="utf-8")
+        review_json = json.dumps(review_record, indent=2) + "\n"
+        rev_json_review.write_text(review_json, encoding="utf-8")
         rev_md_review.write_text(review_md_text, encoding="utf-8")
-        finding_rev_json.write_text(json.dumps(review_record, indent=2) + "\n", encoding="utf-8")
+        finding_rev_json.write_text(review_json, encoding="utf-8")
         case_rev_md.write_text(review_md_text, encoding="utf-8")
 
         return ReviewerResult(

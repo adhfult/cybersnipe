@@ -21,6 +21,8 @@ from bounty_hunter.roles.reviewer import ReviewerResult, ReviewerRole
 from bounty_hunter.roles.scout import ScoutResult, ScoutRole
 from bounty_hunter.roles.second_opinion import SecondOpinionResult, SecondOpinionRole
 from bounty_hunter.roles.submitter import SubmitterResult, SubmitterRole
+from bounty_hunter.sandboxes.workspace import validate_case_id
+from bounty_hunter.security import contracts
 
 
 @dataclass
@@ -28,7 +30,7 @@ class PipelineResult:
     """Aggregated result across all executed v3 pipeline stages."""
 
     case_id: str
-    status: str  # no_selection | no_finding | review_failed | awaiting_owner_approval | draft_staged
+    status: str  # no_selection | no_finding | incomplete_finding | review_failed | awaiting_owner_approval | draft_staged
     scout: Optional[ScoutResult] = None
     lead_analyses: list[LeadAnalysis] = field(default_factory=list)
     planner: Optional[PlannerResult] = None
@@ -38,6 +40,33 @@ class PipelineResult:
     reviewer: Optional[ReviewerResult] = None
     second_opinion: Optional[SecondOpinionResult] = None
     submitter: Optional[SubmitterResult] = None
+
+
+def _verified_source_ref(
+    case_dir: Path, detail: ProgramDetail, finding: FindingRecord, research: ResearcherResult,
+) -> str:
+    """Require a supplied packet matching the confirmed evidence and the exact pinned asset."""
+    fields = (finding.title, finding.summary, finding.confirmed_impact, finding.severity)
+    if (not all(isinstance(v, str) and v.strip() for v in fields)
+            or not finding.reproduction_steps
+            or not all(isinstance(step, str) and step.strip() for step in finding.reproduction_steps)
+            or not finding.evidence or finding.bounty_eligible is not True
+            or finding.scope_entry != finding.asset):
+        return ""
+    prefix = f"findings/{finding.finding_id}/"
+    confirmed = {ref.removeprefix(prefix) for ref in research.evidence_refs if isinstance(ref, str)}
+    if not all(isinstance(ref, str) and ref in confirmed for ref in finding.evidence):
+        return ""
+    scope = contracts._load_json(case_dir / contracts.SCOPE_NAME)
+    contracts.check_cash(scope)
+    if scope.get("program_key") != detail.program_key:
+        return ""
+    # The scout writes a source-only scope. Never borrow a ref from a different asset.
+    refs = {
+        source["ref"] for source in scope["source_assets"]
+        if source["url"] == finding.asset and source.get("bounty_eligible") is True
+    }
+    return refs.pop() if len(refs) == 1 else ""
 
 
 class PipelineRunner:
@@ -89,10 +118,11 @@ class PipelineRunner:
         advisory: Optional[AdvisoryCandidate] = None,
         repo_dir: Optional[Path] = None,
         finding_id: str = "F-001",
+        finding: Optional[FindingRecord] = None,
         poc_command: Optional[str] = None,
         approval: Optional[Mapping[str, Any]] = None,
     ) -> PipelineResult:
-        """Execute the fail-closed pipeline up to owner-approval gate (and Submitter if pre-approved)."""
+        """Withhold drafting unless an explicit finding matches the confirmed case evidence."""
         cdir = Path(case_dir).resolve()
         scout_res = await self.scout.run(
             case_id,
@@ -127,31 +157,27 @@ class PipelineRunner:
         )
 
         res_result = await self.researcher.run(case_id, cdir, workspace_dir=cdir)
+        result = PipelineResult(
+            case_id=case_id, status="no_finding", scout=scout_res, lead_analyses=analyses,
+            planner=plan_res, researcher=res_result,
+        )
         if not res_result.finding_confirmed:
-            return PipelineResult(
-                case_id=case_id,
-                status="no_finding",
-                scout=scout_res,
-                lead_analyses=analyses,
-                planner=plan_res,
-                researcher=res_result,
-            )
+            return result
 
-        fdir = cdir / "findings" / finding_id
-        (fdir / "evidence").mkdir(parents=True, exist_ok=True)
-
-        pinned_ref = ""
-        if pinned_refs:
-            pinned_ref = next((v for v in pinned_refs.values() if v), "")
+        result.status = "incomplete_finding"
+        if (finding is None or finding.case_id != case_id or res_result.case_id != case_id
+                or finding.finding_id != finding_id):
+            return result
+        pinned_ref = _verified_source_ref(cdir, detail, finding, res_result)
         if not pinned_ref:
-            for a in detail.assets:
-                if a.ref:
-                    pinned_ref = a.ref
-                    break
+            return result
 
-        fix_res: Optional[FixerResult] = None
-        if repo_dir is not None and pinned_ref:
-            fix_res = await self.fixer.run(
+        fdir = cdir / "findings" / validate_case_id(finding_id)
+        for ref in finding.evidence:
+            contracts._checked_evidence_file(fdir, ref)
+
+        if repo_dir is not None:
+            result.fixer = await self.fixer.run(
                 fdir,
                 repo_dir=repo_dir,
                 finding_id=finding_id,
@@ -160,48 +186,19 @@ class PipelineRunner:
                 case_id=case_id,
             )
 
-        import shutil
-
-        normalized_evidence: list[str] = []
-        prefix = f"findings/{finding_id}/"
-        for ref in res_result.evidence_refs:
-            rel = ref[len(prefix) :] if ref.startswith(prefix) else ref
-            if rel.startswith("evidence/"):
-                dst = fdir / rel
-                src = cdir / ref
-                if not dst.exists() and src.is_file() and not src.is_symlink():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-                if rel not in normalized_evidence:
-                    normalized_evidence.append(rel)
-
-        primary_asset = (
-            next((a.identifier for a in detail.assets if a.bounty_eligible), "")
-            or detail.summary.program_url
-        )
-        finding_rec = FindingRecord(
-            finding_id=finding_id,
-            case_id=case_id,
-            title=res_result.summary[:120] or f"Verified vulnerability in {detail.summary.name}",
-            asset=primary_asset,
-            scope_entry=primary_asset,
-            severity="high",
-            summary=res_result.summary or "Verified security vulnerability.",
-            confirmed_impact=res_result.summary or "Confirmed impact with reproducible PoC.",
-            reproduction_steps=["See reproduction.md and evidence artifacts."],
-            evidence=normalized_evidence or ["evidence/poc.txt"],
-            bounty_eligible=True,
-            fix_attached=bool(fix_res and fix_res.applied),
-        )
-        rw_res = await self.report_writer.run(
+        fix_res = result.fixer
+        result.report_writer = await self.report_writer.run(
             cdir,
             fdir,
             detail=detail,
-            finding=finding_rec,
+            finding=finding,
             fix_record=fix_res.fix_record if (fix_res and fix_res.applied) else None,
         )
 
-        rev_res = await self.reviewer.run(
+        if result.report_writer.submission_draft_path is None:
+            return result
+
+        result.reviewer = await self.reviewer.run(
             cdir,
             fdir,
             case_id=case_id,
@@ -210,63 +207,33 @@ class PipelineRunner:
             poc_command=poc_command,
             repo_dir=repo_dir,
         )
-        if rev_res.verdict != "pass":
-            return PipelineResult(
-                case_id=case_id,
-                status="review_failed",
-                scout=scout_res,
-                lead_analyses=analyses,
-                planner=plan_res,
-                researcher=res_result,
-                fixer=fix_res,
-                report_writer=rw_res,
-                reviewer=rev_res,
-            )
+        if result.reviewer.verdict != "pass":
+            result.status = "review_failed"
+            return result
 
-        so_res = await self.second_opinion.run(
+        result.second_opinion = await self.second_opinion.run(
             cdir,
             fdir,
-            reviewer_family=rev_res.reviewer_family,
+            reviewer_family=result.reviewer.reviewer_family,
             case_id=case_id,
         )
 
         if approval is None:
-            return PipelineResult(
-                case_id=case_id,
-                status="awaiting_owner_approval",
-                scout=scout_res,
-                lead_analyses=analyses,
-                planner=plan_res,
-                researcher=res_result,
-                fixer=fix_res,
-                report_writer=rw_res,
-                reviewer=rev_res,
-                second_opinion=so_res,
-            )
+            result.status = "awaiting_owner_approval"
+            return result
 
-        sub_res = await self.submitter.run(
+        result.submitter = await self.submitter.run(
             cdir,
             fdir,
             case_id=case_id,
             platform_id=detail.summary.platform,
             handle=detail.summary.handle,
-            review=rev_res.review_record,
+            review=result.reviewer.review_record,
             approval=approval,
             researcher_family=res_result.researcher_family,
         )
-        return PipelineResult(
-            case_id=case_id,
-            status=sub_res.status,
-            scout=scout_res,
-            lead_analyses=analyses,
-            planner=plan_res,
-            researcher=res_result,
-            fixer=fix_res,
-            report_writer=rw_res,
-            reviewer=rev_res,
-            second_opinion=so_res,
-            submitter=sub_res,
-        )
+        result.status = result.submitter.status
+        return result
 
 
 __all__ = [

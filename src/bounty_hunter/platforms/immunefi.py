@@ -204,7 +204,6 @@ class ImmunefiAdapter(PlatformAdapter):
             severity_levels=("low", "medium", "high", "critical"),
             required_fields=("title", "asset", "severity", "impact_tier", "summary", "impact", "reproduction_steps"),
             optional_fields=("foundry_fork_poc", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
             supports_cwe=False,
             supports_cvss=False,
         )

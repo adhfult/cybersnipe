@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
-import os
 from pathlib import Path
 
 WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-workspace')))
@@ -73,8 +74,7 @@ def already_promoted(hit: dict, promoted: dict) -> bool:
 
 
 def next_executor(state_path: Path = ROTATION) -> tuple[str, str]:
-    """Alternate executors per card, persisting the turn so restarts do not repeat one model."""
-    turn = 0
+    """Persist the turn for configured executor lists. The default has a single entry."""
     try:
         turn = int(json.loads(Path(state_path).read_text(encoding='utf-8')).get('turn') or 0)
     except (OSError, ValueError, TypeError, AttributeError):
@@ -121,38 +121,61 @@ A well-argued negative is a successful run. Do not stretch an unreachable condit
 
 
 def promote(hit: dict, program: str, runner=subprocess.run, dry_run: bool = False) -> dict | None:
+    title = (f"Research: {hit.get('repo')} — {hit.get('pattern')} at "
+             f"{Path(str(hit.get('file'))).name}:{hit.get('line')}")
+    if dry_run:
+        print(f'    would create: {title}')
+        return {'id': 'dry-run', 'title': title}
     stamp = time.strftime('%Y%m%dT%H')
     slug = re.sub(r'[^A-Za-z0-9_.-]+', '-', hit.get('repo') or 'repo').lower()
     case = WORKSPACE / 'cases' / f'research-class-{slug}-{stamp}'
-    title = (f"Research: {hit.get('repo')} — {hit.get('pattern')} at "
-             f"{Path(str(hit.get('file'))).name}:{hit.get('line')}")
     argv = ['hermes', 'kanban', '--board', BOARD, 'create', title,
             '--assignee', 'bounty-researcher', '--workspace', f'dir:{case}',
             '--max-runtime', '3h', '--max-retries', '3', '--skill', 'sdlc-review']
     model, provider = next_executor()
     argv += ['--model', model, '--provider', provider, '--body', card_body(hit, program), '--json']
-    if dry_run:
-        print(f'    would create: {title}')
-        return {'id': 'dry-run', 'title': title}
     try:
         done = runner(argv, capture_output=True, text=True, timeout=90)
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
-        print(f'    card creation failed: {(done.stderr or "").strip()[:160]}')
+        print(f'    card creation failed (exit {done.returncode})', file=sys.stderr)
         return None
     try:
         payload = json.loads(done.stdout or '{}')
     except ValueError:
-        payload = {}
-    return {'id': payload.get('id') or payload.get('task_id') or '?', 'title': title}
+        return None
+    if not isinstance(payload, dict):
+        return None
+    task_id = payload.get('id') or payload.get('task_id')
+    if not isinstance(task_id, str) or task_id.strip() in ('', '?'):
+        return None
+    return {'id': task_id.strip(), 'title': title}
+
+
+class PromotionUnconfirmed(RuntimeError):
+    """The board may have acted. Reconcile the recorded attempt before retrying."""
+
+
+def _save_history(path: Path, promoted: dict) -> None:
+    # Preserve the last complete record if the write or replacement fails.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(promoted, indent=1), encoding='utf-8')
+        staged.replace(path)
 
 
 def run(floor: int = FLOOR, cap: int = CAP, dry_run: bool = False, runner=subprocess.run,
         hits_path: Path = HITS, promoted_path: Path = PROMOTED) -> list[dict]:
     data = load(hits_path)
-    promoted = load(promoted_path)
-    keys = dict(promoted.get('keys') or {})
+    promoted_path = Path(promoted_path)
+    try:
+        promoted = json.loads(promoted_path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        promoted = {}
+    if not isinstance(promoted, dict) or not isinstance(promoted.get('keys', {}), dict):
+        raise ValueError('invalid promotion history')
+    keys = promoted.setdefault('keys', {})
     made = []
     candidates = []
     for result in data.get('results') or []:
@@ -164,7 +187,7 @@ def run(floor: int = FLOOR, cap: int = CAP, dry_run: bool = False, runner=subpro
     for hit in candidates:
         if len(made) >= cap:
             break
-        ok, why = qualify(hit, floor)
+        ok, _ = qualify(hit, floor)
         if not ok:
             continue
         if already_promoted(hit, {'keys': keys}):
@@ -173,18 +196,19 @@ def run(floor: int = FLOOR, cap: int = CAP, dry_run: bool = False, runner=subpro
         if not program:
             print(f'  skipped {hit.get("repo")} — repo is not in any active eligible source row')
             continue
+        key = f'{hit.get("repo")}:{hit.get("file")}:{hit.get("line")}'
+        # A lost CLI response must not make a possibly created card eligible for automatic retry.
+        keys[key] = {'status': 'unconfirmed', 'at': time.strftime('%Y-%m-%dT%H:%M:%S')}
+        if not dry_run:
+            _save_history(promoted_path, promoted)
         created = promote(hit, program, runner=runner, dry_run=dry_run)
         if not created:
-            continue
-        print(f'  promoted [{hit.get("score")}] {hit.get("pattern")} {hit.get("file")}:{hit.get("line")}')
+            raise PromotionUnconfirmed(f'Card creation unconfirmed for {key}. Check the board before retrying.')
+        if not dry_run:
+            keys[key] = {'card': created['id'], 'at': keys[key]['at']}
+            _save_history(promoted_path, promoted)
+            print(f'  promoted [{hit.get("score")}] {hit.get("pattern")} {hit.get("file")}:{hit.get("line")}')
         made.append({'hit': hit, 'program': program, 'card': created})
-        keys[f'{hit.get("repo")}:{hit.get("file")}:{hit.get("line")}'] = {
-            'card': created.get('id'), 'at': time.strftime('%Y-%m-%dT%H:%M:%S')}
-    if not dry_run and made:
-        try:
-            promoted_path.write_text(json.dumps({'keys': keys}, indent=1), encoding='utf-8')
-        except OSError:
-            pass
     return made
 
 
@@ -194,9 +218,13 @@ def main(argv=None) -> int:
     ap.add_argument('--cap', type=int, default=CAP)
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args(argv)
-    made = run(floor=args.floor, cap=args.cap, dry_run=args.dry_run)
+    try:
+        made = run(floor=args.floor, cap=args.cap, dry_run=args.dry_run)
+    except (OSError, ValueError, PromotionUnconfirmed) as exc:
+        print(f'promotion stopped: {exc}', file=sys.stderr)
+        return 1
     if not made:
-        print(f'no hit reached the floor ({args.floor}); nothing promoted')
+        print(f'nothing to promote this pass (floor {args.floor})')
     return 0
 
 

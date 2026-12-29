@@ -5,7 +5,6 @@ import json
 from datetime import datetime, timezone
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
 if __package__:
     from .scope_guard import MAX_SCOPE_AGE, authorize, check_fresh, matches, validate_scope

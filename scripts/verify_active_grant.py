@@ -6,12 +6,10 @@ refuses to start), and the proxy must allow the granted asset while still refusi
 else, including a different path on the same host.
 """
 import json
-import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import active_testing_grant
 import researcher_scope
 import scope_guard

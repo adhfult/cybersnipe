@@ -166,7 +166,7 @@ workspace-care status --json
 
 Reconciliation removes only the hold. It never restores a decision, starts
 a job or transmits data. Earlier schemas and arbitrary filesystem copies lack
-this marker. Upgrade those in isolation, take a new schema 3 backup and
+this marker. Upgrade those in isolation, take a new schema 4 backup and
 follow the same review procedure. No local file can prove its own freshness.
 
 ## Privacy and incident handling

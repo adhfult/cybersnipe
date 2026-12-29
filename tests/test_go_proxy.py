@@ -4,57 +4,57 @@ Go cannot dial a unix socket, so a loopback TCP relay forwards its module fetche
 proxy. The relay must add a hop, not a hole: every request still goes through proxy
 authorization, and the destination must never be the relay itself.
 """
-import importlib.util
+import io
+import json
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / 'scripts'))
-spec = importlib.util.spec_from_file_location('go_proxy', ROOT / 'scripts' / 'go_proxy.py')
-go_proxy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(go_proxy)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import go_proxy
 
 
-class DestinationTests(unittest.TestCase):
-    def test_a_plain_path_goes_to_the_configured_upstream(self):
-        # Go sends Host: proxy.golang.org; curl sends the relay's own address. Neither may cause
-        # the relay to tunnel to itself.
-        for host in ('proxy.golang.org', '127.0.0.1:43085', 'localhost:43085', ''):
+class RelayTests(unittest.TestCase):
+    def check_request(self, host, path, expected):
+        client = mock.Mock()
+        client.recv.return_value = f'GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n'.encode()
+        with mock.patch.object(go_proxy, 'scope_client', wraps=go_proxy.scope_client) as proxy:
+            proxy.get.return_value = (200, {}, b'ok')
+            proxy.connect_tunnel.side_effect = AssertionError('unexpected tunnel')
+            go_proxy._handle(client, 'modules.test')
+            proxy.get.assert_called_once_with(f'https://{expected}{path}')
+            proxy.connect_tunnel.assert_not_called()
+        self.assertTrue(client.sendall.call_args.args[0].endswith(b'\r\n\r\nok'))
+        client.close.assert_called_once()
+
+    def test_plain_path_is_routed_to_configured_upstream_except_for_explicit_host(self):
+        for host in ('127.0.0.1:43085', 'localhost:43085', ''):
             with self.subTest(host=host):
-                dest = host or 'proxy.golang.org'
-                if dest.startswith(('127.0.0.1', 'localhost')):
-                    dest = 'proxy.golang.org'
-                self.assertNotIn('127.0.0.1', dest)
-                self.assertNotIn('localhost', dest)
+                self.check_request(host, '/module/@v/list', 'modules.test')
+        self.check_request('mirror.test', '/module/@v/list', 'mirror.test')
 
     def test_module_paths_are_preserved(self):
-        # The relay must not rewrite the module protocol path.
-        for path in ('/github.com/pkg/errors/@v/list',
-                     '/github.com/pkg/errors/@v/v0.9.1.zip',
-                     '/github.com/pkg/errors/@v/v0.9.1.info',
-                     '/github.com/pkg/errors/@latest'):
-            with self.subTest(path=path):
-                self.assertTrue(path.startswith('/'))
-                self.assertIn('/@', path)
+        for suffix in ('@v/list', '@v/v0.9.1.zip', '@v/v0.9.1.info', '@latest'):
+            with self.subTest(suffix=suffix):
+                self.check_request('localhost:43085', '/example.test/pkg/' + suffix, 'modules.test')
 
-
-class RelayGuardTests(unittest.TestCase):
     def test_relay_reports_the_upstream_it_uses(self):
-        # The relay is started with --upstream; the value is echoed so a caller can verify what
-        # it is actually talking to rather than assuming.
-        import inspect
-        source = inspect.getsource(go_proxy.main)
-        self.assertIn('--upstream', source)
-        self.assertIn('proxy.golang.org', source)
-
-    def test_relay_uses_absolute_uri_not_a_tunnel(self):
-        # Directory mode refuses CONNECT (a tunnel hides the path). The relay must therefore use
-        # the plain-request path, or every module fetch is denied.
-        import inspect
-        source = inspect.getsource(go_proxy._handle)
-        self.assertIn('scope_client.get(', source)
-        self.assertNotIn('connect_tunnel(', source)
+        for args, upstream in (([], 'proxy.golang.org'), (['--upstream', 'modules.test'], 'modules.test')):
+            with self.subTest(upstream=upstream), mock.patch.object(sys, 'argv', ['go_proxy.py', *args]), \
+                    mock.patch.object(go_proxy.scope_client, 'socket_path'), \
+                    mock.patch.object(go_proxy.socket, 'socket') as socket, \
+                    mock.patch.object(go_proxy.threading, 'Thread') as thread, \
+                    redirect_stdout(io.StringIO()) as output:
+                server = socket.return_value
+                server.getsockname.return_value = ('127.0.0.1', 43210)
+                conn = mock.Mock()
+                server.accept.side_effect = [(conn, ('127.0.0.1', 12345)), KeyboardInterrupt]
+                self.assertEqual(go_proxy.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())['upstream'], upstream)
+                self.assertEqual(thread.call_args.kwargs['args'], (conn, upstream))
+                server.close.assert_called_once()
 
 
 if __name__ == '__main__':

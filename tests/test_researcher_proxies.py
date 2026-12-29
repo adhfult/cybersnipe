@@ -13,26 +13,32 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import researcher_proxies as rp
 
 
+FIXTURE_STATE = Path('/synthetic/workspace/state/researcher-proxies')
+
+
 class SocketNamingTests(unittest.TestCase):
     def test_socket_is_per_case(self):
-        a = rp.socket_for('research-alpha')
-        b = rp.socket_for('research-beta')
+        a = rp.socket_for('research-alpha', FIXTURE_STATE)
+        b = rp.socket_for('research-beta', FIXTURE_STATE)
         self.assertNotEqual(a, b)
 
     def test_socket_is_stable(self):
-        self.assertEqual(rp.socket_for('research-alpha'), rp.socket_for('research-alpha'))
+        expected = FIXTURE_STATE / 'run' / 'research-alpha' / 'proxy.sock'
+        self.assertEqual(rp.socket_for('research-alpha', FIXTURE_STATE), expected)
 
     def test_unsafe_characters_are_neutralised(self):
         # A case name must not be able to escape the state directory.
-        sock = rp.socket_for('research-../etc/passwd')
-        self.assertNotIn('..', sock.name)
-        self.assertNotIn('/', sock.name)
+        state = Path('state')
+        sock = rp.socket_for('research-../etc/passwd', state)
+        self.assertEqual(sock.parent.parent, state / 'run')
+        self.assertNotIn('..', sock.parent.name)
 
     def test_pidfile_and_audit_are_per_case(self):
         self.assertNotEqual(rp.pidfile_for('research-a'), rp.pidfile_for('research-b'))
@@ -43,24 +49,29 @@ class SocketDirectoryTests(unittest.TestCase):
     """The sandbox binds the socket's whole directory and refuses anything else in it."""
 
     def test_the_socket_sits_in_a_directory_of_its_own(self):
-        sock = rp.socket_for('research-alpha')
+        sock = rp.socket_for('research-alpha', FIXTURE_STATE)
         self.assertEqual(sock.name, 'proxy.sock')
-        self.assertEqual(rp.socket_dir_for('research-alpha'), sock.parent)
+        self.assertEqual(rp.socket_dir_for('research-alpha', FIXTURE_STATE), sock.parent)
 
     def test_two_cases_never_share_a_socket_directory(self):
         # The regression: a shared run/ directory made the second concurrent worker die with
         # "proxy socket directory must hold only the socket, found: research-<other>.sock".
-        a = rp.socket_dir_for('research-alpha')
-        b = rp.socket_dir_for('research-beta')
+        a = rp.socket_dir_for('research-alpha', FIXTURE_STATE)
+        b = rp.socket_dir_for('research-beta', FIXTURE_STATE)
         self.assertNotEqual(a, b)
         self.assertNotEqual(a, b.parent)
         self.assertNotEqual(a.parent, b)
 
     def test_long_case_names_stay_within_the_af_unix_limit(self):
         name = 'research-elastic-fleet-server-20261117T02-continuation-pass'
-        self.assertLessEqual(len(str(rp.socket_for(name))), 96)
-        self.assertEqual(rp.socket_for(name), rp.socket_for(name))
-        self.assertNotEqual(rp.socket_for(name), rp.socket_for(name + '-2'))
+        socket = rp.socket_for(name, FIXTURE_STATE)
+        self.assertLessEqual(len(os.fsencode(socket)), 96)
+        self.assertNotEqual(socket.parent.name, name)
+        self.assertNotEqual(socket, rp.socket_for(name + '-2', FIXTURE_STATE))
+
+    def test_overlong_state_directory_is_refused(self):
+        with self.assertRaisesRegex(ValueError, '96 bytes'):
+            rp.socket_for('case', Path('é' * 60))
 
     def test_preparing_leaves_only_that_cases_socket(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -84,7 +95,6 @@ class LegacySocketAdoptionTests(unittest.TestCase):
     def test_a_legacy_socket_is_moved_into_its_own_directory(self):
         # The old layout is what the running pipeline left behind; moving it keeps the listener
         # reachable (rename keeps the bound inode), so no in-flight run is interrupted.
-        import os
         import stat
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
@@ -113,16 +123,16 @@ class LegacySocketAdoptionTests(unittest.TestCase):
 class EnsureProxyTests(unittest.TestCase):
     def test_missing_scope_is_refused(self):
         with tempfile.TemporaryDirectory() as temp:
-            case = Path(temp) / 'research-none'
-            case.mkdir()
+            case = Path(temp) / 'cases' / 'research-none'
+            case.mkdir(parents=True)
             ok, message = rp.ensure_proxy(case, spawn=False)
             self.assertFalse(ok)
             self.assertIn('no researcher-scope.json', message)
 
     def test_does_not_spawn_when_disabled(self):
         with tempfile.TemporaryDirectory() as temp:
-            case = Path(temp) / 'research-x'
-            case.mkdir()
+            case = Path(temp) / 'cases' / 'research-x'
+            case.mkdir(parents=True)
             (case / rp.SCOPE_NAME).write_text('{}', encoding='utf-8')
             ok, message = rp.ensure_proxy(case, spawn=False)
             self.assertFalse(ok)
@@ -150,7 +160,9 @@ class ReapOrphansTests(unittest.TestCase):
             state = root / 'state' / 'researcher-proxies'
             state.mkdir(parents=True)
             (state / 'research-gone.pid').write_text('999999', encoding='utf-8')
-            stopped = rp.reap_orphans(set(), workspace=root)
+            with mock.patch.object(rp, '_alive', return_value=False), mock.patch.object(rp.os, 'kill') as kill:
+                stopped = rp.reap_orphans(set(), workspace=root)
+            kill.assert_not_called()
             self.assertIn('research-gone', stopped)
             self.assertFalse((state / 'research-gone.pid').exists())
 
@@ -160,7 +172,9 @@ class ReapOrphansTests(unittest.TestCase):
             state = root / 'state' / 'researcher-proxies'
             state.mkdir(parents=True)
             (state / 'research-live.pid').write_text('999999', encoding='utf-8')
-            rp.reap_orphans({'research-live'}, workspace=root)
+            with mock.patch.object(rp.os, 'kill') as kill:
+                rp.reap_orphans({'research-live'}, workspace=root)
+            kill.assert_not_called()
             self.assertTrue((state / 'research-live.pid').exists())
 
 

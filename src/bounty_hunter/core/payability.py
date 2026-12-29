@@ -288,7 +288,6 @@ def screen_payability(
         )
 
     assets = record.get("assets")
-    app_logic_ok = True
     if isinstance(assets, list) and assets:
         ok_asset, asset_reason = _check_slsa_and_asset_eligibility(assets, handle, hint, app_logic)
         if not ok_asset:
@@ -310,7 +309,6 @@ def screen_payability(
         max_payout=max_payout(record),
         code_only_downgrade=severity_ceiling(policy),
         accepted_currency=currency,
-        app_logic_eligible=app_logic_ok,
     )
 
 

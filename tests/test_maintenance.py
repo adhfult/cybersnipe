@@ -127,7 +127,6 @@ def test_uncommitted_process_death_and_lock_timeout(tmp_path):
 import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("BEGIN IMMEDIATE")
-db.execute("UPDATE notifications_outbox SET attempts=99")
 db.execute("INSERT INTO notifications_outbox(event_id,kind,fingerprint,payload_json,created_at) "
            "VALUES ('event','sample','value','{}','2026-01-01T00:00:00Z')")
 os._exit(37)

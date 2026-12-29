@@ -31,7 +31,6 @@ class SlitherSDK(BaseToolSDK):
 
     tool_name = "slither"
     binary_names = ("slither",)
-    expected_version_substring = ""
 
     def analyze(
         self,

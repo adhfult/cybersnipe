@@ -26,7 +26,6 @@ from bounty_hunter.llm import (
     FamilyExclusionError,
     GeminiProvider,
     InsufficientConsensusError,
-    LLMRoute,
     LLMRouter,
     LiteLLMProvider,
     OpenAICompatProvider,
@@ -976,7 +975,6 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
         self.assertEqual(len(opinions), 2)
         families = {c.family for c in opinions}
         self.assertEqual(families, {"deepseek", "qwen"})
-        self.assertNotIn("gemini", families)
 
     def test_from_yaml_loads_routing_example_config(self) -> None:
         example = Path(__file__).resolve().parent.parent / "config" / "routing.example.yaml"

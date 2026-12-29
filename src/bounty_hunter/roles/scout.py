@@ -169,7 +169,6 @@ class ScoutRole:
         contracts.verify_scout_handoff(case_dir, case_id)
         return ScoutResult(
             case_id=case_id,
-            selected=None,
             handoff_path=handoff_path,
             handoff_valid=True,
             reason=reason,

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import threading
-import time
 import unittest
-from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -26,7 +24,6 @@ from bounty_hunter.core.models import (
     ProgramSummary,
     Role,
     ScopeAsset,
-    TaskRecord,
     TaskStatus,
     utc_now,
 )
@@ -50,7 +47,7 @@ from bounty_hunter.platforms import (
     IntigritiAdapter,
     ProgramRegistry,
 )
-from bounty_hunter.platforms.duplicates import DuplicateSearchService
+from bounty_hunter.platforms.duplicates import DuplicateSearchReport, DuplicateSearchService
 from bounty_hunter.sandboxes.base import CommandResult, ExecutionSandbox, PreflightResult, SandboxSpec
 from bounty_hunter.security import contracts, fix_guard
 
@@ -63,7 +60,6 @@ def _load_fixture(name: str) -> Any:
 
 
 class _ScriptedLLMProvider(LLMProvider):
-    """Deterministic async mock LLMProvider keyed by queued responses or callback."""
 
     def __init__(
         self,
@@ -71,13 +67,11 @@ class _ScriptedLLMProvider(LLMProvider):
         name: str,
         family: str,
         responses: Sequence[Completion] = (),
-        handler: Any = None,
         local: bool = True,
     ) -> None:
         self._name = name
         self._family = family
         self._responses = list(responses)
-        self._handler = handler
         self._local = local
         self.calls: list[dict[str, Any]] = []
 
@@ -116,11 +110,6 @@ class _ScriptedLLMProvider(LLMProvider):
                 "response_format": response_format,
             }
         )
-        if self._handler is not None:
-            comp = self._handler(messages, tools, model)
-            if asyncio.iscoroutine(comp):
-                comp = await comp
-            return comp
         if not self._responses:
             return Completion(content="done", model=model, provider=self._name, family=self._family)
         comp = self._responses.pop(0)
@@ -140,7 +129,6 @@ class _LocalCaseSandbox(ExecutionSandbox):
 
     def __init__(self, spec: SandboxSpec) -> None:
         self._spec = spec
-        self.commands: list[str] = []
 
     @property
     def spec(self) -> SandboxSpec:
@@ -161,7 +149,6 @@ class _LocalCaseSandbox(ExecutionSandbox):
         timeout: Optional[int] = None,
         stdin_data: Optional[str] = None,
     ) -> CommandResult:
-        self.commands.append(command)
         target_cwd = self.spec.workspace or self.spec.case_dir
         if self.spec.profile_name in ("reviewer_ro", "submitter_ro", "scout_ro"):
             if "rm " in command or "touch /workspace/case" in command:
@@ -362,6 +349,12 @@ class RolesEndToEndTests(unittest.TestCase):
             target_asset="https://github.com/ml-org/inference",
             ev_score=5.0,
         )
+
+        missing = asyncio.run(LeadAnalystRole().analyze_lead(lead_good, program=detail))
+        self.assertFalse(missing.accepted)
+        self.assertFalse(missing.reachable)
+        self.assertEqual(missing.confidence, 0.0)
+        self.assertEqual(missing.disqualified_reason, "assessment unavailable")
 
         triaged = asyncio.run(
             analyst.triage_batch(
@@ -649,7 +642,6 @@ class RolesEndToEndTests(unittest.TestCase):
             ws = Path(tmp)
             store = Store(ws / "state" / "pipeline.db")
             try:
-                fsm = StateMachine(store)
                 reg = _build_offline_registry()
                 adapter = reg.get_adapter("huntr")
                 assert adapter is not None
@@ -927,6 +919,17 @@ class RolesEndToEndTests(unittest.TestCase):
                     bounty_eligible=True,
                     fix_attached=True,
                 )
+                with mock.patch.object(dup_svc, "search", return_value=DuplicateSearchReport(
+                    hits=(), sources_queried=("one",), errors={"two": "unavailable"},
+                )):
+                    partial = asyncio.run(ReportWriterRole(reg, duplicate_service=dup_svc).run(
+                        case_dir, finding_dir, detail=detail, finding=finding_rec,
+                    ))
+                    packet = json.loads(partial.finding_json_path.read_text())
+                    self.assertEqual(packet["duplicate_check"]["status"], "incomplete")
+                    self.assertIsNone(partial.submission_draft_path)
+                    self.assertFalse((finding_dir / "submission_draft.json").exists())
+
                 rw_res = asyncio.run(
                     ReportWriterRole(reg, router=router, duplicate_service=dup_svc).run(
                         case_dir,
@@ -1041,18 +1044,12 @@ class RolesEndToEndTests(unittest.TestCase):
                 with self.assertRaises(contracts.ContractDenied):
                     submitter.validate_submitted_url("huntr", "https://evil.example/bounties/123")
 
-                # Second use of consumed approval MUST fail closed!
-                with self.assertRaises(contracts.ContractDenied):
-                    asyncio.run(
-                        submitter.run(
-                            case_dir,
-                            finding_dir,
-                            case_id=case_id,
-                            platform_id="huntr",
-                            review=rev_res.review_record,
-                            approval=approval_data,
-                        )
-                    )
+                # Keep the recipient and material identical to isolate replay protection.
+                with self.assertRaisesRegex(contracts.ContractDenied, "decision is no longer valid"):
+                    asyncio.run(submitter.run(
+                        case_dir, finding_dir, case_id=case_id, platform_id="huntr", handle="ml-inference",
+                        review=rev_res.review_record, approval=approval_data,
+                    ))
 
                 # Verify SecondOpinion fails closed if < 2 non-reviewer families exist
                 router_one_fam = LLMRouter(
@@ -1115,12 +1112,6 @@ class RolesEndToEndTests(unittest.TestCase):
                 )
                 with self.assertRaises(contracts.ContractDenied):
                     asyncio.run(SecondOpinionRole(router_dissent).run(case_dir, finding_dir, reviewer_family="google"))
-                # Restore concurring second-opinion.md so downstream submit_gate stays valid
-                (case_dir / "second-opinion.md").write_text(
-                    "# Second Opinion\n\n## deepseek-reasoner (deepseek)\nSECOND OPINION: CONCUR\n\n"
-                    "## qwen/qwen3-coder (qwen)\nSECOND OPINION: CONCUR\n",
-                    encoding="utf-8",
-                )
 
                 # External destinations always fail before any browser work.
                 browser = mock.AsyncMock()
@@ -1131,7 +1122,7 @@ class RolesEndToEndTests(unittest.TestCase):
                         target_submit_url="https://example.test/"))
                 browser.run_job.assert_not_called()
 
-                # Smoke-check PipelineRunner end-to-end orchestration
+                # The pipeline needs an explicit finding and an independently executed check.
                 runner_case = ws / "cases" / "case-runner-e2e"
                 runner_case.mkdir(parents=True)
                 runner_repo = _make_vuln_repo(runner_case / "repo")
@@ -1342,9 +1333,23 @@ class RolesEndToEndTests(unittest.TestCase):
                         ],
                         repo_dir=runner_repo,
                         finding_id="F-RUN",
+                        finding=replace(finding_rec, case_id="case-runner-e2e", finding_id="F-RUN",
+                                        evidence=["evidence/poc.txt"], fix_attached=False),
+                        poc_command="cd repo && python3 -m unittest discover -s tests",
                     )
                 )
                 self.assertEqual(pipe_res.status, "awaiting_owner_approval")
+                self.assertTrue(pipe_res.reviewer.review_record["independent_reproduction"])
+                # Replay the already completed upstream stages without an explicit finding.
+                with mock.patch.object(runner.scout, "run", return_value=pipe_res.scout), \
+                        mock.patch.object(runner.planner, "plan", return_value=pipe_res.planner), \
+                        mock.patch.object(runner.researcher, "run", return_value=pipe_res.researcher), \
+                        mock.patch.object(runner.report_writer, "run") as writer:
+                    incomplete = asyncio.run(runner.run_case(
+                        "case-runner-e2e", runner_case, finding_id="F-RUN",
+                    ))
+                    self.assertEqual(incomplete.status, "incomplete_finding")
+                    writer.assert_not_called()
                 self.assertIsNotNone(pipe_res.second_opinion)
 
                 # A newly generated workspace has no registered owner decision.
@@ -1655,7 +1660,7 @@ class Wave3BHardeningRegressionTests(unittest.TestCase):
                     model="gemini-2.5-pro",
                     family="google",
                 )
-            ],
+            ] * 3,
             local=False,
         )
         router = LLMRouter(
@@ -1720,6 +1725,18 @@ class Wave3BHardeningRegressionTests(unittest.TestCase):
             )
             self.assertEqual(res.verdict, "pass")
             self.assertEqual(recorded_cwds, ["/workspace/case"])
+            reviewer = ReviewerRole(router, sandbox_factory=_SpySandbox)
+            fields = dict(case_id="c1", finding_id="F-1", researcher_family="llama_cpp")
+            skipped = asyncio.run(reviewer.run(cdir, fdir, **fields))
+            self.assertEqual(skipped.verdict, "fail")
+            self.assertFalse(skipped.review_record["independent_reproduction"])
+            self.assertEqual(recorded_cwds, ["/workspace/case"])
+            packet = json.loads((fdir / "finding.json").read_text())
+            packet["duplicate_check"]["errors"] = {"source": "incomplete"}
+            (fdir / "finding.json").write_text(json.dumps(packet))
+            incomplete = asyncio.run(reviewer.run(cdir, fdir, poc_command="test", **fields))
+            self.assertEqual(incomplete.verdict, "fail")
+            self.assertFalse(incomplete.review_record["duplicate_check_confirmed"])
 
     def test_build_scope_dict_fails_closed_when_verified_at_missing(self) -> None:
         from bounty_hunter.roles._common import build_scope_dict

@@ -490,7 +490,9 @@ def read_review_verdict(case_dir: Path | str) -> tuple[str | None, Any]:
             data = json.loads(raw)
         except ValueError as exc:
             return None, f"{path.name} is not valid JSON: {exc}"
-        decision = str((data or {}).get("decision") or (data or {}).get("verdict") or "").strip().lower()
+        if not isinstance(data, dict):
+            return None, f"{path.name} must be a JSON object"
+        decision = str(data.get("decision") or data.get("verdict") or "").strip().lower()
     else:
         decision = _decision_from_lines(raw)
     for word in DECISIONS:
@@ -558,6 +560,15 @@ def check_review(
 # --- 5. Second opinion freshness & >=2 distinct-family gate ---------------
 
 
+def second_opinion_verdict(text: str) -> str:
+    """An explicit but empty or malformed verdict cannot count as concurrence."""
+    lines = [line.strip().upper() for line in text.splitlines()
+             if line.strip().upper().startswith("SECOND OPINION:")]
+    if not lines:
+        return ""
+    return "CONCUR" if lines == ["SECOND OPINION: CONCUR"] else "DISSENT"
+
+
 def _parse_second_opinion_md(text: str) -> list[dict[str, str]]:
     sections: list[dict[str, str]] = []
     current_model = ""
@@ -569,12 +580,7 @@ def _parse_second_opinion_md(text: str) -> list[dict[str, str]]:
         if not current_model:
             return
         body = "\n".join(current_lines)
-        verdict = ""
-        for ln in current_lines:
-            up = ln.strip().upper()
-            if up.startswith("SECOND OPINION:"):
-                verdict = up.split(":", 1)[1].strip().split()[0].strip(".,;:")
-                break
+        verdict = second_opinion_verdict(body)
         family = infer_model_family(current_model, current_hint)
         sections.append(
             {

@@ -2,32 +2,39 @@
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
 import json
 from pathlib import Path
 import sys
 
 from . import __version__
-from .core import history
 from .core.diagnostics import INPUT_ERRORS, checkup, resolve_workspace, status
 from .core.recovery import snapshot
 
 
-def _parser():
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def _parser(*, status_only=False):
+    # argparse otherwise loads terminal-size and compression helpers even for a pipe.
+    formatter = argparse.HelpFormatter
+    if status_only and sys.stdout is not None and not sys.stdout.isatty():
+        formatter = partial(argparse.HelpFormatter, width=80)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=formatter)
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
     def command(name, help_text, *, workspace=True, output=True):
-        sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        sub = commands.add_parser(name, help=help_text, allow_abbrev=False, formatter_class=formatter)
         if workspace:
             sub.add_argument("--workspace", type=Path, help="existing directory or set BOUNTY_WORKSPACE")
         if output:
             sub.add_argument("--json", action="store_true")
         return sub
 
-    command("doctor", "show local runtime capabilities", workspace=False)
+    if not status_only:
+        command("doctor", "show local runtime capabilities", workspace=False)
     health = command("status", "read-only unless --record is supplied")
     health.add_argument("--record", action="store_true", help="save aggregate measurements locally")
+    if status_only:
+        return parser
     prune = command("prune", "preview removal of diagnostic samples only")
     prune.add_argument("--days", type=int, default=30)
     prune.add_argument("--apply", action="store_true")
@@ -136,7 +143,6 @@ def _single(args, now):
         if args.accept is not None:
             raise ValueError("unexpected acceptance")
         return checkpoints.inspect(workspace, expect=args.expect)
-    samples = workspace / "state/diagnostics.sqlite3"
     if args.command in {"configure", "tick"}:
         from .core.plans import configure, inspect_plan, tick
         if args.command == "configure":
@@ -144,11 +150,15 @@ def _single(args, now):
         return inspect_plan(workspace, now) if args.dry_run else tick(workspace, now)
     if args.command == "checkup":
         return checkup(workspace, args.backup, max_age_hours=args.max_age_hours, now=now)
+    samples = workspace / "state/diagnostics.sqlite3"
     if args.command == "status":
         report = status(workspace)
         if args.record:
+            from .core import history
             history.record(samples, report, now)
         return report
+
+    from .core import history
     if args.command == "history":
         return history.recent(samples, args.limit)
     if args.command == "prune":
@@ -181,7 +191,9 @@ def _schedule(args):
 
 
 def main(argv=None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # Frequent status checks only need the status subparser. Keep one flag definition.
+    args = _parser(status_only=argv[:1] == ["status"]).parse_args(argv)
     now = datetime.now(timezone.utc)
     result = {"schema_version": 1, "operation": args.command, "at": now.isoformat()}
     try:

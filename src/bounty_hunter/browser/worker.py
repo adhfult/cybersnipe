@@ -230,8 +230,6 @@ class LightpandaPageObserver:
             raw_text=res.raw_text,
             extracted_json=extracted,
             policy_evidence=quote,
-            captcha_or_wall=False,
-            error="",
         )
 
     def observe(

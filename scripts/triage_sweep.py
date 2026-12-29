@@ -6,7 +6,7 @@ verdict that says "no finding" costs exactly as much attention as one that says 
 turns each triage card into one of two outcomes:
 
   * the case has finding/finding.json, or a verdict that claims a finding
-        -> create a reviewer card (bounded: REVIEW_CAP per run, oldest first, never a duplicate)
+        -> recommend a reviewer card (bounded: REVIEW_CAP per run, oldest first, never a duplicate)
   * the case has a verdict and no finding
         -> archive the card with the reason recorded, so the queue shrinks honestly
 
@@ -23,7 +23,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 BOARD_DB = Path(os.environ.get('HERMES_KANBAN_HOME', str(Path.home() / '.hermes'))) / 'kanban' / 'boards' / 'bug-bounty' / 'kanban.db'
@@ -113,7 +112,7 @@ def enqueue_verdict_cards(cases: list[Path], cap: int, hermes: str) -> int:
             made += 1
             print(f'verdict card -> {case.name}')
         else:
-            print(f'failed to enqueue {case.name}: {proc.stderr.strip()[:120]}')
+            print(f'failed to enqueue {case.name}', file=sys.stderr)
     return made
 
 
@@ -129,16 +128,6 @@ def block_missing_verdicts(plans: list[tuple[str, str, str]], hermes: str) -> in
     if pending:
         print(f'{pending} triage card(s) still need a verdict; backfill enqueues one per sweep')
     return pending
-    for outcome, tid, why in plans:  # pragma: no cover - retained for reference
-        if outcome != 'hold' or 'no verdict written yet' not in why:
-            continue
-        # `block` takes the reason positionally; --reason silently fails, which is how 21 cards
-        # stayed in triage the first time this ran.
-        subprocess.run([hermes, 'kanban', '--board', 'bug-bounty', 'block', tid,
-                        'no_verdict: research ended without writing verdict.md'],
-                       check=False, capture_output=True)
-        blocked += 1
-    return blocked
 
 
 def main() -> int:
@@ -148,7 +137,7 @@ def main() -> int:
     ap.add_argument('--backfill', type=int, default=0,
                     help='create this many verdict-only cards for triage cases with no verdict')
     ap.add_argument('--block-missing', action='store_true',
-                    help='block triage cards that never wrote a verdict.md')
+                    help='count triage cards with no verdict (read only)')
     args = ap.parse_args()
 
     conn = sqlite3.connect(f'file:{BOARD_DB}?mode=ro', uri=True)
@@ -177,8 +166,9 @@ def main() -> int:
             reviews += 1
         plan.append((outcome, tid, why))
 
+    conn.close()
     for outcome, tid, why in plan:
-        print(f'{outcome:8} {tid}  {why}')
+        print(f'plan {outcome:8} {tid}  {why}')
 
     if args.dry_run:
         print(f'\n[plan only] {sum(1 for o, _, _ in plan if o == "review")} review(s), '
@@ -186,23 +176,29 @@ def main() -> int:
               f'{sum(1 for o, _, _ in plan if o == "hold")} hold(s)')
         return 0
 
+    failed = False
     if args.backfill:
         missing = [Path(ws_map[tid]) for outcome, tid, why in plan
                    if 'no verdict written yet' in why and tid in ws_map]
-        made = enqueue_verdict_cards([c for c in missing if c and c.is_dir()], args.backfill, HERMES)
+        eligible = [case for case in missing if case.is_dir()]
+        made = enqueue_verdict_cards(eligible, args.backfill, HERMES)
+        failed = made < min(len(eligible), args.backfill)
         print(f'backfill: {made} verdict card(s) created')
 
     if args.block_missing:
-        n = block_missing_verdicts(plan, HERMES)
-        print(f'blocked {n} triage card(s) with no verdict')
+        block_missing_verdicts(plan, HERMES)
 
     for outcome, tid, why in plan:
         if outcome == 'archive':
-            subprocess.run([HERMES, 'kanban', '--board', 'bug-bounty', 'archive', tid,
+            result = subprocess.run([HERMES, 'kanban', '--board', 'bug-bounty', 'archive', tid,
                             '--reason', f'triage_sweep: {why}'], check=False,
                            capture_output=True)
-            print(f'archived {tid}: {why}')
-    return 0
+            if result.returncode:
+                print(f'archive failed for {tid}', file=sys.stderr)
+                failed = True
+            else:
+                print(f'archived {tid}: {why}')
+    return int(failed)
 
 
 if __name__ == '__main__':

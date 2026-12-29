@@ -6,6 +6,7 @@ import asyncio
 import json
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -23,12 +24,10 @@ class _StubObserver:
 
     def __init__(self, pages: dict[str, dict]):
         self.pages = pages
-        self.calls: list[str] = []
 
     def observe(self, url: str, *, platform_id: str = "", handle: str = ""):
         from bounty_hunter.platforms.base import ObservedPage
 
-        self.calls.append(url)
         data = self.pages.get(url) or self.pages.get(handle) or {}
         return ObservedPage(
             url=url,
@@ -415,7 +414,6 @@ class PlatformContractTests(unittest.TestCase):
             HackerOneAdapter,
             ImmunefiAdapter,
             IntigritiAdapter,
-            PlatformIdentity,
             YesWeHackAdapter,
         )
 
@@ -516,7 +514,6 @@ class PlatformContractTests(unittest.TestCase):
         # Re-enable hackerone and test cross-platform dedup routing:
         # shared-org/shared-lib exists on unpaid hackerone:acme-vdp AND paid bugcrowd:fintech-pay
         reg.register(adapters["hackerone"][0], enabled=True)
-        h1_vdp = adapters["hackerone"][0].fetch_program_detail("acme-cloud")
         # Build explicit unpaid VDP sharing github.com/shared-org/shared-lib
         vdp_detail = ProgramDetail(
             summary=ProgramSummary(
@@ -577,7 +574,6 @@ class PlatformContractTests(unittest.TestCase):
             "https://hackerone.com/reports/7",
         )
         self.assertIsNone(reg.canonical_report_url("unknown_plat", "https://example.com/1"))
-        self.assertIsNotNone(h1_vdp)
 
     def test_async_duplicate_search_service_fanout_and_dedup(self):
         from bounty_hunter.platforms.duplicates import DuplicateSearchService
@@ -767,11 +763,14 @@ class PlatformContractTests(unittest.TestCase):
         self.assertIsNone(reg.resolve_best_program_for_origin("https://ineligible.mixed.test"))
 
         # 4. Handle validation rejects path traversal / query / fragment / backslash, and H1 uses json.dumps
+        transport = mock.Mock(side_effect=AssertionError("invalid handle reached the network"))
+        h1 = HackerOneAdapter(fetcher=transport)
         for bad_handle in ("../other", "foo?bar=1", "foo#frag", "foo\\bar", "bad handle", ""):
             with self.assertRaises(ValueError):
                 bc_adp.fetch_program_detail(bad_handle)
             with self.assertRaises(ValueError):
-                HackerOneAdapter().fetch_program_detail(bad_handle)
+                h1.fetch_program_detail(bad_handle)
+        transport.assert_not_called()
 
         # 5. Elastic-style scoped exclusion with positive payout range MUST remain eligible
         elastic_gql = {

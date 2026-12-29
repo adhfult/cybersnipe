@@ -50,8 +50,6 @@ def main() -> int:
         seen = json.loads(SEEN.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         seen = {}
-    found = 0
-    checked_hosts = 0
     for domain in batch:
         result = takeover_scan.scan(domain, limit=HOSTS_PER_DOMAIN)
         if debug:
@@ -65,8 +63,6 @@ def main() -> int:
                 continue
             seen[key] = {'service': cand.get('service'), 'status': cand.get('status')}
             tag = 'SUSPECT' if cand.get('unverified') else 'TAKEOVER CANDIDATE'
-            if not cand.get('unverified'):
-                found += 1
             print(f'{tag} {cand.get("host")} -> {cand.get("cname")} ({cand.get("service")}, '
                   f'HTTP {cand.get("status")}) {cand.get("evidence","")[:80]}')
         # Same pass, same budget: CORS and OAuth-redirect checks on the apex and a couple of hosts.
@@ -74,10 +70,8 @@ def main() -> int:
         for host in hosts[:4]:
             try:
                 for hit in exposure_checks.scan_host(host):
-                    checked_hosts += 1
                     if hit.get('unverified'):
                         continue
-                    found += 1
                     print(f'CANDIDATE {hit["kind"]} {hit["url"]} (HTTP {hit["status"]}) '
                           f'{hit.get("note","")[:80]}')
             except Exception:  # noqa: BLE001 - one host must not stop the pass

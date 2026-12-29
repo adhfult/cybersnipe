@@ -13,7 +13,7 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from urllib.parse import urlsplit
 from datetime import timedelta
 from pathlib import Path
@@ -27,6 +27,7 @@ from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import Role, TaskRecord, TaskStatus, utc_now
 from bounty_hunter.core.notifications import NotificationDispatcher, NotificationOutbox
 from bounty_hunter.core.orchestrator import Orchestrator, TaskRunner, read_available_ram_mb
+from bounty_hunter.core.policy import limits
 from bounty_hunter.core.prompts import PromptComposer
 from bounty_hunter.core.state_machine import StateMachine, recover_dead_workers
 from bounty_hunter.core.store import Store
@@ -217,7 +218,6 @@ def _run_doctor(args: argparse.Namespace) -> int:
         ok, msg = _probe_llama_health(llama_url)
         checks.append({"name": "llama_cpp", "status": "ok" if ok else "warn", "detail": f"{llama_url}: {msg}"})
 
-    # Config & prompt validation
     for diag in validate_configs(ws):
         checks.append({"name": f"config:{diag.file}", "status": diag.level, "detail": diag.message})
 
@@ -469,18 +469,26 @@ def _build_task_runner(
     return _run_task
 
 
+@contextmanager
+def _locked_store(ws: Path, name: str):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(WorkspaceLock(ws, name))
+        except LockContentionError as exc:
+            print(f"SKIP: {exc}", file=sys.stderr)
+            yield None
+            return
+        with closing(Store(_db_path(ws))) as store:
+            yield store
+
+
 def _run_sync(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
     cfg = load_workspace_config(ws)
     fdir = Path(args.fixtures_dir).resolve() if args.fixtures_dir else None
-    try:
-        lock = WorkspaceLock(ws, "sync")
-        lock_ctx = lock.__enter__()
-    except LockContentionError as exc:
-        print(f"SKIP: {exc}", file=sys.stderr)
-        return 0
-    store = Store(_db_path(ws))
-    try:
+    with _locked_store(ws, "sync") as store:
+        if store is None:
+            return 0
         reg = _build_registry(fixtures_dir=fdir, config=cfg)
         scout = ScoutRole(reg, store=store, job_name=getattr(args, "job", None), workspace=ws, config=cfg)
         snap_path = ws / "state" / "catalog_snapshot.json"
@@ -529,21 +537,17 @@ def _run_sync(args: argparse.Namespace) -> int:
         else:
             print(f"Synced {len(summaries)} program(s) across {len(payload['platforms'])} platform(s); {len(diffs)} diff(s).")
         return 0
-    finally:
-        store.close()
-        lock_ctx.release()
 
 
 def _run_diff(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
-    store = Store(_db_path(ws))
-    try:
+    with Store.preview(_db_path(ws)) as store:
         cutoff = (utc_now() - timedelta(hours=max(1, int(args.hours)))).isoformat()
         rows = store.conn.execute(
             "SELECT program_key, added_json, removed_json, changed_json, recorded_at "
             "FROM scope_diffs WHERE recorded_at >= ? ORDER BY id DESC",
             (cutoff,),
-        ).fetchall()
+        ).fetchall() if store else []
         diffs = [
             {
                 "program_key": r["program_key"],
@@ -554,16 +558,14 @@ def _run_diff(args: argparse.Namespace) -> int:
             }
             for r in rows
         ]
-        if args.json:
-            print(json.dumps({"diffs": diffs, "count": len(diffs)}, indent=2))
-        else:
-            if not diffs:
-                print("No scope diffs recorded in window.")
-            for d in diffs:
-                print(f"{d['recorded_at']} {d['program_key']}: +{len(d['added'])} ~{len(d['changed'])} -{len(d['removed'])}")
-        return 0
-    finally:
-        store.close()
+    if args.json:
+        print(json.dumps({"diffs": diffs, "count": len(diffs)}, indent=2))
+    else:
+        if not diffs:
+            print("No scope diffs recorded in window.")
+        for d in diffs:
+            print(f"{d['recorded_at']} {d['program_key']}: +{len(d['added'])} ~{len(d['changed'])} -{len(d['removed'])}")
+    return 0
 
 
 def _queue_check(store, fsm):
@@ -588,12 +590,12 @@ def _preview(args, ws, cfg, gate):
     }
     try:
         with Store.preview(_db_path(ws)) as view:
-            queued, ready, blocked = _queue_check(view, StateMachine(view)) if view else ([], [], [])
+            queued, ready, blocked = _queue_check(view, StateMachine(view, scope_age=limits(cfg).scope)) if view else ([], [], [])
             payload.update(queued_total=len(queued), dispatchable=ready, blocked=blocked)
             if args.command == "run":
                 payload["queued_tasks"] = [t.task_id for t in queued]
                 payload["effective_concurrency"] = Orchestrator(
-                    view, StateMachine(view),
+                    view, StateMachine(view, scope_age=limits(cfg).scope),
                     max_workers=args.max_workers if args.max_workers is not None else cfg.max_concurrent_workers,
                     min_free_ram_mb_per_worker=cfg.min_free_ram_mb_per_worker,
                 ).effective_concurrency()
@@ -622,15 +624,10 @@ def _run_queue_command(args: argparse.Namespace) -> int:
 
 
 def _run_tick(args, ws, cfg) -> int:
-    try:
-        lock = WorkspaceLock(ws, "tick")
-        lock_ctx = lock.__enter__()
-    except LockContentionError as exc:
-        print(f"SKIP: {exc}", file=sys.stderr)
-        return 0
-    store = Store(_db_path(ws))
-    try:
-        fsm = StateMachine(store)
+    with _locked_store(ws, "tick") as store:
+        if store is None:
+            return 0
+        fsm = StateMachine(store, scope_age=limits(cfg).scope)
         recovered = recover_dead_workers(store)
         queued, dispatchable, blocked = _queue_check(store, fsm)
         delivery = _build_dispatcher(ws, store, cfg).flush()
@@ -650,9 +647,6 @@ def _run_tick(args, ws, cfg) -> int:
         else:
             print(f"[LIVE] queued={len(queued)} dispatchable={len(dispatchable)} recovered={len(recovered)}")
         return 0
-    finally:
-        store.close()
-        lock_ctx.release()
 
 
 def _run_orchestrator(args, ws, cfg) -> int:
@@ -664,16 +658,10 @@ def _run_orchestrator(args, ws, cfg) -> int:
         else cfg.poll_interval_seconds
     )
 
-    try:
-        lock = WorkspaceLock(ws, "orchestrator")
-        lock_ctx = lock.__enter__()
-    except LockContentionError as exc:
-        print(f"SKIP: {exc}", file=sys.stderr)
-        return 0
-
-    store = Store(_db_path(ws))
-    try:
-        fsm = StateMachine(store)
+    with _locked_store(ws, "orchestrator") as store:
+        if store is None:
+            return 0
+        fsm = StateMachine(store, scope_age=limits(cfg).scope)
         recovered = recover_dead_workers(store)
         dispatcher = _build_dispatcher(ws, store, cfg)
         runner = _build_task_runner(ws, store, fsm, cfg, job_name=job_name)
@@ -717,7 +705,12 @@ def _run_orchestrator(args, ws, cfg) -> int:
                     except (NotImplementedError, RuntimeError):
                         pass
 
-        asyncio.run(_execute_live())
+        try:
+            asyncio.run(_execute_live())
+        except ExceptionGroup:
+            print(json.dumps({"error": "orchestrator_failed"}) if args.json else
+                  "Orchestration failed. Check the task state before resuming.")
+            return 1
         payload = {
             "dispatch_enabled": True,
             "dry_run": False,
@@ -731,22 +724,19 @@ def _run_orchestrator(args, ws, cfg) -> int:
         else:
             print("Orchestrator drained queued tasks." if args.once else "Orchestrator stopped cleanly.")
         return 0
-    finally:
-        store.close()
-        lock_ctx.release()
 
 
 def _run_status(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
-    store = Store(_db_path(ws))
-    try:
-        tasks = store.list_tasks()
+    with Store.preview(_db_path(ws)) as store:
+        tasks = store.list_tasks() if store else []
         by_status: dict[str, int] = {}
         for t in tasks:
             by_status[t.status.value] = by_status.get(t.status.value, 0) + 1
-        prog_count = int(store.conn.execute("SELECT COUNT(*) FROM programs").fetchone()[0])
-        cash_count = int(store.conn.execute("SELECT COUNT(*) FROM programs WHERE cash_paying = 1").fetchone()[0])
-        daily_spend = store.get_daily_spend()
+        prog_count, cash_count = store.conn.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE cash_paying = 1) FROM programs"
+        ).fetchone() if store else (0, 0)
+        daily_spend = store.get_daily_spend() if store else 0.0
         payload = {
             "workspace": str(ws),
             "dispatch_enabled": dispatch_policy(load_workspace_config(ws))["effective"] == "Enabled",
@@ -756,25 +746,22 @@ def _run_status(args: argparse.Namespace) -> int:
             "programs_cash_paying": cash_count,
             "daily_spend_usd": round(daily_spend, 4),
         }
-        if args.json:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(
-                f"Workspace: {ws} | Dispatch: {'ON' if payload['dispatch_enabled'] else 'OFF'}\n"
-                f"Tasks: {len(tasks)} {by_status}\n"
-                f"Programs: {prog_count} ({cash_count} cash-paying) | Daily LLM spend: ${daily_spend:.4f}"
-            )
-        return 0
-    finally:
-        store.close()
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"Workspace: {ws} | Dispatch: {'ON' if payload['dispatch_enabled'] else 'OFF'}\n"
+            f"Tasks: {len(tasks)} {by_status}\n"
+            f"Programs: {prog_count} ({cash_count} cash-paying) | Daily LLM spend: ${daily_spend:.4f}"
+        )
+    return 0
 
 
 def _run_board(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
-    store = Store(_db_path(ws))
-    try:
+    with Store.preview(_db_path(ws)) as store:
         status_filter = TaskStatus(args.status) if args.status else None
-        tasks = store.list_tasks(case_id=args.case_id, status=status_filter)
+        tasks = store.list_tasks(case_id=args.case_id, status=status_filter) if store else []
         if args.role:
             tasks = [t for t in tasks if t.role.value == args.role.strip().lower()]
         if args.platform:
@@ -785,7 +772,7 @@ def _run_board(args: argparse.Namespace) -> int:
                 if case and case.program_key.startswith(f"{plat}:"):
                     filtered.append(t)
             tasks = filtered
-        edges = store.list_edges(args.case_id)
+        edges = store.list_edges(args.case_id) if store else []
         rows = [
             {
                 "task_id": t.task_id,
@@ -800,16 +787,14 @@ def _run_board(args: argparse.Namespace) -> int:
             }
             for t in tasks
         ]
-        if args.json:
-            print(json.dumps({"tasks": rows, "edges": edges}, indent=2))
-        else:
-            if not rows:
-                print("Board has no matching tasks.")
-            for r in rows:
-                print(f"{r['task_id']} [{r['status']}] {r['role']} case={r['case_id']} prio={r['priority']} ev={r['ev_score']}")
-        return 0
-    finally:
-        store.close()
+    if args.json:
+        print(json.dumps({"tasks": rows, "edges": edges}, indent=2))
+    else:
+        if not rows:
+            print("Board has no matching tasks.")
+        for r in rows:
+            print(f"{r['task_id']} [{r['status']}] {r['role']} case={r['case_id']} prio={r['priority']} ev={r['ev_score']}")
+    return 0
 
 
 def _run_approve(args: argparse.Namespace) -> int:
@@ -821,7 +806,8 @@ def _run_approve(args: argparse.Namespace) -> int:
         with closing(Store(_db_path(ws))) as store:
             result = disclosure.approve(store, case, finding, args.accept, utc_now())
     except Exception:
-        print("DENIED: verify the workspace, scope, independent review and material digest.")
+        print(json.dumps({"error": "approval_denied"}) if args.json else
+              "DENIED: verify the workspace, scope, independent review and material digest.")
         return 1
     print(json.dumps(result, indent=2))
     return 0
@@ -964,7 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--hours", type=int, default=24)
     p_diff.add_argument("--json", action="store_true")
 
-    p_tick = sub.add_parser("tick", help="Run one atomic orchestrator dispatch/reconciliation tick")
+    p_tick = sub.add_parser("tick", help="Check the queue, reconcile dead workers and flush notifications")
     p_tick.add_argument("--workspace", help="Workspace root override")
     p_tick.add_argument("--job", help="Optional job name for standing prompt overlay")
     p_tick.add_argument("--dry-run", action="store_true")
@@ -1039,14 +1025,16 @@ def main(argv: list[str] | None = None) -> int:
         return _run_doctor(args)
     if cmd == "sync":
         return _run_sync(args)
-    if cmd == "diff":
-        return _run_diff(args)
+    readers = {"diff": _run_diff, "status": _run_status, "board": _run_board}
+    if cmd in readers:
+        try:
+            return readers[cmd](args)
+        except INPUT_ERRORS:
+            print(json.dumps({"error": "preview_unavailable"}) if args.json else
+                  "Cannot read a stable, current database. Check the schema and workspace.")
+            return 1
     if cmd in ("tick", "run"):
         return _run_queue_command(args)
-    if cmd == "status":
-        return _run_status(args)
-    if cmd == "board":
-        return _run_board(args)
     if cmd == "approve":
         return _run_approve(args)
     if cmd == "verify":
@@ -1055,14 +1043,11 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "prompt_command", None) == "show":
             return _run_prompt(args)
         parser.parse_args(["prompt", "--help"])
-        return 0
     if cmd == "notify":
         if getattr(args, "notify_command", None) == "flush":
             return _run_notify(args)
         parser.parse_args(["notify", "--help"])
-        return 0
     parser.error(f"unknown command: {cmd}")
-    return 2
 
 
 if __name__ == "__main__":

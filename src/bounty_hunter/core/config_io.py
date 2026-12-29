@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+
 def _strip_yaml_comment(line: str) -> str:
     in_single = False
     in_double = False
@@ -60,6 +61,7 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
         return parsed if isinstance(parsed, dict) else {}
 
     lines = _lines(text)
+
     def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
         if idx >= len(lines):
             return {}, idx
@@ -70,26 +72,11 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
                 item_text = lines[idx][1][2:].strip()
                 idx += 1
                 if ":" in item_text and not item_text.startswith(("'", '"', "http://", "https://")):
-                    k, _, v = item_text.partition(":")
-                    obj: dict[str, Any] = {}
-                    v = v.strip()
-                    if v:
-                        obj[k.strip()] = _parse_scalar(v)
-                    else:
-                        sub, idx = parse_block(idx, indent + 2)
-                        obj[k.strip()] = sub
-                    while idx < len(lines) and lines[idx][0] > indent:
-                        sub_ind, sub_line = lines[idx]
-                        if sub_line.startswith("- "):
-                            break
-                        sk, _, sv = sub_line.partition(":")
-                        idx += 1
-                        sv = sv.strip()
-                        if sv:
-                            obj[sk.strip()] = _parse_scalar(sv)
-                        else:
-                            nested, idx = parse_block(idx, sub_ind + 1)
-                            obj[sk.strip()] = nested
+                    # Parse the first inline key and following keys as one mapping.
+                    # This shares duplicate detection with ordinary YAML mappings.
+                    idx -= 1
+                    lines[idx] = (indent + 2, item_text)
+                    obj, idx = parse_block(idx, indent + 2)
                     items.append(obj)
                 else:
                     items.append(_parse_scalar(item_text))
@@ -103,9 +90,15 @@ def _stdlib_yaml_load(text: str) -> dict[str, Any]:
             if cur_line.startswith("- "):
                 break
             key, sep, val = cur_line.partition(":")
-            if not sep:
+            if not sep or not key.strip():
                 raise ValueError("invalid YAML mapping")
             key = key.strip()
+            if key.startswith(('"', "'")):
+                if len(key) < 2 or key[-1] != key[0] or "\\" in key or key[0] in key[1:-1]:
+                    raise ValueError("unsupported YAML key")
+                key = key[1:-1]
+                if not key.strip():
+                    raise ValueError("empty YAML key")
             if key in mapping:
                 raise ValueError("duplicate YAML key")
             val = val.strip()

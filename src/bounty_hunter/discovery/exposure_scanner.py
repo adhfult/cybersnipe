@@ -102,7 +102,6 @@ def _url_in_program_scope(url: str, program: ProgramDetail) -> bool:
         if not ident_host:
             continue
 
-        host_ok = False
         if asset.asset_type.lower() == "wildcard" or ident_host.startswith("*."):
             base = ident_host.lstrip("*.")
             host_ok = req_host == base or req_host.endswith(f".{base}")

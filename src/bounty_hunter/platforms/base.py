@@ -10,7 +10,6 @@ import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
@@ -248,9 +247,12 @@ def default_http_fetch(
         body_bytes = json.dumps(json_body).encode("utf-8")
 
     if _httpx is not None:
-        with _httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            resp = client.request(method.upper(), url, headers=req_headers, content=body_bytes)
-            return int(resp.status_code), resp.text
+        try:
+            with _httpx.Client(timeout=timeout, follow_redirects=False) as client:
+                resp = client.request(method.upper(), url, headers=req_headers, content=body_bytes)
+                return int(resp.status_code), resp.text
+        except _httpx.RequestError as exc:
+            raise PlatformError(f"HTTP request failed ({type(exc).__name__})") from None
 
     req = urllib.request.Request(
         url,
@@ -266,7 +268,7 @@ def default_http_fetch(
         raw = exc.read() if exc.fp is not None else b""
         return int(exc.code), raw.decode("utf-8", errors="replace")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise PlatformError(f"HTTP request failed for {url}: {exc}") from exc
+        raise PlatformError(f"HTTP request failed ({type(exc).__name__})") from None
 
 
 def normalize_repo_slug(value: str) -> str:

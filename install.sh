@@ -31,7 +31,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The PowerShell wrapper streams this script from the checkout after stripping CRLF.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-./install.sh}")" && pwd)"
 WS="${BOUNTY_WORKSPACE:-$HOME/bounty-workspace}"
 HERMES_ROOT="${HERMES_ROOT:-$HOME/.hermes}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -40,14 +41,10 @@ LOCAL_BIN="$HOME/.local/bin"
 sec() { printf '\n===== %s =====\n' "$*"; }
 die() { echo "ABORT: $*" >&2; exit 1; }
 
-run_or_echo() {
-  if [ "$APPLY" = 1 ]; then
-    echo "DO:    $*"
-    "$@"
-  else
-    echo "WOULD: $*"
-  fi
-}
+# Escape sed replacement metacharacters in custom workspace paths.
+if [ "$APPLY" = 1 ]; then
+  WS_REPLACEMENT="$(printf '%s' "$WS" | sed 's/[\\&|]/\\&/g')"
+fi
 
 sec "mode"
 if [ "$APPLY" = 1 ]; then
@@ -77,7 +74,7 @@ else
                    || echo "MISSING: hermes CLI (install Hermes Agent first)"
 fi
 
-if command -v bwrap >/dev/null 2>&1; then
+if [ "$APPLY" = 1 ]; then
   if bwrap --ro-bind / / --unshare-net true 2>/dev/null; then
     echo "ok: bubblewrap unprivileged network namespace works"
   else
@@ -96,26 +93,32 @@ if [ "$APPLY" = 1 ]; then
   chmod 700 "$WS/state/scout-proxy/run" "$WS/state/researcher-proxy/run"
 
   if [ "$(realpath "$REPO")" != "$(realpath "$WS")" ]; then
-    echo "DO:    copy pipeline code into $WS"
-    cp "$REPO"/*.py "$REPO"/*.md "$REPO"/*.sh "$REPO"/pyproject.toml "$WS"/ 2>/dev/null || true
-    for dir in src config adapters scripts tests sandbox_backend ops; do
-      [ -d "$REPO/$dir" ] && { rm -rf "$WS/$dir"; cp -r "$REPO/$dir" "$WS/$dir"; }
+    echo "DO:    update pipeline files in $WS, preserving local configuration and extra files"
+    cp "$REPO"/*.py "$REPO"/*.md "$REPO"/pyproject.toml "$WS"/
+    for dir in src adapters scripts tests sandbox_backend ops; do
+      cp -R "$REPO/$dir/." "$WS/$dir"
     done
-    chmod +x "$WS"/*.sh 2>/dev/null || true
+    cp -Rn "$REPO/config/." "$WS/config"
+    for script in "$REPO"/*.sh "$REPO"/ops/*.sh; do
+      target="$WS/${script#"$REPO/"}"
+      sed 's/\r$//' "$script" > "$target"
+      chmod +x "$target"
+    done
   else
     echo "ok: running directly inside $WS"
   fi
 
   # Install proxy run scripts and baseline scopes (never overwrite existing live scopes)
-  install -m 0755 "$REPO/ops/scout-proxy-run.sh" "$WS/state/scout-proxy/run.sh"
-  install -m 0755 "$REPO/ops/researcher-proxy-run.sh" "$WS/state/researcher-proxy/run.sh"
+  install -m 0755 "$WS/ops/scout-proxy-run.sh" "$WS/state/scout-proxy/run.sh"
+  install -m 0755 "$WS/ops/researcher-proxy-run.sh" "$WS/state/researcher-proxy/run.sh"
   [ -f "$WS/state/scout-proxy/scope.json" ] || \
     cp "$REPO/ops/proxy-scopes/scout-scope.json" "$WS/state/scout-proxy/scope.json"
   [ -f "$WS/state/researcher-proxy/scope.json" ] || \
     cp "$REPO/ops/proxy-scopes/researcher-scope.json" "$WS/state/researcher-proxy/scope.json"
 else
   echo "WOULD: create $WS/{cases,state/scout-proxy/run,state/researcher-proxy/run,state/researcher-proxies}"
-  echo "WOULD: copy pipeline code, proxy run scripts, and baseline scopes into $WS"
+  echo "WOULD: update pipeline files and proxy run scripts, adding missing configuration and baseline scopes"
+  echo "WOULD: retain existing configuration, scopes, and extra workspace files"
 fi
 
 sec "profiles & sandbox plugin"
@@ -129,9 +132,9 @@ for p in "${PROFILES[@]}"; do
     # Render config.yaml without overwriting an existing customized config unless missing
     if [ -f "$dst/config.yaml" ]; then
       echo "keep:  $dst/config.yaml (already exists; template saved as config.yaml.template)"
-      sed "s|__BOUNTY_WORKSPACE__|$WS|g" "$src/config.yaml" > "$dst/config.yaml.template"
+      sed "s|__BOUNTY_WORKSPACE__|$WS_REPLACEMENT|g" "$src/config.yaml" > "$dst/config.yaml.template"
     else
-      sed "s|__BOUNTY_WORKSPACE__|$WS|g" "$src/config.yaml" > "$dst/config.yaml"
+      sed "s|__BOUNTY_WORKSPACE__|$WS_REPLACEMENT|g" "$src/config.yaml" > "$dst/config.yaml"
       echo "DO:    write $dst/config.yaml"
     fi
     if [ -f "$src/SOUL.md" ]; then
@@ -158,7 +161,7 @@ if [ "$SKIP_SYSTEMD" = 0 ]; then
     mkdir -p "$LOCAL_BIN" "$SYSTEMD_USER_DIR"
     install -m 0755 "$REPO/ops/bin/opencode_go_shim.py" "$LOCAL_BIN/opencode_go_shim.py"
     for u in hermes-scope-proxy.service hermes-researcher-proxy.service opencode-go-shim.service; do
-      sed "s|__BOUNTY_WORKSPACE__|$WS|g" "$REPO/ops/$u" > "$SYSTEMD_USER_DIR/$u"
+      sed "s|__BOUNTY_WORKSPACE__|$WS_REPLACEMENT|g" "$REPO/ops/$u" > "$SYSTEMD_USER_DIR/$u"
       echo "DO:    install $SYSTEMD_USER_DIR/$u"
     done
     if systemctl --user daemon-reload 2>/dev/null; then
@@ -175,7 +178,8 @@ fi
 sec "kanban board (bug-bounty)"
 if [ "$APPLY" = 1 ]; then
   hermes kanban init >/dev/null
-  if hermes kanban boards 2>/dev/null | grep -qE '(^|[[:space:]])bug-bounty([[:space:]]|$)'; then
+  boards="$(hermes kanban boards)" || die "cannot list Kanban boards"
+  if grep -qE '(^|[[:space:]])bug-bounty([[:space:]]|$)' <<<"$boards"; then
     echo "have:  kanban board bug-bounty"
   else
     hermes kanban boards create bug-bounty >/dev/null
@@ -187,18 +191,16 @@ fi
 
 if [ "$SKIP_CRON" = 0 ]; then
   sec "crew cron jobs (created PAUSED)"
-  have_job() {
-    local listing
-    listing="$(hermes -p crew cron list 2>/dev/null || true)"
-    grep -qE "^[[:space:]]+Name:[[:space:]]+$1\$" <<<"$listing"
-  }
+  if [ "$APPLY" = 1 ]; then
+    listing="$(hermes -p crew cron list)" || die "cannot list crew cron jobs"
+  fi
   add_job() {
     local name="$1" sched="$2" script="$3"
     if [ "$APPLY" != 1 ]; then
       echo "WOULD: hermes -p crew cron create \"$sched\" --script $script --no-agent --name $name --deliver $DELIVER --paused"
       return
     fi
-    if have_job "$name"; then
+    if grep -qE "^[[:space:]]*Name:[[:space:]]+$name[[:space:]]*$" <<<"$listing"; then
       echo "have:  cron job $name (left as is)"
       return
     fi

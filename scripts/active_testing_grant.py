@@ -369,7 +369,6 @@ def ensure_grant_for(program: str, handoff: dict[str, Any], *, workspace: Path |
     try:
         authorization = load_authorization(workspace=workspace, now=now)
         grant = grant_from_handoff(handoff, authorization, now=now)
-        # Re-validate through the same loader the proxy path trusts, then persist.
         directory = Path(workspace) / GRANT_DIR
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f'{program.strip().lower()}.json'

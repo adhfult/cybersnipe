@@ -183,7 +183,6 @@ class AnthropicProvider(LLMProvider):
             input_tokens=int(usage_raw.get("input_tokens") or 0),
             output_tokens=int(usage_raw.get("output_tokens") or 0),
             cached_tokens=int(usage_raw.get("cache_read_input_tokens") or 0),
-            cost_usd=0.0,
             latency_ms=latency_ms,
         )
         return Completion(

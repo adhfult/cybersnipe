@@ -224,9 +224,6 @@ class ScreenHandlesTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 def _programs(cache):
     """Cache entries that are real programs, excluding bookkeeping keys like __cursor__."""
     return {k: v for k, v in cache.items() if not k.startswith('__')}
@@ -423,3 +420,6 @@ class SuspendedBountyTests(unittest.TestCase):
         ok, _ = pd.screen_program(record(policy='Bounties range from USD $100 to $10,000.'))
         self.assertTrue(ok)
 
+
+if __name__ == '__main__':
+    unittest.main()

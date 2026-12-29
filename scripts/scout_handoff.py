@@ -75,7 +75,6 @@ def verify_handoff(case_dir: Path, case: str) -> dict[str, Any]:
     _require(selected.get("bounty_eligible") is True,
              "a selected program must be bounty-eligible")
 
-    # The contract allows at most one handoff per run.
     candidates = data.get("candidates_considered", [])
     _require(isinstance(candidates, list), "candidates_considered must be a list")
 
@@ -110,7 +109,6 @@ def verify_or_explain(case_dir: Path, case: str) -> tuple[bool, str]:
 def main(argv=None) -> int:
     """CLI: verify a completed Scout case. Exit 0 = contract met, 1 = failed run."""
     import argparse
-    import sys
 
     parser = argparse.ArgumentParser(description='Verify a Scout run produced a valid handoff.')
     parser.add_argument('case_dir', help='the Scout case directory')

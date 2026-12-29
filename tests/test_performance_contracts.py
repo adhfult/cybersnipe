@@ -5,10 +5,13 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
+from bounty_hunter import maintenance
 from bounty_hunter.core.config import load_workspace_config
+from bounty_hunter.core.settings import load_maintenance_config
 from experiments.auditstream import compare
 from experiments.auditstream.main import run
 from tools import bench_offline, soak_offline
@@ -21,6 +24,58 @@ def test_metrics_and_budget_boundaries():
     assert not bench_offline.check_budgets(report)
     report["fresh_status"]["p95_ms"] += 1
     assert bench_offline.check_budgets(report) == ["fresh_status"]
+
+
+def test_startup_sample_count_must_be_positive(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["bench_offline", "--startup-runs", "0"])
+    with pytest.raises(SystemExit) as exc:
+        bench_offline.main()
+    assert exc.value.code == 2
+    assert "--startup-runs must be positive" in capsys.readouterr().err
+
+
+def test_status_argument_contract(tmp_path):
+    full = maintenance._parser()
+    status = maintenance._parser(status_only=True)
+    for flags in ([], ["--json", "--workspace", "."], ["--record", "--json"]):
+        argv = ["status", *flags]
+        assert vars(status.parse_args(argv)) == vars(full.parse_args(argv))
+    with pytest.raises(SystemExit) as exc:
+        maintenance.main(["status", "--workspace", str(tmp_path), "--rec"])
+    assert exc.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+def test_fresh_status_skips_history_and_backup_modules(tmp_path):
+    src = Path(__file__).resolve().parents[1] / "src"
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from bounty_hunter import maintenance
+result = maintenance.main(["status", "--workspace", ".", "--json"])
+assert "bounty_hunter.core.history" not in sys.modules
+assert "bounty_hunter.core.provenance" not in sys.modules
+raise SystemExit(result)
+"""
+    process = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(src)],
+                             cwd=tmp_path, capture_output=True, text=True, check=True)
+    assert json.loads(process.stdout)["database"] == {"state": "absent"}
+    assert not list(tmp_path.iterdir())
+
+
+def test_missing_config_matches_empty_directory_and_rechecks_paths(tmp_path):
+    defaults = load_maintenance_config(tmp_path)
+    directory = tmp_path / "config"
+    directory.mkdir()
+    assert load_maintenance_config(tmp_path) == defaults
+    pipeline = directory / "pipeline.json"
+    pipeline.write_text('{"pipeline": {"dispatch_enabled": true}}')
+    assert not maintenance.status(tmp_path)["healthy"]  # No matching dispatch marker.
+    pipeline.unlink()
+    directory.rmdir()
+    assert maintenance.status(tmp_path)["healthy"]
+    directory.symlink_to(tmp_path / "missing", target_is_directory=True)
+    assert not maintenance.status(tmp_path)["healthy"]
 
 
 def test_packaged_defaults_do_not_load_yaml_or_leak_mutations(tmp_path):
@@ -43,10 +98,16 @@ assert 'yaml' not in sys.modules
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs measurements")
-def test_resource_smoke():
+def test_resource_smoke(monkeypatch):
+    # Control only the sampling clock. Keep the database, backups and procfs checks real.
+    clock = Mock(wraps=soak_offline.time)
+    clock.monotonic.side_effect = [0.0, 0.04, 0.04, 0.08, 0.08, 0.12, 0.12]
+    clock.sleep.return_value = None
+    monkeypatch.setattr(soak_offline, "time", clock)
     result = soak_offline.run(0.1, 0.01)
     assert result["stable"]
-    assert result["cycles"] >= 2
+    assert result["cycles"] == 3
+    assert clock.sleep.call_count == 2
     assert result["final"]["fds"] == result["initial"]["fds"]
 
 

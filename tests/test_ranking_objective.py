@@ -67,12 +67,10 @@ class RankingOrderTests(unittest.TestCase):
         self.assertEqual([r['handle'] for r in ranked], ['live', 'sourceonly'])
 
     def test_ranking_is_stable_when_signal_is_absent(self):
-        # Old cache entries have no has_live_surface key. They must not crash the sort.
-        ranked = program_discovery.ranked_candidates([
-            record('a', LIVE_POLICY),
-            record('b', LIVE_POLICY),
-        ])
-        self.assertEqual(len(ranked), 2)
+        cache = {handle: {'eligible': True} for handle in ('b', 'a')}
+        ranked = program_discovery.shortlist_from_cache(cache)
+        self.assertEqual([row['handle'] for row in ranked], ['b', 'a'])
+        self.assertEqual([row['has_live_surface'] for row in ranked], [None, None])
 
     def test_ineligible_programs_are_still_screened_out(self):
         ranked = program_discovery.ranked_candidates([

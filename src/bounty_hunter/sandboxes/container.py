@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shlex
 import shutil
 import subprocess
@@ -232,7 +231,10 @@ class ContainerSandbox(ExecutionSandbox):
             )
         except subprocess.TimeoutExpired as exc:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
-            out = (exc.stdout or "") + (exc.stderr or "")
+            out = "".join(
+                part.decode("utf-8", errors="replace") if isinstance(part, bytes) else part or ""
+                for part in (exc.stdout, exc.stderr)
+            )
             return CommandResult(returncode=124, output=out, timed_out=True, duration_ms=elapsed_ms)
         except OSError as exc:
             raise bwrap.SandboxIsolationError(f"container execution error: {exc}") from None

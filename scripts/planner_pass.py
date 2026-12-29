@@ -23,7 +23,6 @@ from pathlib import Path
 
 WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-workspace')))
 PLANS = WORKSPACE / 'state' / 'plans'
-# Brain: Gemini Neon on the Antigravity subscription, with Sol as the fallback that already worked.
 MODEL, PROVIDER = 'deepseek-v4.1-flash', 'opencode-go'
 FALLBACK_MODEL, FALLBACK_PROVIDER = 'gpt-6.2-sol', 'openai-codex'
 
@@ -84,7 +83,6 @@ def plan_for(candidate: dict, runner=subprocess.run, plans: Path = PLANS,
     prompt = PROMPT.format(
         repo=candidate.get('repo') or '?', sha=sha, date=candidate.get('date') or '?',
         message=candidate.get('message') or '?', url=candidate.get('url') or '?')
-    text = ''
     for try_model, try_provider in ((model, provider), (FALLBACK_MODEL, FALLBACK_PROVIDER)):
         try:
             done = runner(['hermes', '-z', prompt, '-m', try_model, '--provider', try_provider],

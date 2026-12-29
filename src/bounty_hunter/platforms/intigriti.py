@@ -85,8 +85,6 @@ class IntigritiAdapter(PlatformAdapter):
             m_rps = re.search(r"(\d+)\s*(?:requests?\s*per\s*second|rps)", reqs, re.I)
             if m_rps:
                 rate_limits["requests_per_second"] = int(m_rps.group(1))
-            if "x-intigriti-username" in reqs.lower() and username:
-                headers["X-Intigriti-Username"] = username
 
         if username:
             headers.setdefault("X-Intigriti-Username", username)
@@ -205,7 +203,6 @@ class IntigritiAdapter(PlatformAdapter):
                 platform=self.platform_id,
                 handle=clean_handle,
                 program_url=f"https://app.intigriti.com/programs/{clean_handle}",
-                policy_url=f"https://app.intigriti.com/programs/{clean_handle}",
                 reason="Intigriti Researcher PAT API unavailable and no verified Layer-3 observation",
                 assets=mirror_assets,
                 accepted_payout_currencies=self.accepted_payout_currencies,
@@ -307,7 +304,4 @@ class IntigritiAdapter(PlatformAdapter):
             severity_levels=("low", "medium", "high", "critical", "exceptional"),
             required_fields=("title", "asset", "severity", "impact_type", "summary", "impact", "reproduction_steps"),
             optional_fields=("cvss_vector", "cwe", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

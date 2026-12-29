@@ -81,8 +81,6 @@ class HackenProofAdapter(PlatformAdapter):
                 handle=clean_handle,
                 url=program_url,
                 fallback_assets=fallback_assets,
-                program_url=program_url,
-                policy_url=program_url,
                 extra_rate_limits=extra_limits,
             )
 
@@ -91,7 +89,6 @@ class HackenProofAdapter(PlatformAdapter):
             handle=clean_handle,
             name=mirror_entry.summary.name if mirror_entry else clean_handle,
             program_url=program_url,
-            policy_url=program_url,
             reason="HackenProof mirror-only data cannot authorize cash-paying research without Layer-3 verification",
             assets=fallback_assets if allow_mirror_fallback else (),
             accepted_payout_currencies=self.accepted_payout_currencies,
@@ -108,9 +105,4 @@ class HackenProofAdapter(PlatformAdapter):
             platform_id=self.platform_id,
             severity_taxonomy="hackenproof_tier",
             severity_levels=("low", "medium", "high", "critical"),
-            required_fields=("title", "asset", "severity", "summary", "impact", "reproduction_steps"),
-            optional_fields=("cwe", "cvss_vector", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

@@ -1,6 +1,5 @@
 """Sandbox implementations and profile/workspace abstractions for bounty-hunter."""
 
-from typing import Optional
 
 from bounty_hunter.sandboxes.base import (
     CommandResult,

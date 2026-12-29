@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Mapping, Optional, Sequence
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
 
 from bounty_hunter.core.models import ProgramDetail
 from bounty_hunter.discovery.lead_queue import DiscoveryLead, compute_composite_ev
@@ -131,21 +132,19 @@ class LeadAnalystRole:
                 )
             dup_urls = [h.url for h in dup_report.hits]
 
-        base_ev = compute_composite_ev(lead, program)
         if self.router is None:
             return LeadAnalysis(
                 lead=lead,
-                accepted=True,
-                reachable=True,
-                confidence=0.5,
-                severity="medium",
-                adjusted_ev=base_ev,
-                entry_point=lead.target_asset,
-                sink=lead.trigger_summary,
-                brief=f"[{lead.lane}] {lead.title}: {lead.trigger_summary}",
+                accepted=False,
+                reachable=False,
+                confidence=0.0,
+                severity="none",
+                adjusted_ev=0.0,
+                disqualified_reason="assessment unavailable",
                 duplicate_urls=tuple(dup_urls),
             )
 
+        base_ev = compute_composite_ev(lead, program)
         user_payload = {
             "program_key": program.program_key,
             "exclusions": list(program.exclusions),

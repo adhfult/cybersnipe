@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import socket
 import stat
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -623,7 +623,9 @@ class ScopeProxyAndClientTests(unittest.TestCase):
                 proxy.authorize_request(bad_url, "GET")
 
         # Host-side header & auth injection
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ):
+            os.environ.pop("BOUNTY_GITHUB_TOKEN_FILE", None)
+            os.environ.pop("BOUNTY_GITLAB_TOKEN_FILE", None)
             gh_tok = Path(tmp) / "gh"
             gl_tok = Path(tmp) / "gl"
             gh_tok.write_text("ghp_secret_test\n", encoding="utf-8")
@@ -646,6 +648,7 @@ class ScopeProxyAndClientTests(unittest.TestCase):
         out_head = scope_proxy._with_scope_headers(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n", active_scope, "other.test")
         self.assertNotIn(b"X-Bug-Bounty", out_head)
 
+    @mock.patch.dict(os.environ)
     def test_scope_client_env_dechunk_connect_and_loopback_relay(self):
         from bounty_hunter.security import scope_client, scope_proxy
 
@@ -680,8 +683,6 @@ class ScopeProxyAndClientTests(unittest.TestCase):
                 connect=self._pair_connect(received, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong"),
             )
             server = scope_proxy.serve(str(sock_path), proxy)
-            old_bounty = os.environ.get("BOUNTY_SCOPE_PROXY_SOCKET")
-            old_hermes = os.environ.get("HERMES_SCOPE_PROXY_SOCKET")
             try:
                 os.environ.pop("BOUNTY_SCOPE_PROXY_SOCKET", None)
                 os.environ["HERMES_SCOPE_PROXY_SOCKET"] = str(sock_path)
@@ -703,14 +704,6 @@ class ScopeProxyAndClientTests(unittest.TestCase):
                         resp = cli.recv(4096)
                     self.assertTrue(resp.startswith(b"HTTP/1.1 403"))
             finally:
-                if old_bounty is None:
-                    os.environ.pop("BOUNTY_SCOPE_PROXY_SOCKET", None)
-                else:
-                    os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = old_bounty
-                if old_hermes is None:
-                    os.environ.pop("HERMES_SCOPE_PROXY_SOCKET", None)
-                else:
-                    os.environ["HERMES_SCOPE_PROXY_SOCKET"] = old_hermes
                 server.shutdown()
                 server.server_close()
 
@@ -860,9 +853,7 @@ class ContractsTests(unittest.TestCase):
         }
         (finding_dir / "review.json").write_text(json.dumps(review), encoding="utf-8")
         (case_dir / "verdict.md").write_text("VERDICT: CONFIRMED\n", encoding="utf-8")
-        time.sleep(0.01)
         (case_dir / "review.md").write_text("## DECISION: PASS\nVerified.\n", encoding="utf-8")
-        time.sleep(0.01)
         (case_dir / "second-opinion.md").write_text(
             "# Second opinion\n"
             "## gpt-6.2-sol (openai)\nReproducible.\nSECOND OPINION: CONCUR\n\n"
@@ -1003,9 +994,8 @@ class ContractsTests(unittest.TestCase):
 
             # Isolated board lineage verification
             kanban_home = root / "kanban-home"
-            old_home = os.environ.get("HERMES_KANBAN_HOME")
-            os.environ["HERMES_KANBAN_HOME"] = str(kanban_home)
-            try:
+            with mock.patch.dict(os.environ, HERMES_KANBAN_HOME=str(kanban_home)):
+                os.environ.pop("HERMES_KANBAN_DB", None)
                 board_store.create_board("bug-bounty")
                 conn = contracts.open_board("bug-bounty")
                 try:
@@ -1043,11 +1033,6 @@ class ContractsTests(unittest.TestCase):
                     self.assertEqual(set(found.keys()), {"scout", "researcher", "reviewer"})
                 finally:
                     conn.close()
-            finally:
-                if old_home is None:
-                    os.environ.pop("HERMES_KANBAN_HOME", None)
-                else:
-                    os.environ["HERMES_KANBAN_HOME"] = old_home
 
 
 class ProxyManagerTests(unittest.TestCase):
@@ -1118,28 +1103,21 @@ class ProxyManagerTests(unittest.TestCase):
                 stray.unlink()
 
                 # Out-of-allowlist host (hackerone.com) is denied when only intigriti/yeswehack enabled
-                old_env = os.environ.get("BOUNTY_SCOPE_PROXY_SOCKET")
-                os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = str(sock)
-                try:
+                with mock.patch.dict(os.environ, BOUNTY_SCOPE_PROXY_SOCKET=str(sock)):
                     with self.assertRaises(scope_client.Denied):
                         scope_client.get("https://hackerone.com/directory")
-                finally:
-                    if old_env is None:
-                        os.environ.pop("BOUNTY_SCOPE_PROXY_SOCKET", None)
-                    else:
-                        os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = old_env
             finally:
                 stopped_ok, stop_msg = proxy_manager.stop_proxy(case_dir)
                 self.assertTrue(stopped_ok, stop_msg)
 
             # Stale pidfile reaping
-            orphan_dir = ws / "cases" / "research-orphan"
-            orphan_dir.mkdir(parents=True)
             state = ws / "state" / "researcher-proxies"
             pidfile = proxy_manager.pidfile_for("research-orphan", state_dir=state)
             pidfile.parent.mkdir(parents=True, exist_ok=True)
             pidfile.write_text("999999", encoding="utf-8")
-            reaped = proxy_manager.reap_stale_proxies(keep=set(), workspace=ws)
+            with mock.patch.object(proxy_manager, "_alive", return_value=False), mock.patch.object(os, "kill") as kill:
+                reaped = proxy_manager.reap_stale_proxies(keep=set(), workspace=ws)
+            kill.assert_not_called()
             self.assertIn("research-orphan", reaped)
             self.assertFalse(pidfile.exists())
 
@@ -1206,6 +1184,7 @@ class VerifierRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scope_guard.authorize(s, "https://api.acme.test/v1/x", now=NOW, method=bad_method)  # type: ignore[arg-type]
 
+    @mock.patch.dict(os.environ)
     def test_scope_client_fetch_header_validation_and_loopback_bad_port_and_abs_uri(self):
         from bounty_hunter.security import scope_client, scope_proxy
 
@@ -1228,7 +1207,6 @@ class VerifierRegressionTests(unittest.TestCase):
                 directory_hosts=("api.intigriti.com",),
             )
             server = scope_proxy.serve(str(sock_path), proxy)
-            old_bounty = os.environ.get("BOUNTY_SCOPE_PROXY_SOCKET")
             os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = str(sock_path)
             try:
                 with scope_client.LoopbackRelay() as relay:
@@ -1245,10 +1223,6 @@ class VerifierRegressionTests(unittest.TestCase):
                         resp2 = cli.recv(4096)
                     self.assertTrue(resp2.startswith(b"HTTP/1.1 403"), resp2)
             finally:
-                if old_bounty is None:
-                    os.environ.pop("BOUNTY_SCOPE_PROXY_SOCKET", None)
-                else:
-                    os.environ["BOUNTY_SCOPE_PROXY_SOCKET"] = old_bounty
                 server.shutdown()
                 server.server_close()
 
@@ -1306,9 +1280,8 @@ class VerifierRegressionTests(unittest.TestCase):
             root = Path(tmp)
             case_id = "case-fork-1"
             kanban_home = root / "kanban-home"
-            old_home = os.environ.get("HERMES_KANBAN_HOME")
-            os.environ["HERMES_KANBAN_HOME"] = str(kanban_home)
-            try:
+            with mock.patch.dict(os.environ, HERMES_KANBAN_HOME=str(kanban_home)):
+                os.environ.pop("HERMES_KANBAN_DB", None)
                 board_store.create_board("bug-bounty")
                 conn = contracts.open_board("bug-bounty")
                 try:
@@ -1343,11 +1316,6 @@ class VerifierRegressionTests(unittest.TestCase):
                         contracts.check_handoff(conn, case_id, "bounty", root=root)
                 finally:
                     conn.close()
-            finally:
-                if old_home is None:
-                    os.environ.pop("HERMES_KANBAN_HOME", None)
-                else:
-                    os.environ["HERMES_KANBAN_HOME"] = old_home
 
 
 if __name__ == "__main__":

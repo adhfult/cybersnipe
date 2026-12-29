@@ -518,47 +518,8 @@ def gate_new_live_cards() -> list[str]:
     return gated
 
 
-def release_inert_scout_cards(cap: int = 3, max_age_h: float = 8.0) -> list[str]:
-    """Unblock scout cards that were created inert while dispatch was enabled.
-
-    Hourly scout cards kept arriving in `blocked` with reason `initial_status`, one per hour, and
-    nothing ever released them: 27 blocked cards and no work running. The creation path is the real
-    fault, but a card that is safe to run must not sit dead for hours while it is investigated, so
-    the five-minute watcher releases the newest ones, capped so a backlog cannot spawn a burst.
-    """
-    try:
-        sys.path.insert(0, str(WORKSPACE))
-        import bounty_scout_tick as tick
-        if not tick.dispatch_enabled():
-            return []
-        import sqlite3
-        con = sqlite3.connect(f'file:{BOARD_DB}?mode=ro', uri=True)
-        rows = con.execute(
-            # Every bounty role, not just scouts: research cards are also created inert and then
-            # never released, which is why the board showed 29 blocked cards and no running work.
-            "SELECT id FROM tasks WHERE status='blocked' AND assignee LIKE 'bounty%' "
-            "AND created_at > strftime('%s','now', ?) ORDER BY created_at DESC LIMIT ?",
-            (f'-{int(max_age_h * 3600)} seconds', cap)).fetchall()
-        con.close()
-    except Exception as exc:  # noqa: BLE001
-        print(f'inert-card release skipped: {exc}', file=sys.stderr)
-        return []
-    released = []
-    for (task_id,) in rows:
-        try:
-            done = subprocess.run(['hermes', 'kanban', '--board', 'bug-bounty', 'unblock', task_id],
-                                  capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if done.returncode == 0:
-            print(f'inert card released {task_id}')
-            released.append(task_id)
-    return released
-
-
-
 def sweep_triage():
-    """Drain the triage queue: enqueue verdict-only cards, block the silent ones, archive negatives."""
+    """Enqueue verdict-only cards and request archival of negatives."""
     try:
         script = WORKSPACE / 'scripts' / 'triage_sweep.py'
         if not script.is_file():
@@ -570,7 +531,6 @@ def sweep_triage():
 
 
 def main():
-    release_inert_scout_cards()
     gate_new_live_cards()
     sweep_triage()
     return run(lambda: hermes_json('list'), lambda tid: hermes_json('show', tid),

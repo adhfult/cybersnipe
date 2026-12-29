@@ -49,7 +49,6 @@ class ParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             parsed = lead_carry.parse_ledger(write_ledger(temp) / 'ledger.md')
         self.assertEqual([h['id'] for h in parsed['hypotheses']], ['A1', 'A2', 'A3', 'B1'])
-        self.assertEqual(parsed['hypotheses'][0]['id'], 'A1')
 
     def test_rejected_hypotheses_are_not_carried(self):
         # A settled rejection is not open work; repeating it wastes the next run.
@@ -121,9 +120,6 @@ class RenderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(lead_carry.main([temp]), 1)
 
-
-if __name__ == '__main__':
-    unittest.main()
 
 class RealLedgerShapeTests(unittest.TestCase):
     """Ledgers as actually written by researchers, not as the docstring imagined them.
@@ -336,3 +332,6 @@ class HeadingFalsePositiveTests(unittest.TestCase):
         self.assertEqual(len(parsed['hypotheses']), 1)
         self.assertEqual(parsed['hypotheses'][0]['id'], 'H1')
 
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2,29 +2,24 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Optional
 
 from bounty_hunter.core.budget_scaler import BudgetScaler
-from bounty_hunter.core.models import Role, WatchdogAction
+from bounty_hunter.core.models import Role
 from bounty_hunter.core.watchdog import Watchdog
 from bounty_hunter.harnesses.base import (
     AgentHarness,
     EventCallback,
-    HarnessEvent,
     HarnessTelemetryBridge,
     WorkerOutcome,
     WorkerRequest,
-    iter_process_lines,
+    collect_cli_output,
     role_to_default_profile,
-    terminate_process,
     validate_safe_executable,
-    wait_process_bounded,
 )
 from bounty_hunter.sandboxes.bwrap import KANBAN_WORKSPACE_ENV, PROXY_SOCKET_ENV
 
@@ -144,69 +139,6 @@ class HermesHarness(AgentHarness):
             errors="replace",
             shell=False,
         )
-
-        lines: list[str] = []
-        turns = 0
-        eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
-        try:
-            if proc.stdout is not None:
-                async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
-                    text = raw.strip()
-                    if not text:
-                        continue
-                    lines.append(text)
-                    turns += 1
-                    try:
-                        obj = json.loads(text)
-                    except ValueError:
-                        obj = None
-                    if isinstance(obj, Mapping) and obj.get("tool"):
-                        wd_ev = await bridge.observe_action(
-                            str(obj["tool"]),
-                            obj.get("args") or {},
-                            str(obj.get("output") or "")[:160],
-                            has_progress=bool(obj.get("has_progress", False)),
-                            turn=turns,
-                        )
-                        if wd_ev.action == WatchdogAction.KILL_BRANCH:
-                            terminate_process(proc)
-                            return WorkerOutcome(
-                                status="killed_by_watchdog",
-                                summary=wd_ev.reason,
-                                final_tier=bridge.budget.tier,
-                                turns_used=turns,
-                                watchdog_events=list(bridge.watchdog_events),
-                                error=wd_ev.reason,
-                            )
-                    else:
-                        await bridge.emit(
-                            HarnessEvent(
-                                kind="llm_response",
-                                task_id=req.task_id,
-                                branch_id=req.branch_id,
-                                turn=turns,
-                                message=text[:500],
-                            )
-                        )
-            rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
-        except (asyncio.TimeoutError, subprocess.TimeoutExpired):
-            terminate_process(proc)
-            return WorkerOutcome(
-                status="killed_by_watchdog",
-                summary="Hermes process timed out",
-                final_tier=bridge.budget.tier,
-                turns_used=turns,
-                watchdog_events=list(bridge.watchdog_events),
-                error="timeout",
-            )
-
-        status = "completed" if rc == 0 else "error"
-        summary = lines[-1] if lines else f"hermes exited with code {rc}"
-        return WorkerOutcome(
-            status=status,
-            summary=summary,
-            final_tier=bridge.budget.tier,
-            turns_used=turns,
-            watchdog_events=list(bridge.watchdog_events),
-            error=None if rc == 0 else summary,
+        return await collect_cli_output(
+            proc, req, bridge, command="hermes", timeout_message="Hermes process timed out",
         )

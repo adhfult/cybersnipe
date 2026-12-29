@@ -66,7 +66,6 @@ class FoundrySDK(BaseToolSDK):
 
     tool_name = "foundry"
     binary_names = ("forge", "anvil")
-    expected_version_substring = ""
 
     def _resolve_named(self, name: str) -> Optional[str]:
         candidates = (

@@ -39,7 +39,6 @@ class FfufSDK(BaseToolSDK):
 
     tool_name = "ffuf"
     binary_names = ("ffuf",)
-    expected_version_substring = ""
 
     def fuzz(
         self,

@@ -74,7 +74,6 @@ class ScopeDiffSniper:
                         asset_type="source" if asset.asset_type.lower() == "source" else asset.asset_type.lower(),
                         ev_score=_asset_ev_base(asset),
                         freshness_score=freshness,
-                        fixability_score=1.0,
                         priority=100,
                         evidence={
                             "scope_hash": program.scope_hash,

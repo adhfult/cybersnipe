@@ -112,7 +112,7 @@ def run_bounded_subprocess(
     env: Optional[Mapping[str, str]] = None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> tuple[int, str, str, bool]:
-    """Run subprocess with hard timeout and byte-capped stdout/stderr."""
+    """Buffer child output and truncate the returned text after the process exits."""
     run_env = os.environ.copy()
     if env:
         run_env.update({str(k): str(v) for k, v in env.items()})
@@ -136,7 +136,8 @@ def run_bounded_subprocess(
     if truncated:
         stdout = stdout.encode("utf-8", "ignore")[:max_output_bytes].decode("utf-8", "ignore")
     if len(stderr.encode("utf-8", "ignore")) > 65536:
-        stderr = stderr[:32768]
+        stderr = stderr.encode("utf-8", "ignore")[:65536].decode("utf-8", "ignore")
+        truncated = True
     return int(getattr(done, "returncode", 1)), stdout, stderr, truncated
 
 

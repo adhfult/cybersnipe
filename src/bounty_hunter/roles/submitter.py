@@ -67,6 +67,7 @@ class SubmitterRole:
         now: Optional[datetime] = None,
     ) -> tuple[str, str]:
         """Run full fail-closed ``contracts.submit_gate`` without submitting."""
+        disclosure.require(second_opinion_required is True, "second opinion is required")
         receipt = disclosure.verify(self.store, case_dir, finding_dir, now or utc_now(),
                                     supplied=approval, review=review, author=author, family=researcher_family)
         disclosure.require(case_id == receipt["case_id"], "case mismatch")
@@ -111,7 +112,7 @@ class SubmitterRole:
         cdir, fdir = Path(case_dir), Path(finding_dir)
         disclosure.require(mode == "inspect_and_draft" and not target_submit_url,
                            "only local drafts are supported")
-        disclosure.require(case_id == cdir.name and approval is not None and second_opinion_required
+        disclosure.require(case_id == cdir.name and approval is not None and second_opinion_required is True
                            and approval_path in (None, fdir / "approval.json"), "invalid decision context")
         stamp = now or utc_now()
         receipt = disclosure.verify(self.store, cdir, fdir, stamp, consume=True, supplied=approval,

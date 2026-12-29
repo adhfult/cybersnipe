@@ -12,14 +12,13 @@ review. The submitter gate refuses to prepare a packet without a fresh one.
     python3 scripts/second_opinion.py <case_dir>
     python3 scripts/second_opinion.py <case_dir> --check     # exit 0 if fresh, 1 if missing/stale
 
-Models: gpt-6.2-sol (openai-codex) and claude-sonnet-5-5 (anthropic) — deliberately not the family
-that wrote the review.
+This local check requires two distinct configured responses and the review digest.
+It cannot attest to the service actually used or replace independent sign-off.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import subprocess
 import sys
 import time
@@ -30,9 +29,6 @@ WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-wo
 sys.path.insert(0, str(WORKSPACE / 'scripts'))
 import review_guard  # noqa: E402
 
-# Two opinions from outside the reviewer's family. Claude is listed but currently returns 403
-# (free quota exhausted) — the loop keeps the first two that answer and records the failures, so a
-# dead provider cannot silently produce a one-opinion "cross-check".
 OPINIONS = (
     ('deepseek-v4.1-flash', 'opencode-go'),
     ('gpt-6.2-sol', 'openai-codex'),
@@ -89,43 +85,44 @@ def _refresh(provider: str, runner=subprocess.run) -> None:
 
 
 def _ask(model: str, provider: str, prompt: str, runner=subprocess.run, timeout=420):
-    """One opinion, or an error string. Never raises."""
+    """Return a successful response only. Keep child diagnostics out of evidence."""
     try:
         done = runner(['hermes', '-z', prompt, '-m', model, '--provider', provider],
                       capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f'({model} failed: {exc})'
-    text = (done.stdout or '').strip()
-    return text or f'({model} returned nothing; stderr: {(done.stderr or "")[:200]})'
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (done.stdout or "").strip() if done.returncode == 0 else ""
 
 
 def verdict_line(text: str) -> str:
-    for line in (text or '').splitlines():
-        up = line.strip().upper()
-        if up.startswith('SECOND OPINION:'):
-            return line.strip()
+    lines = [line.strip().upper() for line in text.splitlines()
+             if line.strip().upper().startswith('SECOND OPINION:')]
+    if len(lines) == 1 and lines[0] in ('SECOND OPINION: CONCUR', 'SECOND OPINION: DISSENT'):
+        return lines[0]
     return ''
 
 
+def review_binding(review: Path) -> str:
+    return f'Review under test: `review.md` (sha256 {hashlib.sha256(review.read_bytes()).hexdigest()})'
+
+
 def write_opinion(case: Path, runner=subprocess.run) -> Path:
-    prompt = QUESTIONS + case_facts(case)
     review = case / 'review.md'
-    chunks = [f'# Second opinion — {case.name}\n',
-              f'Asked of: {", ".join(m for m, _ in OPINIONS)}\n',
-              f'Review under test: `{review.name}` '
-              f'(sha256 {hashlib.sha256(review.read_bytes()).hexdigest()[:16] if review.is_file() else "n/a"})\n',
-              f'Generated: {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}\n']
+    binding = review_binding(review)
+    prompt = QUESTIONS + case_facts(case)
+    chunks = ['# Second opinion', binding,
+              f'Generated: {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}']
     answered = 0
     for model, provider in OPINIONS:
         if answered >= WANTED:
             break
         _refresh(provider, runner=runner)
         answer = _ask(model, provider, prompt, runner=runner)
-        ok = bool(answer) and not answer.startswith('(')
+        ok = bool(verdict_line(answer)) and not any(line.strip().startswith('## ') for line in answer.splitlines())
+        if not ok:
+            answer = 'Missing or ambiguous response.'
         answered += 1 if ok else 0
         chunks.append(f"\n## {model} ({provider}){'' if ok else ' — UNAVAILABLE'}\n\n{answer}\n")
-        verdict = verdict_line(answer)
-        chunks.append(f'\n**Parsed:** {verdict or "no SECOND OPINION line"}\n')
     out = case / OUT_NAME
     out.write_text('\n'.join(chunks), encoding='utf-8')
     return out
@@ -142,7 +139,19 @@ def is_fresh(case: Path) -> tuple[bool, str]:
         return False, f'{OUT_NAME} predates the review it judges'
     text = out.read_text(encoding='utf-8', errors='replace')
     if 'SECOND OPINION:' not in text.upper():
-        return False, f'{OUT_NAME} contains no SECOND OPINION line'
+        return False, 'missing SECOND OPINION verdict'
+    if text.splitlines()[:2] != ['# Second opinion', review_binding(review)]:
+        return False, 'opinion does not match the current review'
+    expected = {f'## {model} ({provider})': (model, provider) for model, provider in OPINIONS}
+    seen = set()
+    for part in text.split('\n## ')[1:]:
+        title, _, body = part.partition('\n')
+        identity = expected.get('## ' + title)
+        if not identity or identity in seen or verdict_line(body) != 'SECOND OPINION: CONCUR':
+            return False, 'missing, duplicate, dissenting or invalid opinion'
+        seen.add(identity)
+    if min(len({v[i] for v in seen}) for i in (0, 1)) < WANTED:
+        return False, 'insufficient distinct opinions'
     return True, 'fresh'
 
 
@@ -166,11 +175,7 @@ def main(argv=None) -> int:
     out = write_opinion(case)
     ok, reason = is_fresh(case)
     print(f'wrote {out} ({reason})')
-    text = out.read_text(encoding='utf-8', errors='replace')
-    for line in text.splitlines():
-        if line.strip().upper().startswith('SECOND OPINION:'):
-            print(line.strip())
-    return 0
+    return 0 if ok else 1
 
 
 if __name__ == '__main__':

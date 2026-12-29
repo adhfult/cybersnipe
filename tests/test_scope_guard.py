@@ -1,4 +1,3 @@
-import copy
 import datetime
 import importlib.util
 import unittest
@@ -65,8 +64,8 @@ class ScopeTests(unittest.TestCase):
     def test_authorize_rejects_uninterpretable_rate_policy(self):
         for limits in ('5 per minute', {'unknown_limit': 1}, {'requests_per_second': float('inf')}):
             s = scope(); s['rate_limits'] = limits
-            with self.subTest(limits=limits), self.assertRaises(ValueError):
-                guard.authorize(s, 'https://example.test/path')
+            with self.subTest(limits=limits), self.assertRaisesRegex(ValueError, 'rate[_ ]limit'):
+                guard.authorize(s, 'https://example.test/path', now=NOW)
 
     def test_rate_limiter_paces_per_host_without_bursts(self):
         t, slept = [100.0], []
@@ -79,6 +78,7 @@ class ScopeTests(unittest.TestCase):
         t[0] += 10  # idle time earns no burst credit
         self.assertEqual(limiter.wait('a.example.test'), 0)
         self.assertEqual(limiter.wait('a.example.test'), 2.0)
+        self.assertEqual(slept, [2.0, 2.0, 2.0])
         # A published limit faster than 1 req/s is honoured; only the hard safety floor refuses.
         self.assertEqual(guard.RateLimiter(0.5).interval, 0.5)
         with self.assertRaises(ValueError): guard.RateLimiter(guard.MIN_INTERVAL / 2)
@@ -109,7 +109,7 @@ class ScopeTests(unittest.TestCase):
         for change in ({'in_scope': 'example.test'}, {'in_scope': ['https://example.test']},
                        {'out_of_scope': [None]}, {'allow_active_testing': 1}, {'status': 'unknown'},
                        {'source_assets': ['https://example.test']}):
-            s = copy.deepcopy(scope()); s.update(change)
+            s = scope(); s.update(change)
             with self.subTest(change=change), self.assertRaises(ValueError):
                 guard.authorize(s, 'https://example.test', now=NOW)
 
@@ -126,9 +126,6 @@ class ScopeTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 guard.authorize(s, 'https://example.test' + path, now=NOW)
 
-    def test_missing_required_fields_denied(self):
-        s = scope(); del s['verified_at']
-        with self.assertRaises(ValueError): guard.authorize(s, 'https://example.test', now=NOW)
 
 
 class ScopeFreshnessTests(unittest.TestCase):

@@ -36,6 +36,11 @@ function Fail([string]$Message) {
     exit 1
 }
 
+function Invoke-Hermes {
+    & hermes @args
+    if ($LASTEXITCODE -ne 0) { Fail "Hermes exited with code $LASTEXITCODE." }
+}
+
 Write-Host "=================================================================" -ForegroundColor Yellow
 Write-Host " NATIVE WINDOWS MODE (NO BUBBLEWRAP NETWORK SANDBOX)" -ForegroundColor Yellow
 Write-Host " Bubblewrap and Unix-socket scope proxies require Linux or WSL2." -ForegroundColor Yellow
@@ -75,14 +80,15 @@ if ($Apply) {
             $srcDir = Join-Path $Repo $d
             if (Test-Path $srcDir) {
                 $dstDir = Join-Path $Workspace $d
-                if (Test-Path $dstDir) { Remove-Item -Recurse -Force $dstDir }
-                Copy-Item -Recurse -Force -Path $srcDir -Destination $dstDir
+                New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+                Get-ChildItem -LiteralPath $srcDir -Force |
+                    Copy-Item -Destination $dstDir -Recurse -Force
             }
         }
         Write-Host "DO:    copied pipeline code into $Workspace"
     }
 } else {
-    Write-Host "WOULD: create $Workspace\{cases,state} and copy pipeline code"
+    Write-Host "WOULD: create $Workspace\{cases,state}, update pipeline files and keep extra local files"
 }
 
 # 2. Profiles (native Windows uses terminal.backend: local without bwrap-sandbox)
@@ -136,10 +142,10 @@ if ($Apply) {
 
 # 4. Kanban board
 if ($Apply) {
-    & hermes kanban init | Out-Null
-    $boards = (& hermes kanban boards 2>$null) -join "`n"
+    Invoke-Hermes kanban init | Out-Null
+    $boards = (Invoke-Hermes kanban boards) -join "`n"
     if ($boards -notmatch "(?m)(^|\s)bug-bounty(\s|$)") {
-        & hermes kanban boards create bug-bounty | Out-Null
+        Invoke-Hermes kanban boards create bug-bounty | Out-Null
         Write-Host "DO:    created kanban board bug-bounty"
     } else {
         Write-Host "have:  kanban board bug-bounty"
@@ -162,18 +168,18 @@ if (-not $SkipCron) {
         @("bounty-discovery-sweep","20 6,18 * * *", "discovery_pass.py")
     )
     $existing = ""
-    if ($Apply) { $existing = (& hermes -p crew cron list 2>$null) -join "`n" }
+    if ($Apply) { $existing = (Invoke-Hermes -p crew cron list) -join "`n" }
     foreach ($j in $jobs) {
         $name = $j[0]; $sched = $j[1]; $script = $j[2]
         if (-not $Apply) {
             Write-Host "WOULD: hermes -p crew cron create `"$sched`" --script $script --no-agent --name $name --deliver $Deliver --paused"
             continue
         }
-        if ($existing -match "(?m)^\s+Name:\s+$([regex]::Escape($name))$") {
+        if ($existing -match "(?m)^\s*Name:\s+$([regex]::Escape($name))\s*$") {
             Write-Host "have:  cron job $name (left as is)"
             continue
         }
-        & hermes -p crew cron create $sched --script $script --no-agent --name $name --deliver $Deliver --paused | Out-Null
+        Invoke-Hermes -p crew cron create $sched --script $script --no-agent --name $name --deliver $Deliver --paused | Out-Null
         Write-Host "DO:    created paused cron job $name ($sched -> $script)"
     }
 }

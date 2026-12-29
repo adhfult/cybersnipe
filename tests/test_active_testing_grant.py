@@ -393,7 +393,6 @@ class AuthorizationTests(unittest.TestCase):
         ws = self._ws(self.auth_doc())
         write_grant(ws, grant_doc(), name='example')
         g = grant_mod.ensure_grant_for('example', self.handoff(), workspace=ws, now=NOW)
-        # The pre-existing grant's path set differs from the handoff's, so this proves reuse.
         self.assertEqual(g['eligible_http_assets'][0]['paths'], ['/api/'])
         self.assertEqual(datetime.datetime.fromisoformat(g['expires_at']),
                          datetime.datetime.fromisoformat(grant_doc()['expires_at']))

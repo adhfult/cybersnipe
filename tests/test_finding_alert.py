@@ -4,12 +4,12 @@ The whole value of this job is that it stays silent: a notification that fires o
 than no notification. So the guarantee tested here is one line per new finding, and nothing twice.
 """
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import finding_alert as fa
@@ -45,9 +45,11 @@ class FindingAlertTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = make(tmp, 'research-c', {'title': 'first'})
             seen = Path(tmp) / 'seen.json'
+            path = d / 'finding' / 'finding.json'
+            earlier = time.time() - 10
+            os.utime(path, (earlier, earlier))
             fa.new_findings(Path(tmp) / 'cases', seen)
-            time.sleep(0.01)
-            (d / 'finding' / 'finding.json').write_text(json.dumps({'title': 'second'}))
+            path.write_text(json.dumps({'title': 'second'}))
             again = fa.new_findings(Path(tmp) / 'cases', seen)
         self.assertEqual(len(again), 1)
         self.assertIn('second', again[0])
@@ -56,6 +58,5 @@ class FindingAlertTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = make(tmp, 'research-d', {'title': 'old'})
             old = time.time() - fa.MAX_AGE_S - 60
-            import os
             os.utime(d / 'finding' / 'finding.json', (old, old))
             self.assertEqual(fa.new_findings(Path(tmp) / 'cases', Path(tmp) / 'seen.json'), [])

@@ -3,7 +3,6 @@ import os
 import socket
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
@@ -14,7 +13,6 @@ for p in (str(WORKSPACE), str(WORKSPACE / 'scripts'), os.environ.get('HERMES_AGE
 
 import sandbox_backend as sb  # noqa: E402
 import scope_proxy  # noqa: E402
-import scope_guard  # noqa: E402
 import datetime  # noqa: E402
 
 
@@ -35,14 +33,6 @@ class ProxyMountTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.envs = []
-
-    def tearDown(self):
-        for env in self.envs:
-            try:
-                env.cleanup()
-            except Exception:
-                pass
 
     def live_socket(self):
         """A real listening unix socket in its own directory."""
@@ -65,7 +55,7 @@ class ProxyMountTests(unittest.TestCase):
         kw.setdefault('workspace', self.root / 'case')
         Path(kw['workspace']).mkdir(exist_ok=True)
         env = sb.BubblewrapEnvironment(**kw)
-        self.envs.append(env)
+        self.addCleanup(env.cleanup)
         return env
 
     def test_without_a_proxy_the_sandbox_has_no_egress_and_no_proxy_env(self):
@@ -94,8 +84,7 @@ class ProxyMountTests(unittest.TestCase):
         r = env.execute("cat /proc/net/dev | tail -n +3 | cut -d: -f1 | tr -d ' ' | tr '\\n' ','; "
                         "echo; tail -n +2 /proc/net/route | wc -l")
         out = r['output']
-        self.assertIn('lo,', out)
-        self.assertTrue(out.strip().endswith('0'), out)
+        self.assertEqual([line.strip() for line in out.splitlines()], ['lo,', '0'])
 
     def test_proxy_directory_with_other_entries_is_refused(self):
         sock = self.live_socket()
@@ -145,14 +134,6 @@ class ProxyEndToEndTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.envs = []
-
-    def tearDown(self):
-        for env in self.envs:
-            try:
-                env.cleanup()
-            except Exception:
-                pass
 
     def test_allowed_and_denied_through_the_mounted_socket(self):
         d = self.root / 'proxy'
@@ -189,7 +170,7 @@ class ProxyEndToEndTests(unittest.TestCase):
         env = sb.BubblewrapEnvironment(
             bwrap_path=sb.DEFAULT_BWRAP, state_root=self.root / 'state', protected=(),
             task_id='e2e', cwd='/workspace', timeout=60, workspace=case, proxy_socket=sock_path)
-        self.envs.append(env)
+        self.addCleanup(env.cleanup)
         out = env.execute('python3 /workspace/inner.py')['output']
         self.assertIn('ALLOWED: HTTP/1.1 200', out)
         self.assertIn('DENIED: HTTP/1.1 403', out)

@@ -39,14 +39,14 @@ _REVIEWED = {
     "profiles/bounty-reviewer/skills/security/bounty-case-review-triage/SKILL.md":
         ("09c4307abbee0276c82e17a19bc32ecad1b9ee4c3e12468c479c42ef6a448ca3", "home directory"),
     "profiles/bounty-submitter/skills/report-writing/SKILL.md":
-        ("0cc2e499cec26d3bd821dea9b8e7362194d96647a60d56ebd3386dc6dfb577d5", "home directory"),
+        ("772d23f7d4e0a670657425b1dc0ac4e3d3de7d189191721c2347121d5ff145f1", "home directory"),
     # Two URL rejection cases and synthetic email strings in mocked responses.
     "tests/test_browser_cdp_scope_e2e.py":
-        ("87ae222e8f842555d0ffd163a410a5f9158ffa625fef184d9dbee4a53843b0a7", "embedded URL credentials"),
+        ("efc7ca9b2f99cfed48d38708ae8fc4698ea4d6f2d30a9fb50b3112ed52e51533", "embedded URL credentials"),
     "tests/test_registry_guard.py":
-        ("a124b586f31ebf8e284a0b76081e8df916887096442206d1211715e81fd79ced", "embedded URL credentials"),
+        ("d920b155ac85440ea5514b4020d0c196468f3ca14d47ba81d34fd65ecddb4b5e", "embedded URL credentials"),
     "tests/test_discovery_and_sdks.py":
-        ("92d568bb75e838a8edd7d80cb46375331a2fca1e843492f9369f0614d6028b82", "personal email"),
+        ("5cf7fba756a2b0d239c69edd7a1a01b2c2954c4c9905c8896975067950244f10", "personal email"),
 }
 
 
