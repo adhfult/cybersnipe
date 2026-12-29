@@ -148,7 +148,7 @@ def build_target(folder, target, files, runtime, notices, app, logo, version, ou
     binary = folder / "CyberSnipe"
     subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", flags,
                     "-o", binary, "."], cwd=folder, env=env, check=True)
-    dest = output / ("CyberSnipe-" + suffix)
+    dest = output / ("CyberSnipe-Cases-" + suffix)
     if system == "darwin":
         logo.save(folder / "AppIcon.icns")
         info = dict(CFBundleName="CyberSnipe", CFBundleDisplayName="CyberSnipe", CFBundleExecutable="CyberSnipe",
@@ -172,6 +172,19 @@ def build_target(folder, target, files, runtime, notices, app, logo, version, ou
     return f"{hashlib.sha256(dest.read_bytes()).hexdigest()}  {dest.name}\n"
 
 
+def case_sources(files):
+    """Only the data layer is shared with the full application. No package initializers or adapters."""
+    modules = ("models", "checklist", "store", "approvals", "policy", "schema", "recovery",
+               "migrations/__init__", "migrations/v001", "migrations/v002", "migrations/v003", "migrations/v004")
+    result = {"bounty_hunter/__init__.py": b"", "bounty_hunter/core/__init__.py": b""}
+    for module in modules:
+        path = f"bounty_hunter/core/{module}.py"
+        result[path] = files["src/" + path]
+    for name in ("case_view.py", "casebook.py"):
+        result[name] = files[NATIVE + name]
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache", required=True, type=Path)
@@ -188,6 +201,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     logo, app = artwork(files)
     app["desktop.py"] = files[NATIVE+"desktop.py"]
+    app.update(case_sources(files))
     app["notices/CyberSnipe.txt"] = files["LICENSE"]
     app["notices/Geist.txt"] = files["src/bounty_hunter/Geist-OFL.md"]
     compiler = checked(cache, "go.tar.gz", lock["go"], args.fetch)

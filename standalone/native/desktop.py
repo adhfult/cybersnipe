@@ -43,6 +43,7 @@ def export(path, runs):
 
 class Desktop:
     def __init__(self, root, workspace):
+        from case_view import Cases
         self.root = root
         self.workspace = workspace
         self.runs = []
@@ -51,7 +52,7 @@ class Desktop:
         self.family = font.nametofont("TkDefaultFont").actual("family")
         root.title("CyberSnipe  ·  Private beta")
         root.geometry("900x642")
-        root.minsize(760, 560)
+        root.minsize(880, 560)
         self.icon = tk.PhotoImage(file=str(ROOT / "icon.png"))
         self.logo = self.icon.subsample(2)
         self.scene = tk.PhotoImage(file=str(ROOT / "scene.png"))
@@ -60,7 +61,15 @@ class Desktop:
         self.panel.pack(fill="both", expand=True)
         root.bind("<F5>", lambda _: self.refresh())
         root.bind("<Control-r>", lambda _: self.refresh())
+        self.cases = Cases(self)
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    def close(self):
+        if self.cases.unsaved and not messagebox.askyesno(
+                "Discard changes?", "Closing will discard unsaved cases. Close anyway?", default="no"):
+            return
+        self.root.destroy()
 
     def refresh(self):
         try:
@@ -161,9 +170,13 @@ class Desktop:
         self.label(top, "", image=self.logo).pack(side="left")
         self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
         self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
+        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+        self.button(top, "Health" if self.cases.visible else "Cases", self.cases.toggle)
+        if self.cases.visible:
+            self.cases.draw(top)
+            return
         self.button(top, "Run check", self.refresh, True)
         self.button(top, "Export JSON", self.save)
-        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
         hero = tk.Canvas(self.panel, height=144, bg="#101935", highlightthickness=0)
         hero.pack(fill="x")
         hero.create_image(0, 0, anchor="nw", image=self.scene)
@@ -246,22 +259,30 @@ def main():
     workspace.mkdir(mode=0o700)
     root = tk.Tk(className="CyberSnipe")
     app = Desktop(root, workspace)
-    if sys.argv[1:] == ["--self-test"]:
-        app.refresh()
-        app.switch()
-        root.update()
-        out = workspace / "session.json"
-        export(out, app.runs)
-        if len(json.loads(out.read_bytes())["runs"]) != 2 or not app.light:
-            raise RuntimeError("Desktop smoke check failed")
-        root.destroy()
-    else:
-        try:
+    try:
+        if sys.argv[1:] == ["--self-test"]:
+            root.update()
+            app.cases.run_pending()
+            book = app.cases.book
+            book.review(app.cases.active, True, "Offline test only")
+            if "retention_days" not in book.report(app.cases.active):
+                raise RuntimeError("Case workflow failed")
+            app.cases.toggle()
+            app.refresh()
+            app.switch()
+            root.update()
+            out = workspace / "session.json"
+            export(out, app.runs)
+            if len(json.loads(out.read_bytes())["runs"]) != 2 or not app.light:
+                raise RuntimeError("Desktop smoke check failed")
+            root.destroy()
+        else:
             root.mainloop()
-        finally:
-            if app.server:
-                app.server.shutdown()
-                app.server.server_close()
+    finally:
+        app.cases.book.db.close()
+        if app.server:
+            app.server.shutdown()
+            app.server.server_close()
 
 
 if __name__ == "__main__":

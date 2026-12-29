@@ -1,6 +1,6 @@
-# CyberSnipe standalone maintenance
+# CyberSnipe desktop beta and standalone maintenance
 
-The standalone edition of CyberSnipe is a local maintenance tool for health reports, private backups,
+The standalone Python wheel is a local maintenance tool for health reports, private backups,
 restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
 The separate wheel contains no agents, platform adapters, model clients,
 writable operational store or operational schema upgrades. It has no runtime
@@ -13,20 +13,21 @@ command. In the [maintenance instructions](AUTOMATION.md) substitute
 
 ## Desktop beta
 
-The desktop distribution runs a standalone health dashboard in a new
-temporary workspace on each launch. It includes its own Python, SQLite,
-Tk, fonts and application assets. No Python installation, administrator
-account, terminal, Hermes profile or API key is required. No existing
-workspace is opened. This is a local evaluation of the maintenance UI.
-It excludes operational workers, integrations and migration of real data.
+The desktop app opens a temporary case workspace. It includes Python,
+SQLite, Tk, fonts and application assets. Your tester needs no terminal,
+Python installation, administrator access, Hermes profile or API key.
+The app shares CyberSnipe’s case store, checklist and review record types.
+The desktop comparison checks user-supplied values locally. It does not
+run research workers, access targets, use model accounts, submit reports
+or open an existing operational workspace.
 
 | Computer | Download | Start |
 | --- | --- | --- |
-| Windows 10/11, Intel or AMD | `CyberSnipe-Windows-x64.exe` | Double-click the file |
-| Windows on ARM | `CyberSnipe-Windows-ARM64.exe` | Double-click the file |
-| macOS 13+, Apple silicon | `CyberSnipe-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
-| macOS 13+, Intel | `CyberSnipe-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
-| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
+| Windows 10/11, Intel or AMD | `CyberSnipe-Cases-Windows-x64.exe` | Double-click the file |
+| Windows on ARM | `CyberSnipe-Cases-Windows-ARM64.exe` | Double-click the file |
+| macOS 13+, Apple silicon | `CyberSnipe-Cases-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
+| macOS 13+, Intel | `CyberSnipe-Cases-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
+| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Cases-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
 
 Use a private computer with enough free temporary space for the runtime
 (allow 200 MB). Keep the original download separate from personal data.
@@ -35,7 +36,28 @@ have no trusted publisher signature or Apple notarization. If the system
 blocks the download or launch, stop and report the warning. Leave security
 controls enabled. Some Linux hosts restrict running temporary files.
 
-The first health check runs automatically. Use **Run check** to add another
+### Try the case workflow
+
+1. Click **Compare pending**. Retention review shows a 30-day expectation
+   and a 45-day observation. Backup verification needs evidence. Access
+   review matches. The batch skips cases already reviewed.
+2. Select **Retention review** and check the evidence. Choose **Return**
+   to request changes, or **Accept draft**, enter a reason and choose
+   **Export draft** to save a local text report. The decision records
+   one tester’s opinion. It grants no independent or submission approval.
+3. Select **Backup verification**, click **Edit** and add `restore = verified`
+   on its own line under Observed controls. Apply the changes and click
+   **Run comparison**. Both expected controls should now match.
+4. Use **New case** with sanitized examples only. Enter one `name = value`
+   per line. Names ignore case. Values match exactly after trimming.
+   Extra observations are listed outside the baseline. Missing values
+   require evidence and differences require an impact statement.
+5. Use **Save case** to preserve inputs and the latest note in a new,
+   unencrypted JSON file. **Open case** starts a fresh comparison and
+   review cycle from those inputs. Editing also clears past conclusions.
+   Export the draft separately if you want to keep the original decision.
+
+Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
 choose. The report includes timestamps, measurements, warning counts and
 safeguard settings. No feedback is sent automatically.
@@ -66,14 +88,17 @@ Choose a cache outside the checkout for shared builds. Omit `--fetch` for
 offline rebuilds from populated archives. A digest mismatch fails the build.
 Use a fresh output folder and optionally select targets with `--target`
 (`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
-sources from the release manifest and uses the standalone module allowlist.
+sources from the release manifest and uses separate allowlists for maintenance
+and the local case data layer.
 The launcher checks the embedded payload digest before extracting it to a
 fresh temporary directory and starting the isolated GUI interpreter.
 Bundled licenses are available through **Licenses**.
 
-On each target desktop, exercise launch, repeat checks, both themes, export,
+On each target desktop, exercise launch, case creation, review, reopening,
+repeat checks, both themes, export,
 browser login and normal shutdown. Running the executable with `--self-test`
-exercises the GUI and temporary export then exits with a status code.
+exercises batch comparison, review, draft generation, the health GUI and a
+temporary diagnostic export, then exits with a status code.
 Cross-compilation and checksums alone cannot verify native launch,
 platform permission prompts or publisher trust.
 
