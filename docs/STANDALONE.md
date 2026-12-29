@@ -26,9 +26,64 @@ The launcher behaves as follows:
 - No arguments or `--gui` opens the local case/health dashboard (GUI).
 - `--self-test` runs the GUI self-test.
 - Any other arguments run the full `bounty-hunter` CLI, for example
-  `./CyberSnipe --help`, `doctor --json`, `tick --workspace ... --json`,
+  `./CyberSnipe --help`, `setup --workspace ~/bounty-workspace`,
+  `doctor --workspace ~/bounty-workspace`, `tick --workspace ... --json`,
   `status --json`, `board`, `approve`, `verify`, `prompt show`,
   `notify flush`, `run`, `sync` or `diff`.
+
+### Set up the CLI and workspace
+
+The same launcher runs the full CLI. On Linux or macOS:
+
+```sh
+./CyberSnipe --help
+./CyberSnipe setup --workspace ~/bounty-workspace
+./CyberSnipe doctor --workspace ~/bounty-workspace
+./CyberSnipe status --json
+```
+
+The Windows `.exe` takes the same arguments; see the Windows CLI console note
+below.
+
+`setup` creates a private workspace from safe examples. It copies
+`config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`, creates
+`.env.example` (variable names only) and `prompts/`, and never overwrites
+existing files. Use `--dry-run` to preview and `--json` for scripts. It writes
+no secrets, leaves dispatch and active testing off, and does not create
+`state/`.
+
+| Location in the workspace | What it controls |
+| --- | --- |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key. Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
+| `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
+| `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
+| `config/pipeline.yaml` | Autonomy and safety flags, jobs and prompt overlays, budgets, concurrency and notifications. |
+| `prompts/` or `config/prompts/` | Optional local prompt overlays. |
+| `.env.example` | Generated template of environment variable names. Copy it to a private `.env` (mode `0600`) for the systemd units, which load `~/bounty-workspace/.env`, or export the variables in your shell for direct CLI use. Never commit real values. |
+
+`doctor` checks the sandbox, tools, RAM budget and configuration, and reports
+missing providers or environment variables.
+
+### Autonomy and safety controls
+
+- `run` starts the orchestrator loop; `tick` runs one queue, reconcile and
+  notification pass; `sync` and `diff` refresh catalogs and show Day-0 scope
+  changes; `status` and `board` inspect work; `approve` and `verify` preview
+  and check owner decisions.
+- Optional systemd user units in `ops/systemd/` are installed disabled or
+  paused. Legacy Hermes cron jobs are also installed paused.
+- Safe defaults in `config/pipeline.yaml` are `dispatch_enabled: false`,
+  `cron_paused: true` and `allow_active_testing_default: false`. Live dispatch
+  and active testing require explicit operator changes and fresh scope and
+  grants. Public report submission is never autonomous and always requires
+  independent review plus per-report owner approval.
+- To enable dispatch intentionally, review the configuration and Safeguards
+  checkpoints first, edit `pipeline.dispatch_enabled`, and keep the
+  `state/scout_dispatch.enabled` marker and controls consistent. A missing,
+  malformed or disagreeing marker blocks the CLI. See
+  [preview and dispatch checks](ASSURANCE.md#preview-and-dispatch-checks) and
+  [local automation](AUTOMATION.md). Never enable it as part of initial setup.
 
 ### Downloads
 
@@ -62,8 +117,8 @@ temporary files.
 
 ### Full beta capabilities
 
-- `bounty-hunter` CLI: `run`, `sync`, `diff`, `tick`, `verify`, `doctor`,
-  `status`, `board`, `approve`, `prompt show` and `notify flush`.
+- `bounty-hunter` CLI: `setup`, `run`, `sync`, `diff`, `tick`, `verify`,
+  `doctor`, `status`, `board`, `approve`, `prompt show` and `notify flush`.
 - Discovery modules: `ast_sweep`, `js_miner`, `exposure_scanner`,
   `advisory_miner`, `scope_diff_sniper` and `lead_queue`.
 - Intel adapters: `crtsh`, `github_gitlab`, `nvd_epss`, `osv`, `wayback` and
@@ -83,8 +138,12 @@ the sample workflow remain available by default.
 ### External requirements and limitations
 
 - Network access for sync, intel feeds and model APIs.
-- API and model credentials supplied through environment variables or
-  configuration.
+- A workspace from `setup` with the example configs, `.env.example` variable
+  template and `prompts/`.
+- API and model credentials supplied through environment variables referenced
+  by the workspace configuration. Copy `.env.example` to a private `.env` for
+  the systemd units or export the variables for direct CLI use; never commit
+  real values.
 - Browser binaries (`Lightpanda` or `Chromium`) and external tools such as
   `semgrep`, `ast-grep`, `nuclei`, `ffuf`, `gitleaks`, `katana`, `httpx`,
   `slither`, `foundry` and `ripgrep`.
@@ -122,19 +181,34 @@ for an interactive terminal, or redirect output to a file or pipe.
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.
 
+Use **Setup guide** for in-app pointers to the workspace config files,
+provider and model setup, harnesses and safety defaults.
+
 Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
 choose. The report includes timestamps, measurements, warning counts and
 safeguard settings. No feedback is sent automatically.
 
-**Browser view** is optional. Only this action starts a loopback server
-and asks for a session password. Use the username `maintenance` in the
-browser. Never forward its port. Native Windows keeps the desktop run list
-in memory and does not write the POSIX browser history. Close the desktop
-window to stop the server and discard temporary files. Close the browser
-window too if used. A forced shutdown may leave a temporary directory.
-To remove the app, delete the download and extracted app. Keep or delete
-saved exports separately.
+### Browser: maintenance page vs browser automation
+
+**Maintenance page** (renamed from **Browser view**) is optional. Only this
+button starts the local loopback maintenance dashboard and asks for a session
+password. It binds only to `127.0.0.1`; use the username `maintenance` in the
+browser. It is not browser automation and not a remote browser. Never forward
+its port. Native Windows keeps the desktop run list in memory and does not
+write the POSIX browser history. Close the desktop window to stop the server
+and discard temporary files. Close the browser window too if used. A forced
+shutdown may leave a temporary directory. To remove the app, delete the
+download and extracted app. Keep or delete saved exports separately.
+
+Browser automation is a separate CLI and worker feature. The Lightpanda engine
+is configured by the `browser_lp` profile in `config/sandboxes.yaml`
+(`browser_engine: lightpanda`) and exposed as the `browser_job` tool in
+`config/harnesses.yaml`. The Lightpanda binary is expected at
+`~/.local/bin/lightpanda` or on `PATH`; Chromium is an on-demand fallback only
+for visual or parser needs. Binaries are external and not bundled. Browser
+jobs are dual-layer scope-enforced and fail closed; active testing still
+requires fresh scope and a grant.
 
 ### Rebuild the five downloads
 

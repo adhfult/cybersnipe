@@ -1,5 +1,11 @@
 # Agent harness configuration (open, indie, and Hermes-compatible).
+# Copy to workspace config/harnesses.yaml (bounty-hunter setup does this).
 # All harnesses execute inside the bwrap + scope_proxy + MCP confinement boundary.
+# `native` is the default. External CLI harnesses (`hermes`, `opencode`, `acp_t3`,
+# `generic_cli` with `command`/`args`) require their binaries and accounts to be
+# installed separately and stay disabled unless enabled explicitly.
+# The MCP server exposes tools including `browser_job` for browser automation;
+# that is separate from the desktop GUI local maintenance page.
 
 default_harness: native
 

@@ -1,5 +1,9 @@
 # Platform adapters, free community mirrors, and payability currency rules.
-# Safe by default: optional PAT env vars are referenced by name only (never store secrets here).
+# Copy to workspace config/platforms.yaml (bounty-hunter setup does this).
+# Token environment variables (for example H1_API_TOKEN, BUGCROWD_API_TOKEN,
+# INTIGRITI_PAT) are referenced by name only; never store secrets here.
+# Payability fails closed: cash-paying and policy evidence are required before
+# a program can authorize active work or submission.
 
 payability:
   require_cash_paying: true

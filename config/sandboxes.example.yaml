@@ -1,5 +1,12 @@
 # Bubblewrap sandbox profiles (fail-closed, zero direct egress).
+# Copy to workspace config/sandboxes.yaml (bounty-hunter setup does this).
+# Profiles and toolchains cover scout_ro, source_*, web3_foundry, browser_lp,
+# reviewer_ro and submitter_ro.
 # PYTHONSAFEPATH=1 and --clearenv are always enforced on every profile.
+# `browser_lp` uses the Lightpanda engine (`browser_engine: lightpanda`). The
+# Lightpanda binary is expected at ~/.local/bin/lightpanda or on PATH. Chromium
+# is an on-demand fallback only for visual or parser needs. Browser binaries
+# and external tools are not bundled and must be installed separately.
 
 defaults:
   network_namespace: unshared

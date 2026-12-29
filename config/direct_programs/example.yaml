@@ -1,5 +1,6 @@
 # Example declarative direct-vendor VRP specification.
-# Copy and customize for explicit cash-paying direct programs (Google VRP, Meta, GitHub, Mozilla, etc.).
+# Copy into workspace config/direct_programs/ (loaded by config/platforms.yaml)
+# and customize for explicit cash-paying direct programs after verifying live policy.
 # Safe by default: status is inactive and cash_paying is false in the example template.
 
 platform: direct_vendor

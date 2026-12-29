@@ -67,6 +67,20 @@ from pathlib import Path
 import json, sys
 sys.path.insert(0, str(Path.cwd()))
 import desktop
+guide = desktop.guide_text()
+for term in (
+    'setup --workspace',
+    'config/routing.yaml',
+    'config/harnesses.yaml',
+    'config/sandboxes.yaml',
+    'browser_lp',
+    'browser_job',
+    'dispatch_enabled: false',
+    'Maintenance page',
+    'never autonomous',
+):
+    assert term in guide, term
+assert 'Browser view' not in guide
 root = Path('private-demo').resolve()
 root.mkdir()
 first = desktop.measure(root)
