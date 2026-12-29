@@ -1,5 +1,5 @@
 [Unit]
-Description=Bounty Hunter v3 Orchestrator (safe by default; requires state/scout_dispatch.enabled)
+Description=CyberSnipe Orchestrator (safe by default; requires state/scout_dispatch.enabled)
 After=network.target
 
 [Service]

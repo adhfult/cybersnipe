@@ -1,4 +1,4 @@
-"""Local diagnostics, recovery and scheduled maintenance."""
+"""CyberSnipe local diagnostics, recovery and scheduled maintenance."""
 
 import argparse
 from datetime import datetime, timezone

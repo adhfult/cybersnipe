@@ -163,32 +163,43 @@ progress { width: 100%; height: 7px; appearance: none; border: 0; background: va
 progress::-webkit-progress-bar { background: var(--edge) }
 progress::-webkit-progress-value { background: var(--blue); border-radius: 99px }
 progress::-moz-progress-bar { background: var(--blue) }
-#history { padding: 0; display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto 1fr; align-items: center; overflow: hidden }
-#history h2 { padding: 21px 0 21px 20px }
-.pick { margin-right: 18px; gap: 2px; padding: 3px; border-radius: 9px; background: var(--page); border: 1px solid var(--rule) }
+#history { padding: 0; display: grid; grid-template-columns: 1fr auto; grid-template-rows: auto auto 1fr; align-items: center; overflow: hidden }
+#history h2 { padding: 21px 0 16px 20px }
+.pick { margin: 6px 18px 0 0; gap: 2px; padding: 3px; border-radius: 9px; background: var(--page); border: 1px solid var(--rule) }
 .pick label { border-radius: 6px; color: var(--muted); padding: 5px 10px; font-size: 12px; font-weight: 535; position: relative }
 .pick input { position: absolute; opacity: 0; width: 1px; height: 1px }
 .pick label:has(:checked) { color: var(--text); background: var(--hover); box-shadow: 0 1px 3px #0002 }
-.pick:has(:checked#failed) + .scroll .good, .pick:not(:has(:checked#failed)) + .scroll .none { display: none }
-.blank, .scroll { grid-column: 1/-1; align-self: stretch }
-.blank, .none td { padding: 40px 20px; text-align: center; color: var(--muted) }
+.pick:has(:checked#failed) ~ .scroll .good, .pick:not(:has(:checked#failed)) ~ .scroll .none { display: none }
+.blank, .scroll, .stats { grid-column: 1/-1; align-self: stretch }
+.blank, .none { padding: 40px 20px; text-align: center; color: var(--muted) }
+.stats { padding: 0 20px 15px; font-size: 13px; color: var(--muted) }
+.stats span { padding-inline: 5px }
 .scroll { overflow: auto; height: 0; min-height: 100%; scrollbar-width: thin; scrollbar-color: var(--edge) transparent }
-.scroll:focus-visible { outline-offset: -3px }
-table { width: 100%; border-spacing: 0; text-align: left; font-size: 13px; font-variant-numeric: tabular-nums }
-th, td { padding: 11px 8px; white-space: nowrap; border-top: 1px solid var(--rule) }
-th { position: sticky; top: 0; background: var(--rail); color: var(--muted); font-size: 12px; font-weight: 505 }
-th:first-child, td:first-child { padding-left: 21px }
-th:last-child, td:last-child { text-align: right; padding-right: 21px }
-td:first-child { font-weight: 540 }
-td small { display: block; font-size: 11px; font-weight: 420 }
-td:nth-child(2) { color: var(--muted) }
-td span {
-  display: inline-flex; align-items: center; gap: 6px; font-weight: 520; font-size: 12px;
+.scroll:focus-visible, summary:focus-visible { outline-offset: -3px }
+.run { border-top: 1px solid var(--rule) }
+summary {
+  cursor: pointer; display: grid; grid-template-columns: 1.2fr 1.3fr auto .75fr;
+  align-items: center; gap: 8px; padding: 14px 20px; list-style: none;
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+summary::-webkit-details-marker { display: none }
+summary:hover, details[open] summary { background: var(--hover) }
+.job { display: flex; align-items: center; gap: 10px; font-weight: 535 }
+.job .icon { color: var(--muted); width: 15px; height: 15px; transform: rotate(-90deg) }
+details[open] .icon { color: var(--blue); transform: rotate(0deg) }
+time, .elapsed { color: var(--muted) }
+.elapsed { text-align: right }
+.result {
+  display: inline-flex; align-items: center; justify-self: end; gap: 6px; font-weight: 520; font-size: 12px;
   color: var(--status); background: color-mix(in srgb,var(--status) 10%, transparent);
   padding: 4px 9px; border-radius: 20px;
 }
-td span::before { content: ""; background: currentColor; border-radius: 50%; width: 6px; height: 6px }
-tbody tr:hover { background: var(--hover) }
+.result::before { content: ""; background: currentColor; border-radius: 50%; width: 6px; height: 6px }
+.record { padding: 14px 20px 17px; background: var(--rail); font-size: 13px }
+.record small { display: block; margin-top: 4px; font-size: 12px }
+.record dl { display: grid; grid-template-columns: repeat(3,1fr); gap: 6px }
+.record dl div { display: block; border: 0; padding: 0; font-size: 12px }
+.record dd { text-align: left; margin-top: 2px; font-size: 14px }
 
 @media (max-width: 1120px) {
   body { --aside: 198px; --gap: 13px }
@@ -218,9 +229,12 @@ tbody tr:hover { background: var(--hover) }
   .scroll { height: auto; min-height: 0; max-height: 405px }
   .metric { padding-top: 14px }
   .spark, .empty { height: 40px }
-  .brand { font-size: 0; gap: 0; padding: 0 }
+  .brand { font-size: 15px; gap: 6px; padding: 0 }
   .brand svg { width: 26px }
-  nav { margin: auto }
+  nav { margin: 0 0 0 auto }
+  nav a { padding-inline: 7px }
+  nav a span { display: none }
+  nav .short { display: block }
   .hero { padding: 24px 22px }
   .hero::before { mask-image: none; background-size: auto 100%; background-position: 77% center }
   .hero::after { background: linear-gradient(90deg,#0d1d39 1%,#102449de 38%, transparent 84%) }
@@ -259,19 +273,18 @@ tbody tr:hover { background: var(--hover) }
   .caption { margin: 9px 1px 14px }
 }
 @media (max-width: 550px) {
-  #history { display: block }
-  #history h2 { padding: 17px 15px 12px }
-  .pick { width: fit-content; margin: 0 15px 14px }
-  .pick label { padding: 7px 13px }
+  #history h2 { padding: 16px 0 14px 14px; font-size: 15px; gap: 6px }
+  #history h2 .icon { display: none }
+  .pick { margin: 3px 12px 0 0 }
+  .pick label { padding: 6px 9px }
+  .stats { padding: 0 14px 13px; font-size: 12px }
   .scroll { max-height: 355px }
-  thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
-  tbody tr { display: grid; grid-template-columns: 1fr auto; gap: 4px; align-items: center; padding: 12px 15px; border-top: 1px solid var(--rule) }
-  tbody tr td:nth-child(n) { padding: 0; border: 0 }
-  td small { display: inline; margin-left: 6px }
-  td:nth-child(3) { grid-area: 1/2; text-align: right }
-  td:nth-child(2), td:last-child { font-size: 12px; color: var(--muted) }
-  .none td { grid-column: span 2 }
-  .hero p { color: #fff }
+  summary { grid-template-columns: 1fr auto; gap: 3px; padding: 11px 14px }
+  time, .elapsed { font-size: 12px }
+  time { padding-left: 25px }
+  .result { grid-area: 1/2 }
+  .record { padding: 12px 14px }
+  .record dd { font-size: 12px }
 }
 @media (max-width: 370px) {
   nav a { font-size: 10px }
@@ -283,7 +296,9 @@ tbody tr:hover { background: var(--hover) }
   .metric strong { font-size: 21px }
   .empty { padding: 1px 5px }
   .metric small { margin: 0 }
-  td small { font-size: 10px; margin-left: 4px }
+  .pick label { padding: 6px; font-size: 11px }
+  #history h2 { font-size: 14px }
+  .stats span { padding: 0 }
   #dates { padding: 11px; gap: 8px }
 }
 
@@ -292,11 +307,12 @@ tbody tr:hover { background: var(--hover) }
   html, .scroll, nav { scroll-behavior: smooth }
   @view-transition { navigation: auto }
   ::view-transition-group(root) { animation-duration: 170ms }
-  .tool, nav a, .pick label, tbody tr, section {
+  .tool, nav a, .pick label, summary, section {
     transition: background-color 160ms ease, color 150ms ease, border-color 150ms ease, transform 220ms var(--ease);
   }
   .tool:active, nav a:active, .pick label:active { transform: scale(.96) }
-  .tool .icon { transition: transform 360ms var(--ease) }
+  details[open] .record { animation: appear 160ms var(--ease) }
+  .tool .icon, .job .icon { transition: transform 360ms var(--ease) }
   #dates:popover-open { animation: appear 180ms var(--ease) }
   @media (hover: hover) {
     .hero a:hover .icon { transform: translateX(3px) }

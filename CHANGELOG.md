@@ -45,7 +45,12 @@
 - Added reproducible local research tools for configuration reloads,
   simulated scheduling and large-database recovery.
 
-### Workspace Care and dashboard
+### CyberSnipe dashboard
+
+- Renamed the project to CyberSnipe. The existing package names, command names,
+  configuration paths and automation interfaces stay compatible.
+- Added expandable maintenance runs with outcome explanations, recorded resource
+  use and a summary of the selected runs.
 
 - Added an independently installable maintenance wheel, isolated package
   namespace and CLI. The application still exports its original CLI.

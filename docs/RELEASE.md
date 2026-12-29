@@ -4,7 +4,7 @@ Use a trusted checkout on Linux. The package version remains 0.3.0.
 This procedure creates local evidence and publishes nothing.
 
 For the separate, dependency-free maintenance wheel, see
-[Workspace Care](STANDALONE.md). The commands below cover the full application.
+[CyberSnipe standalone](STANDALONE.md). The commands below cover the full application.
 
 ## Run one environment
 

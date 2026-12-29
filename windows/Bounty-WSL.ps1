@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Manage the WSL2-hosted Hermes Bug Bounty Hunter directly from Windows PowerShell.
+  Manage the WSL2-hosted CyberSnipe directly from Windows PowerShell.
 
 .EXAMPLE
   .\windows\Bounty-WSL.ps1 -Action Status

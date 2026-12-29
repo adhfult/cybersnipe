@@ -1,4 +1,4 @@
-"""bounty-hunter: Fail-closed, multi-platform bug-bounty research pipeline."""
+"""CyberSnipe for authorized bug bounty research and review."""
 
 __version__ = "0.3.0"
 

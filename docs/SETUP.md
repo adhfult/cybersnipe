@@ -1,6 +1,6 @@
 # Complete Setup Guide (Zero to Running)
 
-This guide walks you from a clean machine to a verified, running Hermes Bug Bounty Hunter. Pick **one** of the three tracks below based on your OS:
+This guide walks you from a clean machine to a working CyberSnipe installation with Hermes. Pick **one** of the three tracks below based on your OS:
 
 | Track | OS | Sandbox Isolation | Best For |
 |---|---|---|---|
@@ -60,8 +60,8 @@ hermes --version
 ### Step 5 — Unpack this repo & run the installer
 If you downloaded a ZIP from GitHub, unzip it into `~/bounty-workspace` (or `git clone` it there):
 ```bash
-unzip hermes-bounty-hunter-main.zip
-mv hermes-bounty-hunter-main ~/bounty-workspace
+unzip CyberSnipe-main.zip
+mv CyberSnipe-main ~/bounty-workspace
 cd ~/bounty-workspace
 chmod +x install.sh sync_profiles.sh export_bundle.sh
 
@@ -182,7 +182,7 @@ hermes --version
 ```
 
 ### Step 4 — Install the pipeline from Windows PowerShell
-Unzip the downloaded GitHub ZIP anywhere on Windows (e.g., `C:\Users\<you>\Downloads\hermes-bounty-hunter-main`), open **Windows PowerShell** in that folder, and run:
+Unzip the downloaded GitHub ZIP anywhere on Windows (e.g., `C:\Users\<you>\Downloads\CyberSnipe-main`), open **Windows PowerShell** in that folder, and run:
 ```powershell
 # If PowerShell blocks local scripts, allow them for your user once:
 # Set-ExecutionPolicy -Scope CurrentUser RemoteSigned

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bounty-hunter"
 version = "0.3.0"
-description = "Fail-closed, multi-platform, yield-optimized bug-bounty research engine"
+description = "CyberSnipe for authorized bug bounty research and review"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"

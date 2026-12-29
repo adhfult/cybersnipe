@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-from bounty_hunter import dashboard, maintenance
+from bounty_hunter import dashboard, dashboard_view, maintenance
 from bounty_hunter.core import history
 from bounty_hunter.core.migrations import migrate
 from bounty_hunter.core.routines import Schedule, run_schedule
@@ -163,6 +163,8 @@ def test_dashboard_protection_and_redaction(tmp_path, capsys):
             assert request(method="POST", Authorization=auth)[0] == 501
             code, headers, body = request(Authorization=auth)
             assert code == 200 and "1.0.0 available" in body and body.count('class="spark"') == 4
+            assert '<title>CyberSnipe · Overview</title>' in body and '</svg>CyberSnipe</div>' in body
+            assert "2 of 2 passed" in body and body.count("<summary>") == 2
             assert "hidden-fixture" not in body and str(tmp_path) not in body
             assert headers["Cache-Control"] == "no-store"
             assert "default-src 'none'" in headers["Content-Security-Policy"]
@@ -201,3 +203,21 @@ def test_dashboard_rejects_weak_config(tmp_path):
         dashboard.make_server(tmp_path, 0, None, "short")
     with pytest.raises(ValueError):
         dashboard.make_server(tmp_path, 0, "<html>", secrets.token_urlsafe(32))
+
+
+def test_run_details_cover_recorded_outcomes():
+    assert set(dashboard_view._OUTCOMES) == history._OUTCOMES
+    assert set(dashboard_view._JOBS) == history._JOBS
+    assert "No runs" in dashboard_view._runs([])
+    sample = dict(job="status", recorded=NOW.timestamp(), healthy=1, outcome="unknown",
+                  duration_ms=3, cpu_ms=None, rss_kib=None, db_bytes=0, pending=654321)
+    failed = dict(sample, healthy=0, outcome="verified", job="checkup", duration_ms=2001,
+                  db_bytes=1048576, cpu_ms=0, rss_kib=2048)
+    page = dashboard_view._runs([failed, sample])
+    assert "1 of 2 passed" in page and "1.00 s median" in page
+    assert "Failed 1" in page and "separate workspace check failed" in page
+    assert "older record" in page and page.count("<dd>—</dd>") == 3
+    assert "0.0 ms" in page and "1.00 MiB" in page and "2.00 MiB" in page
+    assert "654321" not in page
+    assert "01 Jan 2026, 00:00:00 UTC" in page
+    assert "newer verified copy" in dashboard_view._runs([dict(failed, outcome="stale")])

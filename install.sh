@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Portable installer for Hermes Bug Bounty Hunter (Ubuntu Linux & WSL2 Ubuntu).
+# Portable installer for CyberSnipe (Ubuntu Linux & WSL2 Ubuntu).
 #
 # Default is a DRY RUN: prints what would change and writes nothing.
 #   ./install.sh                  # dry run

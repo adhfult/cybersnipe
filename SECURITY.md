@@ -53,5 +53,5 @@ before publishing an existing repository. Do not distribute a copy of
 the Git directory with the package.
 
 The standalone wheel has a separate signing namespace. Follow the
-[Workspace Care verification procedure](docs/STANDALONE.md#signing-and-verification)
+[CyberSnipe standalone verification procedure](docs/STANDALONE.md#signing-and-verification)
 with trusted tools before installing a downloaded release.

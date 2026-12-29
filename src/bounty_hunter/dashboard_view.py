@@ -5,6 +5,7 @@ from html import escape
 from importlib import metadata
 import platform
 import sqlite3
+from statistics import median
 from urllib.parse import urlencode
 
 from . import __version__
@@ -106,25 +107,62 @@ def _versions(available):
     return _pairs([*items, ("Local release notice", notice)])
 
 
-def _table(samples):
+_OUTCOMES = {
+    "ok": "The workspace passed its health checks.",
+    "created": "A verified backup was saved.",
+    "verified": "The backup passed a temporary restore drill.",
+    "failed": "No specific cause was recorded. Review workspace health and configuration.",
+    "unknown": "This older record has no outcome details.",
+    "resource_limit": "The run was skipped because a storage or database limit was reached.",
+    "timed_out": "The recovery check did not finish in time.",
+    "stale": "The backup exceeded the age limit. Choose a newer verified copy.",
+    "upgrade_required": "The restored copy uses an older schema. Review the migration plan.",
+    "invalid_or_unavailable": "Required data was invalid or unavailable.",
+    "source_not_current": "The workspace database was missing or not on the current schema.",
+    "same_as_live": "The backup pointed to the live database. Select a separate snapshot.",
+    "future_timestamp": "The backup timestamp was ahead of the system clock.",
+    "changed_during_check": "The backup changed during verification.",
+}
+_JOBS = {"status": "Health check", "checkup": "Restore drill", "backup": "Backup"}
+
+
+def _duration(ms):
+    return f"{ms / 1000:,.2f} s" if ms >= 1000 else f"{ms:,.1f} ms"
+
+
+def _run(row):
+    style, result = ("good", "Passed") if row["healthy"] else ("bad", "Failed")
+    outcome = _OUTCOMES[row["outcome"]]
+    if not row["healthy"] and row["outcome"] == "verified":
+        outcome += " A separate workspace check failed."
+    when = datetime.fromtimestamp(row["recorded"], timezone.utc)
+    cpu, rss = row["cpu_ms"], row["rss_kib"]
+    # Historical samples use zero when a database size could not be measured.
+    metrics = _pairs([
+        ("Check CPU", _duration(cpu) if cpu is not None else "—"),
+        ("Peak memory", f"{rss / 1024:,.2f} MiB" if rss is not None else "—"),
+        ("Database", f"{row['db_bytes'] / 1048576:,.2f} MiB" if row["db_bytes"] else "—"),
+    ])
+    return f'''<details class="run {style}">
+      <summary><span class="job">{_icon("down")}{_JOBS[row["job"]]}</span>
+      <time datetime="{when.isoformat()}">{when:%d %b · %H:%M:%S}</time>
+      <span class="result">{result}</span><span class="elapsed">{_duration(row["duration_ms"])}</span></summary>
+      <div class="record"><p>{outcome}</p><small>{when:%d %b %Y, %H:%M:%S UTC}</small>{metrics}</div></details>'''
+
+
+def _runs(samples):
     if not samples:
-        return '<p class="blank">No checks in this selection. Reset the dates or record a check.</p>'
-    rows = []
-    failed = 0
-    for row in samples:
-        style, label = ("good", "Passed") if row["healthy"] else ("bad", "Failed")
-        failed += int(not row["healthy"])
-        outcome = escape(row["outcome"].replace("_", " ").capitalize())
-        job = {"status": "Status check", "checkup": "Checkup", "backup": "Backup"}[row["job"]]
-        rows.append(f'''<tr class="{style}"><td>{job}<small>{outcome}</small></td>
-          <td>{_time(row["recorded"])}</td><td><span>{label}</span></td>
-          <td>{row["duration_ms"]:,.1f} ms</td></tr>''')
-    empty = '' if failed else '<tr class="none"><td colspan="4">No failures in this selection.</td></tr>'
-    return f'''<div class="pick"><label><input type="radio" name="result" checked>All {len(rows)}</label>
+        return '<p class="blank">No runs in this selection. Reset the dates or record a check.</p>'
+    passed = sum(row["healthy"] for row in samples)
+    failed = len(samples) - passed
+    typical = _duration(median(row["duration_ms"] for row in samples))
+    empty = '' if failed else '<p class="none">No failures in this selection.</p>'
+    return f'''<div class="pick" role="group" aria-label="Filter maintenance runs">
+      <label><input type="radio" name="result" checked>All</label>
       <label><input type="radio" name="result" id="failed">Failed {failed}</label></div>
-      <div class="scroll" tabindex="0" role="region" aria-label="Maintenance records"><table>
-      <thead><tr><th>Job</th><th>Time · UTC</th><th>Result</th><th>Duration</th></tr></thead>
-      <tbody>{"".join(rows)}{empty}</tbody></table></div>'''
+      <p class="stats">{passed} of {len(samples)} passed <span>·</span> {typical} median <span>·</span> UTC</p>
+      <div class="scroll" tabindex="0" role="region" aria-label="Maintenance runs, newest first">
+      {''.join(_run(row) for row in samples)}{empty}</div>'''
 
 
 def _toolbar(report, theme):
@@ -151,15 +189,16 @@ def _toolbar(report, theme):
 
 def _nav():
     links = []
-    for key, name in (("overview", "Overview"), ("history", "History"), ("schedule", "Schedule"),
+    for key, name in (("overview", "Overview"), ("history", "Runs"), ("schedule", "Schedule"),
                       ("storage", "Storage"), ("health", "Health &amp; recovery"), ("system", "System")):
         short = {"health": "Health", "schedule": "Plan", "storage": "Disk"}.get(key, name)
         links.append(f'<a href="#{key}" aria-label="{name}">{_icon(key)}<span>{name}</span>'
                      f'<span class="short">{short}</span></a>')
     return f'''<aside><div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true">
-      <path fill="#467aff" d="M1 24 18 15 35 24 18 34Z"/>
-      <path fill="#74b3ff" d="M1 17 18 8 35 17 18 27Z"/>
-      <path fill="#b0deff" d="M1 10 18 1 35 10 18 20Z"/></svg>Workspace Care</div>
+      <path fill="#397aff" d="M2 33 12 17 4 5 23 15 32 12 27 21Z"/>
+      <path fill="#8dcaff" d="M4 5 19 9 26 15 16 19Z"/>
+      <path fill="#569aff" d="M8 26 25 10 30 10 36 14 28 14 22 21Z"/>
+      <path fill="#bce8ff" d="M12 2 25 10 22 13Z"/></svg>CyberSnipe</div>
       <nav aria-label="Workspace sections">{"".join(links)}</nav>
       <footer>{_icon('lock')}<div>Local only<small>Read-only · v{__version__}</small></div></footer></aside>'''
 
@@ -202,7 +241,7 @@ def _schedule(plan):
     if interval:
         cadence = f"{interval // 60} min" if interval % 60 == 0 else f"{interval} sec"
     plan_info = _pairs([
-        ("Job", settings.get("job", "No saved plan").capitalize()),
+        ("Job", _JOBS.get(settings.get("job"), "No saved plan")),
         ("Last state", plan["state"].replace("_", " ").capitalize()),
         ("Next due · UTC", plan.get("due_utc", "—").replace("T", " ").removesuffix("+00:00")),
         ("Interval", cadence),
@@ -230,13 +269,12 @@ def render(report, records, available=None, *, theme="dark"):
     warning, schedule = _schedule(report["schedule"])
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Overview · Workspace Care</title><link rel="stylesheet" href="/dashboard.css"></head>
+    <title>CyberSnipe · Overview</title><link rel="stylesheet" href="/dashboard.css"></head>
     <body class="{theme}"><a class="skip" href="#overview">Skip to overview</a>{_nav()}
     <main id="overview">{_toolbar(report, theme)}{_hero(report)}{warning}
     <div class="grid">{_metrics(report, samples)}</div>
-    <p class="caption">Current check · {len(samples)} jobs in selection, oldest first.
-    CPU and memory measure the checking process.</p>
-    <div class="monitor">{_panel("history", "Maintenance history", _table(samples))}
+    <p class="caption">Values show the current check. Charts show recorded runs, oldest first.</p>
+    <div class="monitor">{_panel("history", "Maintenance runs", _runs(samples))}
     <div class="stack">{schedule}{_storage(report)}</div></div>
     <div class="details">{_health(report, records)}{_panel("system", "System versions", _versions(available))}</div>
     </main></body></html>'''

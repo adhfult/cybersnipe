@@ -1,14 +1,24 @@
-# Multi-Platform, Harness-Agnostic Bug Bounty Pipeline (v3)
+# CyberSnipe
 
-[Workspace Care](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
+review decisions together, and require owner approval before public reporting.
+The full Python application works with multiple agent tools, including Hermes.
+
+**Just want to check a workspace?** The standalone CyberSnipe dashboard shows
+local health, maintenance runs and backup checks. It runs without a model
+account, Hermes or a connection to a bounty platform. Existing installations
+keep the `workspace-care`, `bounty-maintenance` and `bounty-hunter` commands.
+
+[Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 For a credential-free first check, follow [offline development](docs/OFFLINE.md).
 [Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,
-a backup recovery drill and a read-only dashboard. The separate Workspace Care wheel has no runtime dependencies beyond Python and SQLite.
+a backup recovery drill and a read-only dashboard. The separate `workspace-care` wheel has no runtime dependencies beyond Python and SQLite.
 The source bundle includes the Python package and selected offline tests.
 The legacy installation instructions and system integrations require the full checkout.
 
-A fail-closed, multi-platform, yield-optimized bug-bounty research engine built in clean Python (`src/bounty_hunter/`), with Bubblewrap (`bwrap`) sandboxing, a `0600` Unix-socket scope proxy, SQLite WAL state orchestration, Lightpanda CDP dual-layer browser enforcement, and first-class Hermes Agent compatibility.
+The full application under `src/bounty_hunter/` uses SQLite for state. Its Linux
+isolation options include Bubblewrap and a scope proxy on a Unix socket.
 
 > **Safety first:** This pipeline is strictly for **authorized, cash-paying bug bounty programs**. By default, it runs **source-only** with live dispatch **off**, all timers/cron jobs **paused**, and zero direct network access inside worker sandboxes. Report submission is **never autonomous** — every public report requires verified cash eligibility, `fix_guard` verification (when patched), independent review, `>= 2`-family second opinion, and fresh, unconsumed, `scope_hash`-bound per-report owner approval. CAPTCHA/login/2FA walls always fail closed with `submission_only_human_action` and are never bypassed.
 

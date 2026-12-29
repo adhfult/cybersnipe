@@ -5,7 +5,7 @@ your own program. A single call inspects one workspace. No agent, model,
 external service, plugin registration or persistent worker is required.
 Maintenance cannot dispatch work, contact a target or submit anything.
 
-For a separate installation with no agent modules, use [Workspace Care](STANDALONE.md).
+For a separate installation with no agent modules, use [CyberSnipe standalone](STANDALONE.md).
 The two command names use the same maintenance code.
 
 ## Start with standard Python
@@ -112,13 +112,16 @@ forward. Use a trusted single-user computer. Closing the browser tab
 does not stop the process or clear cached browser credentials.
 
 The dashboard starts in dark mode. Use the sun or moon to switch themes.
-Use the sidebar or mobile navigation to jump to a section. Under **Maintenance
-history**, **Failed** narrows the table to failed checks. The charts and
-export still cover the whole date selection. Open **Date range** to change
+Use the sidebar or mobile navigation to jump to a section. Under **Maintenance runs**, expand any row to see a plain-language
+outcome, its UTC timestamp and recorded CPU, peak memory and database size.
+The result covers the entire run. A restore can succeed even when another
+workspace check fails. **Failed** narrows the list to failed runs.
+The pass count, median duration, charts and JSON export still cover the
+whole bounded selection, including successful runs. Open **Date range** to change
 the selection and press Escape to dismiss it. Use a modern browser with
 HTML popover support. Motion follows the system reduced-motion setting.
 
-Refresh to read current health. The badge concerns the current workspace.
+Refresh to read current health. The banner describes the current workspace.
 A failed recovery drill appears separately. Without filters the four charts show the last 48
 recorded jobs, oldest first. Use From and Through for an inclusive UTC date
 range. A filtered view shows at most the latest 500 matching records.

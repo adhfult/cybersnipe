@@ -1,6 +1,6 @@
-# Workspace Care
+# CyberSnipe standalone maintenance
 
-Workspace Care is a local maintenance tool for health reports, private backups,
+The standalone edition of CyberSnipe is a local maintenance tool for health reports, private backups,
 restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
 The separate wheel contains no agents, platform adapters, model clients,
 writable operational store or operational schema upgrades. It has no runtime
@@ -110,7 +110,7 @@ environment. Check `doctor`, `status`, `tick --dry-run` and a
 [restore drill](MAINTENANCE.md#backups-and-migration) before redirecting a
 timer. To roll back, point the timer to the previous environment and
 restore its compatible private state if needed. Never run old and new
-writers concurrently. Workspace Care does not downgrade the core schema.
+writers concurrently. The standalone edition does not downgrade the core schema.
 
 ```sh
 "$CARE_ENV/bin/python" -m pip uninstall workspace-care

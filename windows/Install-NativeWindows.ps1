@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install Hermes Bug Bounty Hunter into NATIVE Windows Hermes (PowerShell, no WSL2).
+  Install CyberSnipe into NATIVE Windows Hermes (PowerShell, no WSL2).
 
 .DESCRIPTION
   IMPORTANT SECURITY LIMITATION (read before using):

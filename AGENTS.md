@@ -1,4 +1,4 @@
-# AGENTS.md — Hermes Bug Bounty Hunter
+# AGENTS.md — CyberSnipe
 
 ## Purpose
 Fail-closed, multi-agent bug-bounty research pipeline built on Hermes Agent, Bubblewrap (`bwrap`), a Unix-socket scope proxy, and a dedicated SQLite Kanban board (`bug-bounty`).

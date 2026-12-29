@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install Hermes Bug Bounty Hunter from Windows PowerShell into WSL2 Ubuntu (full Bubblewrap + scope-proxy isolation).
+  Install CyberSnipe from Windows PowerShell into WSL2 Ubuntu (full Bubblewrap + scope-proxy isolation).
 
 .DESCRIPTION
   Why WSL2 from PowerShell?

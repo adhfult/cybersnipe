@@ -1,4 +1,4 @@
-"""Unified fail-closed CLI entry point for bounty-hunter."""
+"""Unified CLI entry point for CyberSnipe."""
 
 from __future__ import annotations
 
@@ -1064,7 +1064,7 @@ def _run_notify(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bounty-hunter",
-        description="Fail-closed, multi-platform bug-bounty research pipeline",
+        description="CyberSnipe for authorized bug bounty research and review",
     )
     parser.add_argument("--version", action="version", version="bounty-hunter 0.3.0")
     sub = parser.add_subparsers(dest="command")

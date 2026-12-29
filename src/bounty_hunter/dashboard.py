@@ -32,7 +32,7 @@ def _filters(query):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server_version = "Maintenance"
+    server_version = "CyberSnipe"
     sys_version = ""
     timeout = 5
 
@@ -52,7 +52,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
                          "font-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if code == 401:
-            self.send_header("WWW-Authenticate", 'Basic realm="Local maintenance"')
+            self.send_header("WWW-Authenticate", 'Basic realm="CyberSnipe local maintenance"')
         self.send_header("Content-Type", content if content == "font/woff2" else content + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
