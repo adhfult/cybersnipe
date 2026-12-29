@@ -15,13 +15,12 @@ import struct
 import subprocess
 import tempfile
 import threading
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-from bounty_hunter.core.models import ProgramDetail
 from bounty_hunter.core.payability import verify_policy_quote
 from bounty_hunter.llm.providers.base import LLMProvider
 from bounty_hunter.llm.router import LLMRouter
@@ -103,7 +102,6 @@ class _MockCDPServer:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._conn: socket.socket | None = None
         self._send_lock = threading.Lock()
-        self.paused_events: list[dict[str, Any]] = []
 
     def start(self) -> "_MockCDPServer":
         self._thread.start()
@@ -203,10 +201,6 @@ class _MockCDPServer:
                 res: dict[str, Any] = {"targetId": "TGT-1"}
             elif method == "Target.attachToTarget":
                 res = {"sessionId": "SID-1"}
-            elif method == "Fetch.enable":
-                res = {}
-            elif method in ("Fetch.continueRequest", "Fetch.failRequest"):
-                res = {}
             elif method == "Page.navigate":
                 url = str(params.get("url") or "")
                 # Pause this navigation via Fetch.requestPaused before returning navigate result
@@ -295,7 +289,6 @@ class _StubLLMProvider(LLMProvider):
     def __init__(self, reply: str, *, family: str = "llama_cpp") -> None:
         self._reply = reply
         self._family = family
-        self.calls: list[list[ChatMessage]] = []
 
     @property
     def provider_name(self) -> str:
@@ -324,7 +317,6 @@ class _StubLLMProvider(LLMProvider):
         extra_headers=None,
         metadata=None,
     ) -> Completion:
-        self.calls.append(list(messages))
         return Completion(
             content=self._reply,
             model=model or "stub-4b",
@@ -379,7 +371,6 @@ class TestCDPScopeInterceptor(unittest.TestCase):
         method: str = "GET",
         resource_type: str = "Document",
         headers: dict[str, str] | None = None,
-        allow_loopback_http: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
         from bounty_hunter.browser.cdp import CDPClient
         from bounty_hunter.browser.interceptor import CDPScopeInterceptor
@@ -399,7 +390,6 @@ class TestCDPScopeInterceptor(unittest.TestCase):
                             directory_hosts=directory_hosts,
                             mode=mode,
                             audit_path=audit_path,
-                            allow_loopback_http=allow_loopback_http,
                         )
                         await interceptor.enable()
                         decision = await interceptor.handle_request_paused(
@@ -590,54 +580,47 @@ class TestActionsAndEngines(unittest.TestCase):
         with self.assertRaises(ValueError):
             ChromiumEngine(chromium_bin="/usr/bin/google-chrome")
 
-        # Verify Semaphore(1) serialization & guaranteed teardown on error
-        events: list[str] = []
-
-        class _FakeProc:
-            def __init__(self) -> None:
-                self.pid = 999999
-                self.killed = False
-                self.returncode = None
-                self.stderr = None
-
-            def poll(self):
-                return 0 if self.killed else None
-
-            def terminate(self) -> None:
-                self.killed = True
-                self.returncode = -15
-
-            def kill(self) -> None:
-                self.killed = True
-                self.returncode = -9
-
-            def wait(self, timeout=None) -> int:
-                return self.returncode or 0
-
         async def _check_sem_and_teardown() -> None:
-            fake_procs: list[_FakeProc] = []
+            events = []
 
-            async def _worker(idx: int) -> None:
-                e = ChromiumEngine(chromium_bin="/usr/bin/google-chrome", require_visual=True)
-                p = _FakeProc()
-                fake_procs.append(p)
-                async with e.semaphore:
+            async def worker(idx):
+                engine = ChromiumEngine(require_visual=True, allow_loopback_http=True)
+                client = mock.AsyncMock()
+                proc = mock.Mock(stderr=None)
+                proc.poll.return_value = None
+
+                async def start():
                     events.append(f"enter-{idx}")
-                    e._proc = p  # type: ignore[assignment]
-                    try:
-                        await asyncio.sleep(0.03)
-                        if idx == 0:
-                            raise RuntimeError("boom")
-                    finally:
-                        await e.stop()
-                        events.append(f"exit-{idx}")
+                    engine._client = client
+                    engine._proc = proc
 
-            r0, r1 = await asyncio.gather(_worker(0), _worker(1), return_exceptions=True)
-            self.assertIsInstance(r0, RuntimeError)
-            self.assertIsNone(r1)
-            self.assertTrue(all(p.killed for p in fake_procs))
-            self.assertEqual(events[1], "exit-0")
-            self.assertEqual(events[2], "enter-1")
+                async def navigate(*args, **kwargs):
+                    await asyncio.sleep(0)
+                    if idx == 0:
+                        raise RuntimeError("boom")
+                    return "ok"
+
+                client.close.side_effect = lambda: events.append(f"exit-{idx}")
+                with mock.patch.object(engine, "start", start), mock.patch.object(
+                    engine, "_run_cdp_navigation", navigate
+                ):
+                    try:
+                        return await engine.fetch_page("http://127.0.0.1/")
+                    finally:
+                        client.close.assert_awaited_once()
+                        proc.kill.assert_called_once()
+                        proc.wait.assert_called_once()
+
+            # Keep the shared semaphore local to this event loop. No process is signalled.
+            with mock.patch.object(ChromiumEngine, "semaphore", asyncio.Semaphore(1)), mock.patch(
+                "bounty_hunter.browser.engine.os.killpg", side_effect=ProcessLookupError
+            ):
+                first, second = await asyncio.wait_for(
+                    asyncio.gather(worker(0), worker(1), return_exceptions=True), timeout=3
+                )
+            self.assertIsInstance(first, RuntimeError)
+            self.assertEqual(second, "ok")
+            self.assertEqual(events, ["enter-0", "exit-0", "enter-1", "exit-1"])
 
         asyncio.run(_check_sem_and_teardown())
 
@@ -710,7 +693,11 @@ class TestBrowserWorkerAndObserver(unittest.TestCase):
             job_runner=_fake_runner,
         )
         res_bad = obs_bad.observe("https://hackerone.com/acme", platform_id="hackerone", handle="acme")
-        self.assertFalse(verify_policy_quote(res_bad.raw_text, res_bad.policy_evidence) and "Fake quote" in res_bad.policy_evidence)
+        self.assertEqual(res_bad.raw_text, raw_page)
+        self.assertNotIn("Fake quote", res_bad.policy_evidence)
+        self.assertNotIn("Fake quote", res_bad.extracted_json.get("policy_evidence", ""))
+        if res_bad.policy_evidence:
+            self.assertTrue(verify_policy_quote(raw_page, res_bad.policy_evidence))
 
     def test_actions_collect_endpoints_inspect_dom_sink_stage_and_approved_submit(self) -> None:
         from bounty_hunter.browser.actions import BrowserJob, run_browser_job
@@ -1018,10 +1005,8 @@ class TestRealLightpandaAndBwrapE2E(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
-    @unittest.skipUnless(shutil.which("lightpanda") and shutil.which("bwrap"), "lightpanda + bwrap required")
-    def test_real_bwrap_scope_proxy_plus_lightpanda_launch_smoke(self) -> None:
-        # Verify Lightpanda inside bwrap --unshare-all cannot connect directly to external IP
-        # and can reach loopback relay -> scope_proxy AF_UNIX socket.
+    @unittest.skipUnless(shutil.which("bwrap"), "bwrap required")
+    def test_bwrap_relay_reaches_proxy_without_an_external_route(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sock_dir = tmp / "proxy"
@@ -1042,7 +1027,7 @@ class TestRealLightpandaAndBwrapE2E(unittest.TestCase):
                 "in_scope": ["www.example.test"],
                 "out_of_scope": [],
                 "rate_limits": {"requests_per_second": 20},
-                "notes": "bwrap lightpanda smoke",
+                "notes": "bwrap proxy smoke",
                 "source_assets": [],
                 "cash_paying": True,
                 "cash_bounty_verified": True,
@@ -1112,10 +1097,8 @@ c2.sendall(b"CONNECT evil.example.test:443 HTTP/1.1\\r\\n\\r\\n")
 print("DENY:", c2.recv(200).split(b"\\r\\n")[0].decode())
 c2.close()
 
-ext = socket.socket()
-ext.settimeout(2)
-print("DIRECT_EXT:", ext.connect_ex(("1.1.1.1", 443)))
-ext.close()
+with open("/proc/net/route") as routes:
+    print("NO_ROUTES:", not routes.readlines()[1:])
 """
             (case_dir / "probe.py").write_text(probe_code, encoding="utf-8")
             try:
@@ -1123,7 +1106,7 @@ ext.close()
                     bwrap_path=sb_bwrap.DEFAULT_BWRAP,
                     state_root=tmp / "bwrap_state",
                     protected=(),
-                    task_id="lp-bwrap-smoke",
+                    task_id="proxy-bwrap-smoke",
                     cwd="/workspace",
                     timeout=30,
                     workspace=case_dir,
@@ -1134,7 +1117,7 @@ ext.close()
                     self.assertEqual(res["returncode"], 0, res["output"])
                     self.assertIn("ALLOW: HTTP/1.1 200 Connection Established", res["output"])
                     self.assertIn("DENY: HTTP/1.1 403 Forbidden", res["output"])
-                    self.assertIn("DIRECT_EXT: 101", res["output"])
+                    self.assertIn("NO_ROUTES: True", res["output"])
                 finally:
                     env.cleanup()
             finally:

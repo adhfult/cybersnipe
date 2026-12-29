@@ -360,7 +360,6 @@ def run_loopback_relay(port: int = 0) -> int:
                 threading.Event().wait(3600)
         except KeyboardInterrupt:
             return 0
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

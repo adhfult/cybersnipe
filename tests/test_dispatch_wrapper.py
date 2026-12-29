@@ -5,6 +5,8 @@ worker runs. A tick-end sync misses a card the Scout created during its own run 
 wrote nine files and then blocked with no egress. Dispatch is the last host-side moment before a
 worker starts, so the wrapper guarantees the precondition there.
 """
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -39,6 +41,11 @@ class ResearchCaseNamesTests(unittest.TestCase):
 
 
 class ProvisionTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(dws, 'WORKSPACE', root))
+        self.enterContext(mock.patch.object(dws, 'script_handoff', return_value=None))
+
     def test_publishes_then_starts_a_proxy(self):
         calls = []
 
@@ -74,19 +81,33 @@ class ProvisionTests(unittest.TestCase):
 
 
 class DispatchWrapperTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(dws, 'WORKSPACE', root))
+        self.enterContext(mock.patch.object(dws, 'H1_MIRROR', root / 'mirror.json'))
+        self.enterContext(mock.patch.object(dws, '_board_db', return_value=root / 'board.db'))
+        self.board = self.enterContext(mock.patch.object(dws, 'ensure_role_skills'))
+        self.provision = self.enterContext(mock.patch.object(dws, 'provision', return_value=(0, 0)))
+
     def test_dry_run_does_not_dispatch(self):
-        with mock.patch.object(dws, 'rows_for', return_value=[]), \
-             mock.patch('researcher_proxies.reap_orphans', return_value=[]), \
+        with mock.patch.object(dws, 'rows_for') as rows, \
+             mock.patch('researcher_proxies.reap_orphans') as reap, \
              mock.patch('subprocess.run') as run:
             self.assertEqual(dws.main(['--dry-run']), 0)
             run.assert_not_called()
+            rows.assert_not_called()
+            reap.assert_not_called()
+            self.board.assert_not_called()
+            self.provision.assert_not_called()
 
     def test_reports_dispatched_ids(self):
         with mock.patch.object(dws, 'rows_for', return_value=[]), \
              mock.patch('researcher_proxies.reap_orphans', return_value=[]), \
              mock.patch('subprocess.run',
-                        return_value=completed({'spawned': [{'task_id': 't_a'}]})):
+                        return_value=completed({'spawned': [{'task_id': 't_a'}]})), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(dws.main([]), 0)
+        self.assertIn('dispatched t_a', out.getvalue().splitlines())
 
     def test_dispatch_failure_returns_nonzero(self):
         with mock.patch.object(dws, 'rows_for', return_value=[]), \
@@ -207,27 +228,20 @@ class PaymentGateTests(unittest.TestCase):
         run.assert_not_called()
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ScriptCaseScopeTests(unittest.TestCase):
     """Script-created cases have no handoff.json; they must still get a scope, or they run blind."""
 
     def test_synthetic_handoff_is_source_only_and_names_an_eligible_repo(self):
-        import json as _j
-        with tempfile.TemporaryDirectory() as tmp:
-            sp = Path(tmp) / 'sp.json'
-            sp.write_text(_j.dumps({'programs': [{'handle': 'acme', 'repos': ['acme/api', 'acme/web']}]}))
-            with mock.patch.object(dws, '_resolve_program', return_value='acme'), \
-                 mock.patch('source_programs.cached', return_value=_j.loads(sp.read_text())):
-                handoff = dws.script_handoff('research-acme-thing')
-            sel = handoff['selected']
-            self.assertEqual(sel['program'], 'acme')
-            self.assertTrue(sel['cash_paying'] and sel['bounty_eligible'])
-            self.assertEqual([a['url'] for a in sel['source_assets']],
-                             ['https://github.com/acme/api', 'https://github.com/acme/web'])
-            self.assertEqual(handoff['selected'].get('allow_active_testing'), None)  # never implied
+        data = {'programs': [{'handle': 'acme', 'repos': ['acme/api', 'acme/web']}]}
+        with mock.patch.object(dws, '_resolve_program', return_value='acme'), \
+             mock.patch('source_programs.cached', return_value=data):
+            handoff = dws.script_handoff('research-acme-thing')
+        sel = handoff['selected']
+        self.assertEqual(sel['program'], 'acme')
+        self.assertTrue(sel['cash_paying'] and sel['bounty_eligible'])
+        self.assertEqual([a['url'] for a in sel['source_assets']],
+                         ['https://github.com/acme/api', 'https://github.com/acme/web'])
+        self.assertEqual(handoff['selected'].get('allow_active_testing'), None)  # never implied
 
     def test_provision_uses_the_fallback_when_there_is_no_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,26 +333,16 @@ class LiveGrantShapeTests(unittest.TestCase):
 
 
 class ScoutReleaseTests(unittest.TestCase):
-    def test_release_is_capped_and_requires_dispatch_enabled(self):
-        import importlib, sqlite3
-        watch = importlib.import_module('bounty_progress_watch')
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / 'kanban.db'
-            con = sqlite3.connect(db)
-            con.execute('CREATE TABLE tasks (id TEXT, status TEXT, assignee TEXT, created_at REAL)')
-            for i in range(5):
-                con.execute("INSERT INTO tasks VALUES (?,?,?,strftime('%s','now'))",
-                            (f't_{i}', 'blocked', 'bounty-scout'))
-            con.commit(); con.close()
-            with mock.patch('bounty_scout_tick.dispatch_enabled', return_value=True), \
-                 mock.patch.object(watch, 'BOARD_DB', db), \
-                 mock.patch('subprocess.run') as run:
-                run.return_value = mock.Mock(returncode=0)
-                released = watch.release_inert_scout_cards(cap=2)
-            self.assertEqual(len(released), 2)
+    def test_monitor_leaves_blocked_cards_alone(self):
+        import bounty_progress_watch as watch
 
-    def test_nothing_released_when_dispatch_is_off(self):
-        import importlib
-        watch = importlib.import_module('bounty_progress_watch')
-        with mock.patch('bounty_scout_tick.dispatch_enabled', return_value=False):
-            self.assertEqual(watch.release_inert_scout_cards(), [])
+        with mock.patch.object(watch, 'gate_new_live_cards'), mock.patch.object(watch, 'sweep_triage'), \
+             mock.patch.object(watch, 'run', return_value=0), mock.patch('sqlite3.connect') as connect, \
+             mock.patch('subprocess.run') as run, mock.patch('bounty_scout_tick.dispatch_enabled', return_value=True):
+            self.assertEqual(watch.main(), 0)
+        connect.assert_not_called()
+        run.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

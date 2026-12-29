@@ -12,7 +12,6 @@ import argparse
 import json
 import re
 import shutil
-import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -191,7 +190,7 @@ def verify_or_explain(finding_dir: Path | str) -> tuple[bool, str]:
     """``(ok, message)`` -- never raises."""
     try:
         fix = verify_fix(finding_dir)
-    except FixError as exc:
+    except (FixError, OSError, ValueError) as exc:
         return False, str(exc)
     return (
         True,
@@ -262,8 +261,6 @@ def assess_fixability(
     score = source_ratio
     if not buildable:
         score *= 0.25
-    if not fixable:
-        score = 0.0
 
     return {
         "score": round(score, 3),

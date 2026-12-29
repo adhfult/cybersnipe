@@ -88,8 +88,8 @@ class ProxyTestCase(unittest.TestCase):
             return ours
         proxy = scope_proxy.ScopeProxy(scope_obj or scope(), now=NOW, connect=connect, **kw)
         server = scope_proxy.serve(self.sock_path, proxy)
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return proxy
 
     def request(self, head: bytes, timeout=5) -> bytes:
@@ -229,53 +229,48 @@ class RequestParsingTests(ProxyTestCase):
 
 
 class RateLimitTests(ProxyTestCase):
-    def test_requests_to_one_host_are_paced(self):
-        t = [100.0]
+    def start_paced_proxy(self):
+        now = [100.0]
         slept = []
 
         def sleep(n):
             slept.append(n)
-            t[0] += n
+            now[0] += n
 
-        limiter = scope_guard.RateLimiter(2.0, clock=lambda: t[0], sleep=sleep)
-        self.make_proxy(limiter=limiter)
+        limiter = scope_guard.RateLimiter(2.0, clock=lambda: now[0], sleep=sleep)
+        fixture = scope()
+        # CONNECT requires permission for the origin root on both test hosts.
+        fixture['eligible_http_assets'][1]['paths'] = ['/']
+        self.make_proxy(fixture, limiter=limiter)
+        return slept
+
+    def check_connect(self, host, status):
+        reply = self.request(f'CONNECT {host}:443 HTTP/1.1\r\n\r\n'.encode())
+        self.assertIn(status, reply.split(b'\r\n')[0])
+
+    def test_requests_to_one_host_are_paced(self):
+        slept = self.start_paced_proxy()
         for _ in range(3):
-            self.request(b'CONNECT www.example.test:443 HTTP/1.1\r\n\r\n')
-        # First is immediate; the next two each wait a full interval.
-        self.assertEqual(len(slept), 2)
-        self.assertTrue(all(abs(s - 2.0) < 1e-6 for s in slept), slept)
+            self.check_connect('www.example.test', b'200')
+        self.assertEqual(slept, [2.0, 2.0])
 
     def test_different_hosts_are_paced_independently(self):
-        t = [100.0]
-        slept = []
-
-        def sleep(n):
-            slept.append(n)
-            t[0] += n
-
-        limiter = scope_guard.RateLimiter(2.0, clock=lambda: t[0], sleep=sleep)
-        self.make_proxy(limiter=limiter)
-        self.request(b'CONNECT www.example.test:443 HTTP/1.1\r\n\r\n')
-        self.request(b'CONNECT api.example.test:443 HTTP/1.1\r\n\r\n')
-        self.assertEqual(slept, [], 'a different host must not inherit the first host\'s slot')
+        slept = self.start_paced_proxy()
+        self.check_connect('www.example.test', b'200')
+        self.check_connect('api.example.test', b'200')
+        self.assertEqual(slept, [])
 
     def test_published_limit_is_honoured(self):
         proxy = scope_proxy.ScopeProxy(scope(rate_limits={'requests_per_second': 0.25}), now=NOW)
         self.assertEqual(proxy.limiter.interval, 4.0)
 
     def test_denied_request_does_not_consume_a_rate_slot(self):
-        t = [100.0]
-        slept = []
-
-        def sleep(n):
-            slept.append(n)
-            t[0] += n
-
-        limiter = scope_guard.RateLimiter(2.0, clock=lambda: t[0], sleep=sleep)
-        self.make_proxy(limiter=limiter)
-        self.request(b'CONNECT evil.test:443 HTTP/1.1\r\n\r\n')
-        self.request(b'CONNECT www.example.test:443 HTTP/1.1\r\n\r\n')
-        self.assertEqual(slept, [], 'a denied destination must not pace the next allowed one')
+        slept = self.start_paced_proxy()
+        self.check_connect('www.example.test', b'200')
+        denied = self.request(b'GET https://www.example.test/admin/panel HTTP/1.1\r\n\r\n')
+        self.assertIn(b'403', denied.split(b'\r\n')[0])
+        self.assertEqual(slept, [])
+        self.assertEqual(self.connections, [('www.example.test', 443)])
 
 
 class ForwardingTests(ProxyTestCase):
@@ -286,8 +281,8 @@ class ForwardingTests(ProxyTestCase):
             scope(), now=NOW,
             connect=lambda addr, timeout=None: socket.create_connection(('127.0.0.1', upstream.port)))
         server = scope_proxy.serve(self.sock_path, proxy)
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
 
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(5)
@@ -308,8 +303,8 @@ class ForwardingTests(ProxyTestCase):
             scope(), now=NOW,
             connect=lambda addr, timeout=None: (_ for _ in ()).throw(ConnectionRefusedError('nope')))
         server = scope_proxy.serve(self.sock_path, proxy)
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         resp = self.request(b'CONNECT www.example.test:443 HTTP/1.1\r\n\r\n')
         self.assertIn(b'502', resp.split(b'\r\n')[0])
 
@@ -336,21 +331,22 @@ class SocketLifecycleTests(ProxyTestCase):
         mode = os.stat(self.sock_path).st_mode & 0o777
         self.assertEqual(mode, 0o600)
 
-    def test_stale_socket_is_replaced_but_a_regular_file_is_not(self):
+    def test_regular_file_is_preserved(self):
         Path(self.sock_path).write_text('not a socket')
         with self.assertRaises(RuntimeError):
             scope_proxy.serve(self.sock_path, scope_proxy.ScopeProxy(scope(), now=NOW))
+        self.assertEqual(Path(self.sock_path).read_text(), 'not a socket')
 
     def test_serve_creates_the_parent_directory(self):
         nested = str(self.dir / 'a' / 'b' / 'proxy.sock')
         server = scope_proxy.serve(nested, scope_proxy.ScopeProxy(scope(), now=NOW))
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         self.assertTrue(Path(nested).exists())
 
 
 class DirectoryModeTests(ProxyTestCase):
-    """Directory-read mode: GET only, allowlisted host and path, never a CONNECT tunnel."""
+    """Directory-read mode: GET and Git fetch POST, allowlisted host and path, never a CONNECT tunnel."""
 
     def make_directory_proxy(self, **kw):
         kw.setdefault('directory_hosts', ['hackerone.com'])
@@ -370,7 +366,7 @@ class DirectoryModeTests(ProxyTestCase):
         self.assertIn(b'403', resp.split(b'\r\n')[0])
         self.assertEqual(self.connections, [])
 
-    def test_non_get_methods_are_refused(self):
+    def test_non_get_methods_are_refused_on_an_ordinary_path(self):
         self.make_directory_proxy()
         for method in (b'POST', b'PUT', b'DELETE', b'PATCH'):
             with self.subTest(method=method):
@@ -390,6 +386,7 @@ class DirectoryModeTests(ProxyTestCase):
         self.make_directory_proxy(directory_paths=['/programs'])
         ok = self.request(b'GET https://hackerone.com/programs/x HTTP/1.1\r\n\r\n')
         self.assertNotIn(b'403', ok.split(b'\r\n')[0])
+        self.assertEqual(self.connections, [('hackerone.com', 443)])
         bad = self.request(b'GET https://hackerone.com/admin HTTP/1.1\r\n\r\n')
         self.assertIn(b'403', bad.split(b'\r\n')[0])
 
@@ -399,6 +396,7 @@ class DirectoryModeTests(ProxyTestCase):
         self.make_directory_proxy()
         resp = self.request(b'POST https://hackerone.com/o/r.git/git-upload-pack HTTP/1.1\r\n\r\n')
         self.assertNotIn(b'403', resp.split(b'\r\n')[0])
+        self.assertEqual(self.connections, [('hackerone.com', 443)])
 
     def test_git_receive_pack_post_is_refused(self):
         # A push is a write and must never be authorized.
@@ -421,6 +419,7 @@ class DirectoryModeTests(ProxyTestCase):
         self.make_directory_proxy()
         resp = self.request(b'GET https://hackerone.com/sitemap.xml?first=v HTTP/1.1\r\n\r\n')
         self.assertNotIn(b'403', resp.split(b'\r\n')[0])
+        self.assertEqual(self.connections, [('hackerone.com', 443)])
 
     def test_query_string_cannot_smuggle_a_destination(self):
         # A query must stay inert: no absolute URL, no authority, no encoded traversal.
@@ -447,6 +446,7 @@ class DirectoryModeTests(ProxyTestCase):
         # And a host that IS in the target scope is still allowed by the normal path.
         ok = self.request(b'GET https://www.example.test/ HTTP/1.1\r\n\r\n')
         self.assertNotIn(b'403', ok.split(b'\r\n')[0])
+        self.assertEqual(self.connections, [('www.example.test', 443)])
 
     def test_without_directory_mode_everything_is_refused(self):
         self.make_proxy()  # no directory_hosts
@@ -477,9 +477,6 @@ class OriginFormTests(unittest.TestCase):
         head = b'GARBAGE\r\n\r\n'
         self.assertEqual(scope_proxy._origin_form(head, 'https://h.example.test/'), head)
 
-
-if __name__ == '__main__':
-    unittest.main()
 
 class RepoPinningTests(unittest.TestCase):
     """Host-level allowlisting let a source task read ANY repo on raw.githubusercontent.com.
@@ -545,3 +542,6 @@ class RepoPinningTests(unittest.TestCase):
         self.assertIsNotNone(proxy.authorize_request(
             'https://raw.githubusercontent.com/anything/at/all/x.js'))
 
+
+if __name__ == '__main__':
+    unittest.main()

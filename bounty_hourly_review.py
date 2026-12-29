@@ -110,7 +110,6 @@ def main() -> int:
         print('hourly review: board unreadable, nothing recorded')
         return 0
 
-    # Only the most recent card matters for "what did this hour do".
     recent = sorted(rows, key=lambda r: r.get('created') or '', reverse=True)[:3]
     findings = []
     for row in recent:

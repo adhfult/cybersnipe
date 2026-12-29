@@ -292,14 +292,6 @@ def payout_rank(row: dict[str, Any]) -> tuple:
 def ranked_candidates(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     """Eligible programs, best first.
 
-    Ranking prefers programs a sandboxed researcher can actually *test*: a live HTTP surface it
-    may send requests to, then a stack it can boot locally, then disclosed history.
-
-    This ordering was deliberately reversed. It used to put "has in-scope open-source source"
-    first, on the theory that source-only research needs no accounts. Fifteen runs later the
-    result was 25 hypotheses, 0 confirmed: reading well-scrutinized code in short runs falsifies
-    hypotheses cheaply and confirms nothing. A live surface lets a run send a request and observe
-    the answer, which is the difference between a theory and a finding.
     """
     out = []
     for record in records:
@@ -333,11 +325,6 @@ def ranked_candidates(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]
     #     Twilio (3,110) and AmazonVRP (2,752) top a raw-count ranking, and a sandboxed autonomous
     #     researcher is very unlikely to land something still unclaimed there.
     #
-    # So history is ranked as evidence bands rather than a raw number, and saturation past
-    # SATURATION_REPORTS is demoted. Source presence is gone from the key entirely: the owner
-    # takes source-only and live findings alike, so it must not decide what gets worked. Live
-    # surface and a clean code-only policy break the ties, because a live surface is what lets a
-    # run demonstrate impact and a downgrade clause is a real cut in payout.
     out.sort(key=payout_rank, reverse=True)
     return out
 
@@ -505,9 +492,6 @@ def screen_batch(handles: Iterable[str], fetch: Callable[[str], str], cache: dic
     Returns how many were newly screened. Already-cached handles are skipped, so repeated ticks
     make forward progress instead of redoing work.
     """
-    # Rotate the starting point each tick. Screening alphabetically from the head every time
-    # means the sweep never gets past "az" -- Basecamp and 8x8 were never reached across 870
-    # programs, so the shortlist was all early-alphabet programs with no in-scope source.
     handle_list = list(handles)
     if not any(h not in cache for h in handle_list):
         return 0
@@ -520,8 +504,6 @@ def screen_batch(handles: Iterable[str], fetch: Callable[[str], str], cache: dic
         if handle in cache:
             continue
         buckets.setdefault(handle[0].lower(), []).append(handle)
-    if not buckets:
-        return 0
     letters = sorted(buckets)
     pending: list[str] = []
     # Round-robin over letters, taking the head of each bucket. Buckets are rebuilt from the
@@ -540,8 +522,6 @@ def screen_batch(handles: Iterable[str], fetch: Callable[[str], str], cache: dic
         if not progressed:
             break
         depth += 1
-    if not pending:
-        return 0
     if not pending:
         return 0
     done = 0

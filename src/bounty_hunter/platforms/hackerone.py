@@ -185,7 +185,6 @@ class HackerOneAdapter(PlatformAdapter):
     def fetch_program_detail(self, handle: str, *, allow_mirror_fallback: bool = False) -> ProgramDetail:
         clean_handle = validate_handle(handle)
         encoded_handle = json.dumps(clean_handle)
-        team: Optional[dict[str, Any]] = None
         try:
             try:
                 data = self._gql(_TEAM_QUERY_WITH_INST % encoded_handle)
@@ -225,7 +224,6 @@ class HackerOneAdapter(PlatformAdapter):
                 platform=self.platform_id,
                 handle=clean_handle,
                 program_url=f"https://hackerone.com/{clean_handle}",
-                policy_url=f"https://hackerone.com/{clean_handle}",
                 reason="HackerOne live API unavailable and no verified Layer-3 observation",
                 assets=mirror_assets,
                 accepted_payout_currencies=self.accepted_payout_currencies,
@@ -363,9 +361,5 @@ class HackerOneAdapter(PlatformAdapter):
             platform_id=self.platform_id,
             severity_taxonomy="cvss_v3",
             severity_levels=("none", "low", "medium", "high", "critical"),
-            required_fields=("title", "asset", "severity", "summary", "impact", "reproduction_steps"),
             optional_fields=("weakness_cwe", "cvss_vector", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

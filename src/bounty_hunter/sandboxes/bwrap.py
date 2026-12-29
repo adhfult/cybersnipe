@@ -28,7 +28,6 @@ import signal
 import stat
 import subprocess
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
@@ -502,7 +501,6 @@ class StandaloneBaseEnvironment(abc.ABC):
         except subprocess.TimeoutExpired:
             timed_out = True
             self._kill_process(proc)
-            rc = 124
         finally:
             reader.join(timeout=2.0)
             if proc.stdout is not None:
@@ -722,21 +720,21 @@ class _BubblewrapMixin:
             self.host_workspace = self.host_task_dir / "workspace"
             self.host_home = self.host_task_dir / "home"
             self.host_tmp = self.host_task_dir / "tmp"
-            for d in (self.host_workspace, self.host_home, self.host_tmp):
-                created += _mkdir_private(d)
-            _register_tmp(self.host_tmp)
-            _claim_tmp(self.host_tmp)
-            self._tmp_registered = True
+            with _LIVE_LOCK:
+                for d in (self.host_workspace, self.host_home, self.host_tmp):
+                    created += _mkdir_private(d)
+                _register_tmp(self.host_tmp)
+                _claim_tmp(self.host_tmp)
+                self._tmp_registered = True
             self._assert_intact()
             self._preflight()
         except BaseException:
-            if self._tmp_registered and self.host_tmp is not None:
-                _release_tmp(self.host_tmp)
-                _unregister_tmp(self.host_tmp)
-                self._tmp_registered = False
-            if self._owned_task_dir and task_dir is not None:
-                created.insert(0, task_dir)
-            _remove_created(created)
+            with _LIVE_LOCK:
+                self._drop_tmp_claim()
+                if self._owned_task_dir and task_dir is not None:
+                    created.insert(0, task_dir)
+                if self.host_tmp is None or not _live_environments_for(self.host_tmp):
+                    _remove_created(created)
             self.host_task_dir = None
             self._owned_task_dir = False
             raise
@@ -947,33 +945,37 @@ class _BubblewrapMixin:
         except Exception:
             pass
 
-    def cleanup(self) -> None:
-        if self._cleaned or self.host_task_dir is None:
-            return
-        self._cleaned = True
-        task_dir = self.host_task_dir
-        try:
-            if task_dir.parent != self._state_root or os.path.islink(task_dir):
-                return
-            if self._persistent:
-                self._remove_tmp_if_unused()
-            elif not self._owned_task_dir:
-                self._remove_tmp_if_unused()
-            else:
-                shutil.rmtree(task_dir, ignore_errors=True)
-        except Exception:
-            pass
-        finally:
-            if self._tmp_registered and self.host_tmp is not None:
+    def _drop_tmp_claim(self) -> None:
+        if self._tmp_registered and self.host_tmp is not None:
+            _unregister_tmp(self.host_tmp)
+            if not _live_environments_for(self.host_tmp):
                 _release_tmp(self.host_tmp)
-                _unregister_tmp(self.host_tmp)
-                self._tmp_registered = False
+            self._tmp_registered = False
+
+    def cleanup(self) -> None:
+        with _LIVE_LOCK:
+            if self._cleaned or self.host_task_dir is None:
+                return
+            self._cleaned = True
+            task_dir = self.host_task_dir
+            if task_dir.parent != self._state_root or task_dir.is_symlink():
+                if self._tmp_registered:
+                    _unregister_tmp(self.host_tmp)
+                    self._tmp_registered = False
+                return
+            try:
+                if self._persistent or not self._owned_task_dir:
+                    self._remove_tmp_if_unused()
+                else:
+                    shutil.rmtree(task_dir, ignore_errors=True)
+            finally:
+                self._drop_tmp_claim()
 
     def _remove_tmp_if_unused(self) -> None:
         if self.host_tmp is None:
             return
         try:
-            if not self.host_tmp.is_dir():
+            if _live_environments_for(self.host_tmp) > 1 or not self.host_tmp.is_dir():
                 return
             others = _live_holders(self.host_tmp, exclude=os.getpid())
             if others:
@@ -1002,7 +1004,7 @@ def _sandbox_cwd(cwd: Any) -> str:
 
 
 _LIVE_TMP: dict[str, int] = {}
-_LIVE_LOCK = threading.Lock()
+_LIVE_LOCK = threading.RLock()
 
 
 def _register_tmp(tmp: Path) -> None:

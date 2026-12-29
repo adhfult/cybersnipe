@@ -126,27 +126,30 @@ class CircuitBreaker:
 
     def record_failure(self, provider: str, model: str) -> None:
         slot = self._slot(provider, model)
-        if slot.state == "HALF_OPEN":
-            slot.open_count += 1
-            slot.state = "OPEN"
-            slot.opened_at = self._clock()
-            slot.cooldown_seconds = min(
-                self.max_cooldown_seconds,
-                self.cooldown_seconds * (2 ** max(0, slot.open_count - 1)),
-            )
-            slot.probe_in_flight = False
-            return
+        if slot.state != "HALF_OPEN":
+            slot.consecutive_failures += 1
+            if slot.consecutive_failures < self.failure_threshold:
+                return
 
-        slot.consecutive_failures += 1
-        if slot.consecutive_failures >= self.failure_threshold:
-            slot.open_count += 1
-            slot.state = "OPEN"
-            slot.opened_at = self._clock()
-            slot.cooldown_seconds = min(
-                self.max_cooldown_seconds,
-                self.cooldown_seconds * (2 ** max(0, slot.open_count - 1)),
-            )
-            slot.probe_in_flight = False
+        slot.open_count += 1
+        slot.state = "OPEN"
+        slot.opened_at = self._clock()
+        # Double the last bounded cooldown instead of computing an unbounded power.
+        cooldown = self.cooldown_seconds if slot.open_count == 1 else slot.cooldown_seconds * 2
+        slot.cooldown_seconds = min(self.max_cooldown_seconds, cooldown)
+        slot.probe_in_flight = False
+
+
+def _parse_candidates(entries: Iterable[Any]) -> list[RouteCandidate]:
+    return [
+        RouteCandidate(
+            provider=str(entry["provider"]),
+            model=str(entry.get("model") or ""),
+            family=str(entry.get("family") or ""),
+        )
+        for entry in entries
+        if isinstance(entry, Mapping)
+    ]
 
 
 def build_provider(config: ProviderConfig) -> LLMProvider:
@@ -258,26 +261,8 @@ class LLMRouter:
         for role_name, rcfg in roles_raw.items():
             if not isinstance(rcfg, Mapping):
                 raise PermanentLLMError(f"Role {role_name!r} config must be a mapping")
-            cands_raw = rcfg.get("candidates") or []
-            cands = [
-                RouteCandidate(
-                    provider=str(c["provider"]),
-                    model=str(c.get("model") or ""),
-                    family=str(c.get("family") or ""),
-                )
-                for c in cands_raw
-                if isinstance(c, Mapping)
-            ]
-            fbs_raw = rcfg.get("fallbacks") or []
-            fbs = [
-                RouteCandidate(
-                    provider=str(fb["provider"]),
-                    model=str(fb.get("model") or ""),
-                    family=str(fb.get("family") or ""),
-                )
-                for fb in fbs_raw
-                if isinstance(fb, Mapping)
-            ]
+            cands = _parse_candidates(rcfg.get("candidates") or [])
+            fbs = _parse_candidates(rcfg.get("fallbacks") or [])
             primary_provider = str(rcfg.get("provider") or (cands[0].provider if cands else ""))
             primary_model = str(rcfg.get("model") or (cands[0].model if cands else ""))
             inferred_family = str(
@@ -480,7 +465,6 @@ class LLMRouter:
                 return completion
             except LLMError as exc:
                 last_err = exc
-                continue
             finally:
                 self.circuit_breaker.release_probe(cand.provider, cand.model)
 
@@ -532,8 +516,6 @@ class LLMRouter:
             except AuthLLMError as exc:
                 self.circuit_breaker.record_failure(candidate.provider, candidate.model)
                 raise exc
-            except PermanentLLMError:
-                raise
 
         assert last_exc is not None
         raise last_exc
@@ -625,12 +607,6 @@ class LLMRouter:
             if isinstance(outcome, BaseException):
                 errors.append(f"{cand.provider}/{cand.model}: {outcome}")
                 continue
-            outcome_family = outcome.family.strip().lower()
-            if outcome_family in excluded:
-                errors.append(
-                    f"{cand.provider}/{cand.model}: returned excluded family {outcome.family!r}"
-                )
-                continue
             provider = self.providers[cand.provider]
             self.cost_tracker.record(
                 case_id=case_id,
@@ -640,6 +616,12 @@ class LLMRouter:
                 stage=effective_stage,
                 local=provider.is_local,
             )
+            outcome_family = outcome.family.strip().lower()
+            if outcome_family in excluded:
+                errors.append(
+                    f"{cand.provider}/{cand.model}: returned excluded family {outcome.family!r}"
+                )
+                continue
             successes.append(outcome)
 
         distinct_answered = {

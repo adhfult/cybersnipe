@@ -107,9 +107,7 @@ class ACPHarness(AgentHarness):
 
         turns = 0
         chunks: list[str] = []
-        session_id = ""
         try:
-            # 1. initialize
             self._send_rpc(
                 proc,
                 {
@@ -123,7 +121,6 @@ class ACPHarness(AgentHarness):
                     },
                 },
             )
-            # 2. session/new with scoped MCP server
             self._send_rpc(
                 proc,
                 {
@@ -137,7 +134,7 @@ class ACPHarness(AgentHarness):
                 },
             )
 
-            prompt_sent = False
+            initialized = prompt_sent = completed = False
             eff_timeout = float(req.timeout_seconds or bridge.budget.allocated_seconds)
             if proc.stdout is not None:
                 async for raw in iter_process_lines(proc, timeout_seconds=eff_timeout):
@@ -155,9 +152,20 @@ class ACPHarness(AgentHarness):
                     method = msg.get("method")
                     result = msg.get("result")
 
-                    # Handle initialize / session/new responses
-                    if msg_id == 2 and isinstance(result, Mapping):
-                        session_id = str(result.get("sessionId") or "default")
+                    if method is None and type(msg_id) is int and msg_id in (1, 2, 3):
+                        if msg.get("jsonrpc") != "2.0" or "error" in msg or not isinstance(result, Mapping):
+                            break
+                        if msg_id == 1:
+                            if initialized or result.get("protocolVersion") != 1:
+                                break
+                            initialized = True
+                            continue
+                        if msg_id == 3:
+                            completed = prompt_sent and result.get("stopReason") == "end_turn"
+                            break
+                        session_id = result.get("sessionId")
+                        if not initialized or not isinstance(session_id, str) or not session_id.strip():
+                            break
                         if not prompt_sent:
                             self._send_rpc(
                                 proc,
@@ -244,9 +252,12 @@ class ACPHarness(AgentHarness):
                                 )
                         continue
 
-                    if msg_id == 3 and isinstance(result, Mapping):
-                        break
-
+            if not completed:
+                terminate_process(proc)
+                return WorkerOutcome(status="error", summary="ACP session incomplete",
+                                     error="missing or unsuccessful ACP acknowledgement",
+                                     final_tier=bridge.budget.tier, turns_used=turns,
+                                     watchdog_events=list(bridge.watchdog_events))
             rc = await wait_process_bounded(proc, timeout_seconds=eff_timeout)
         except (asyncio.TimeoutError, subprocess.TimeoutExpired):
             terminate_process(proc)
@@ -258,6 +269,10 @@ class ACPHarness(AgentHarness):
                 watchdog_events=list(bridge.watchdog_events),
                 error="timeout",
             )
+
+        except BaseException:
+            terminate_process(proc)
+            raise
 
         summary = "".join(chunks).strip() or f"ACP session finished (rc={rc})"
         return WorkerOutcome(

@@ -1,5 +1,4 @@
 import copy
-import datetime
 import sys
 import unittest
 from pathlib import Path
@@ -19,7 +18,6 @@ class ExactScopeTests(unittest.TestCase):
         fresh = scope()
         for absent in ('cash_paying', 'policy_evidence', 'eligible_http_assets'):
             fresh.pop(absent, None)
-            self.assertNotIn(absent, fresh)
         with self.assertRaises(ValueError): guard.authorize(fresh, 'https://example.test/', now=NOW)
         for key, val in [('cash_paying', False), ('cash_paying', 1), ('eligible_http_assets', []),
                          ('policy_evidence', '')]:

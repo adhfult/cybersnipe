@@ -11,7 +11,6 @@ from bounty_hunter.core.config import LoadedConfig
 from bounty_hunter.core.models import ProgramDetail, utc_now
 from bounty_hunter.core.prompts import ComposedPrompt, PromptComposer
 
-_PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
 

@@ -63,7 +63,6 @@ class ProgramRegistry:
         """Return deduplicated directory hosts strictly from ENABLED platform adapters."""
         hosts: list[str] = []
         for pid, adapter in self.enabled_adapters().items():
-            _ = pid
             for host in adapter.directory_hosts():
                 clean = str(host or "").strip().lower()
                 if clean and clean not in hosts:

@@ -36,7 +36,6 @@ import re
 import socket
 import socketserver
 import ssl
-import struct
 import sys
 import threading
 import time

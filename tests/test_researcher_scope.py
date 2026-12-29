@@ -1,22 +1,16 @@
-"""Tests for automatic researcher scope derivation.
-
-The researcher's scope is derived from the Scout's handoff, not chosen by the model. The rules
-that matter: it is ALWAYS source-only (never active testing), source assets must be pinned to a
-ref, and a handoff with no selection yields no scope at all.
-"""
-import importlib.util
+"""Researcher scopes default to pinned source assets without an active testing grant."""
 import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
 
-spec = importlib.util.spec_from_file_location('researcher_scope', ROOT / 'scripts' / 'researcher_scope.py')
-researcher_scope = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(researcher_scope)
+import researcher_scope
+import scope_guard
 
 
 def handoff(**overrides):
@@ -41,15 +35,12 @@ def handoff(**overrides):
 class DerivationTests(unittest.TestCase):
     def test_a_valid_handoff_yields_a_source_only_scope(self):
         scope = researcher_scope.derive_researcher_scope(handoff())
-        self.assertFalse(scope['allow_active_testing'])
-        self.assertEqual(scope['in_scope'], [])
         self.assertEqual(scope['program_name'], 'Vercel')
         self.assertEqual(scope['verified_at'], '2026-11-14T19:30:00Z')
         self.assertEqual(len(scope['source_assets']), 1)
         self.assertEqual(scope['source_assets'][0]['ref'], 'v14.2.0')
 
-    def test_active_testing_is_never_granted(self):
-        # There is no parameter to change this: a researcher scope is always source-only.
+    def test_no_active_testing_by_default(self):
         scope = researcher_scope.derive_researcher_scope(handoff())
         self.assertIs(scope['allow_active_testing'], False)
         self.assertEqual(scope['in_scope'], [])
@@ -57,10 +48,6 @@ class DerivationTests(unittest.TestCase):
 
     def test_the_derived_scope_passes_the_real_validator(self):
         # The derived object must be acceptable to scope_guard, or the proxy will refuse to start.
-        scope_guard = importlib.util.module_from_spec(
-            importlib.util.spec_from_file_location('scope_guard', ROOT / 'scripts' / 'scope_guard.py'))
-        importlib.util.spec_from_file_location(
-            'scope_guard', ROOT / 'scripts' / 'scope_guard.py').loader.exec_module(scope_guard)
         scope_guard.validate_scope(researcher_scope.derive_researcher_scope(handoff()))
 
     def test_zero_findings_yields_no_scope(self):
@@ -115,21 +102,14 @@ class DerivationTests(unittest.TestCase):
         # Only keys scope_guard accepts. "concurrent_requests" made min_interval raise, so the
         # proxy silently fell back to a 1s interval instead of the intended 5s.
         self.assertEqual(set(scope['rate_limits']), {'requests_per_second'})
-        # scope_guard rejects any key outside its rate vocabulary, which is why emitting
-        # concurrent_requests silently broke the pacing.
-        spec = importlib.util.spec_from_file_location('scope_guard', ROOT / 'scripts' / 'scope_guard.py')
-        sg = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(sg)
-        with self.assertRaises(ValueError):
-            sg.min_interval(dict(scope, rate_limits={'concurrent_requests': 1}))
+        now = datetime.fromisoformat(scope['verified_at'].replace('Z', '+00:00'))
+        self.assertGreaterEqual(scope_guard.min_interval(scope, now=now), 2.0)
+        with self.assertRaisesRegex(ValueError, 'rate_limits'):
+            scope_guard.min_interval(dict(scope, rate_limits={'concurrent_requests': 1}), now=now)
 
     def test_source_hosts_come_from_pinned_assets_and_program_pages(self):
         # The researcher proxy allowlists exactly these hosts: the pinned source plus the pages
         # it must read. Nothing else, so an arbitrary host stays denied.
-        scope_guard = importlib.util.module_from_spec(
-            importlib.util.spec_from_file_location('scope_guard', ROOT / 'scripts' / 'scope_guard.py'))
-        importlib.util.spec_from_file_location(
-            'scope_guard', ROOT / 'scripts' / 'scope_guard.py').loader.exec_module(scope_guard)
         scope = researcher_scope.derive_researcher_scope(handoff())
         hosts = scope_guard.source_hosts(scope)
         self.assertIn('github.com', hosts)
@@ -171,9 +151,10 @@ class DerivationTests(unittest.TestCase):
 
     def test_write_and_cli(self):
         with tempfile.TemporaryDirectory() as temp:
-            case = Path(temp)
+            case = Path(temp) / "cases" / "research-cli"
+            case.mkdir(parents=True)
             (case / 'handoff.json').write_text(json.dumps(handoff()), encoding='utf-8')
-            self.assertEqual(researcher_scope.main([temp]), 0)
+            self.assertEqual(researcher_scope.main([str(case)]), 0)
             written = json.loads((case / 'researcher-scope.json').read_text())
             self.assertFalse(written['allow_active_testing'])
 
@@ -190,8 +171,8 @@ class SiblingScopeTimestampTests(unittest.TestCase):
     """
 
     def _write_case(self, tmp, handoff_data, scope_data):
-        case = Path(tmp) / 'scout-2026-11-14T23'
-        case.mkdir()
+        case = Path(tmp) / 'cases' / 'scout-2026-11-14T23'
+        case.mkdir(parents=True)
         (case / 'handoff.json').write_text(json.dumps(handoff_data), encoding='utf-8')
         if scope_data is not None:
             (case / 'scope.json').write_text(json.dumps(scope_data), encoding='utf-8')
@@ -240,8 +221,8 @@ class SiblingScopeTimestampTests(unittest.TestCase):
         data = handoff()
         del data['verified_at']
         with tempfile.TemporaryDirectory() as tmp:
-            case = Path(tmp) / 'scout-x'
-            case.mkdir()
+            case = Path(tmp) / 'cases' / 'scout-x'
+            case.mkdir(parents=True)
             (case / 'scope.json').write_text('{not json', encoding='utf-8')
             self.assertIsNone(researcher_scope._read_sibling_scope(case))
             with self.assertRaises(researcher_scope.ScopeDerivationError):
@@ -257,8 +238,8 @@ class SiblingScopeTimestampTests(unittest.TestCase):
         data = handoff()
         data['verified_at'] = '2026-11-14T19:30:00Z'
         with tempfile.TemporaryDirectory() as tmp:
-            case = Path(tmp) / 'research-x'
-            case.mkdir()
+            case = Path(tmp) / 'cases' / 'research-x'
+            case.mkdir(parents=True)
             (case / 'researcher-scope.json').write_text(json.dumps({
                 'verified_at': '2026-11-15T04:21:22Z',
                 'allow_active_testing': False,
@@ -273,8 +254,8 @@ class SiblingScopeTimestampTests(unittest.TestCase):
         data = handoff()
         data['verified_at'] = '2026-11-16T09:00:00Z'
         with tempfile.TemporaryDirectory() as tmp:
-            case = Path(tmp) / 'research-y'
-            case.mkdir()
+            case = Path(tmp) / 'cases' / 'research-y'
+            case.mkdir(parents=True)
             (case / 'researcher-scope.json').write_text(json.dumps({
                 'verified_at': '2026-11-15T04:21:22Z',
             }), encoding='utf-8')

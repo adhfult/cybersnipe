@@ -56,8 +56,6 @@ def gql(query: str, timeout: int = TIMEOUT, retries: int = 3) -> dict:
     HackerOne resets connections under a sweep of ~60 pages; a single reset used to abort the whole
     discovery run. Backoff is short because the window is small and the call is cheap.
     """
-    payload = {}
-    last = None
     for attempt in range(max(1, retries)):
         req = urllib.request.Request(GRAPHQL_URL, data=json.dumps({'query': query}).encode(),
                                      headers=HEADERS, method='POST')
@@ -172,7 +170,6 @@ def duplicates(handle: str, terms: str, limit: int = 10) -> dict:
     # OR "team_handle:elastic connectors ..." into a global search, which reported 2 hits for an
     # Elastic query that actually has none.
     raw = str(terms or '').strip()
-    # Respect explicit phrases: "access control" stays one term; "dls access" becomes two.
     tokens = [t.strip() for t in (re.split(r'\s+AND\s+', raw) if ' AND ' in f' {raw} ' else raw.split())
               if t.strip()]
     parts = ([f'team_handle:{handle}'] if handle else []) + tokens

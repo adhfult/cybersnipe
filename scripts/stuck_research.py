@@ -20,13 +20,11 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
-import sys
 import time
 from collections import Counter
 import os
 from pathlib import Path
 
-WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-workspace')))
 BOARD = 'bug-bounty'
 MAX_AGE_H = 72
 # A card whose case record forbids the run it needs will never progress on its own: the scope proxy
@@ -123,7 +121,6 @@ def _scope_forbids(case: Path) -> str:
 def classify(card, open_tasks, now=None) -> tuple[str, str]:
     """('superseded'|'stale'|'unrunnable'|'needs-owner', reason) for one blocked research card."""
     now = now or time.time()
-    card_id = str(card.get('id') or '')
     workspace = card.get('workspace_path')
     if not isinstance(workspace, str):
         return 'stale', 'no workspace path to verify'

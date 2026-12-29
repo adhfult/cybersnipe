@@ -42,7 +42,6 @@ class HttpxSDK(BaseToolSDK):
 
     tool_name = "httpx"
     binary_names = ("httpx",)
-    expected_version_substring = ""
 
     def probe(
         self,

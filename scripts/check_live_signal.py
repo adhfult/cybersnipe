@@ -5,10 +5,7 @@ Reads the cache only; contacts nothing. The re-screen count is what matters: if 
 program has a live surface, the new ranking cannot reorder the existing shortlist and the Scout
 must screen new handles for it to take effect.
 """
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import program_discovery as pd
 
 # 1. Does the detector fire on policy text that names a testable web asset?

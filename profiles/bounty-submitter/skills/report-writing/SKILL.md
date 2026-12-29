@@ -222,7 +222,6 @@ CVSS 3.1 Score: X.X ([Severity]) — AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N
 - Severity is set by you: Critical/High/Medium/Low/Exceptional
 - CVSS 3.1 is standard (CVSS 4.0 also accepted on newer programs)
 - PoC video is valued much more than screenshot alone — record with Loom
-- Safe harbor: Intigriti enforces it, be comfortable going slightly aggressive with testing
 
 ---
 
@@ -273,10 +272,6 @@ Requires $Z gas. Attack is repeatable."]
 
 ## CVSS 3.1 QUICK SCORING
 
-### Formula
-```
-CVSS = f(AV, AC, PR, UI, S, C, I, A)
-```
 
 ### Metric Quick Picks
 
@@ -511,17 +506,6 @@ Authorization: Bearer ACCOUNT_A_TOKEN
 
 The bad titles get opened last. The good titles get opened first. Same finding, different queue position, different triage day, different payout speed.
 
-### What triagers actually read
-
-Their reading sequence on a fresh report:
-
-1. **Title** (3 seconds)
-2. **First paragraph of impact / summary** (15 seconds)
-3. **The curl command or HTTP request block** (30 seconds)
-4. **Reproduction steps** (only if the first three were convincing)
-5. **Everything else** (only on follow-up review)
-
-Optimize the top of the report ruthlessly. Save narrative for the middle. Triagers who are convinced by step 3 will rubber-stamp the rest; triagers who aren't convinced by step 3 won't read step 5.
 
 ### CVSS 3.1 vs Bugcrowd VRT vs H1 default severity
 

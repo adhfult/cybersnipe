@@ -21,35 +21,36 @@ def write(tmp, name, text):
     return path
 
 
-class PatternTests(unittest.TestCase):
-    def hits(self, text, name='acl.py'):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write(tmp, name, text)
-            return cs.scan_file(path, name)
+def scan_text(text, name='acl.py'):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = write(tmp, name, text)
+        return cs.scan_file(path, name)
 
+
+class PatternTests(unittest.TestCase):
     def test_filter_only_applied_when_non_empty(self):
-        hits = self.hits('def f(acl):\n    if len(acl) > 0:\n        filter = build(acl)  # acl\n')
+        hits = scan_text('def f(acl):\n    if len(acl) > 0:\n        filter = build(acl)  # acl\n')
         self.assertTrue(any(h['pattern'] == 'empty-guard-skips-filter' for h in hits))
 
     def test_empty_identity_list_returns_allow(self):
-        hits = self.hits('def can_view(identities):\n    if not identities:\n        return True  # acl allow\n')
+        hits = scan_text('def can_view(identities):\n    if not identities:\n        return True  # acl allow\n')
         self.assertTrue(hits)
 
     def test_default_allow_on_missing_decision(self):
-        hits = self.hits('const canEdit = user.permission?.canEdit ?? true; // role check\n')
+        hits = scan_text('const canEdit = user.permission?.canEdit ?? true; // role check\n')
         self.assertTrue(any(h['pattern'] == 'default-allow' for h in hits))
 
     def test_swallowed_authorization_error(self):
-        hits = self.hits('try:\n    check_acl(u)\nexcept Exception:\n    pass  # authz\n')
+        hits = scan_text('try:\n    check_acl(u)\nexcept Exception:\n    pass  # authz\n')
         self.assertTrue(any(h['pattern'] == 'caught-authz-error' for h in hits))
 
     def test_safe_code_does_not_fire(self):
-        hits = self.hits('def f(acl):\n    if not acl:\n        return False\n    return any(acl)\n')
+        hits = scan_text('def f(acl):\n    if not acl:\n        return False\n    return any(acl)\n')
         self.assertEqual([h['pattern'] for h in hits], [])
 
     def test_context_raises_the_score(self):
-        with_ctx = self.hits('// acl permission tenant\nconst ok = flags.allowed ?? true;\n')
-        without = self.hits('// drawing code\nconst ok = flags.allowed ?? true;\n')
+        with_ctx = scan_text('// acl permission tenant\nconst ok = flags.allowed ?? true;\n')
+        without = scan_text('// drawing code\nconst ok = flags.allowed ?? true;\n')
         self.assertGreater(with_ctx[0]['score'], without[0]['score'])
 
 
@@ -85,12 +86,12 @@ class SelectionTests(unittest.TestCase):
                 return True
 
             out = Path(tmp) / 'hits.json'
-            with mock.patch.object(cs, 'free_mb', return_value=5000.0):
+            with mock.patch.object(cs, 'CLONES', root), mock.patch.object(cs, 'free_mb', return_value=5000.0):
                 payload = cs.sweep(['a/b'], limit=1, sizer=lambda r: 5.0, cloner=cloner, out=out)
             self.assertEqual(payload['scanned'], 1)
             self.assertEqual(payload['results'][0]['hits'], 1)
             self.assertEqual(json.loads(out.read_text())['results'][0]['repo'], 'a/b')
-            self.assertFalse((cs.CLONES / 'a__b').exists())
+            self.assertFalse((root / 'a__b').exists())
 
     def test_low_disk_skips_without_cloning(self):
         def cloner(repo, dest):
@@ -102,10 +103,6 @@ class SelectionTests(unittest.TestCase):
                                    out=Path(tmp) / 'h.json')
         self.assertEqual(payload['scanned'], 0)
         self.assertIn('low disk', payload['skipped'][0]['reason'])
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class RelevanceTests(unittest.TestCase):
@@ -123,23 +120,18 @@ class RelevanceTests(unittest.TestCase):
 class KnownBugCalibrationTests(unittest.TestCase):
     """The sweep must fire on the one fail-open we have fully analysed, or its negatives are worthless."""
 
-    def hits(self, text, name='acl.py'):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = write(tmp, name, text)
-            return cs.scan_file(path, name)
-
     def test_empty_acl_list_written_without_fallback(self):
         text = ('def _decorate(document, access_control):\n'
                 '    document["_allow_access_control"] = list(\n'
                 '        set(document.get("_allow_access_control", []) + access_control)\n'
                 '    )\n')
-        hits = self.hits(text)
+        hits = scan_text(text)
         self.assertTrue(any(h['pattern'] == 'empty-acl-list-set' for h in hits), hits)
 
     def test_dls_template_passes_a_list_through(self):
         text = ('return {"query": {"template": {"params": {"access_control": filtered}, '
                 '"source": DLS_QUERY}}}\n')
-        hits = self.hits(text)
+        hits = scan_text(text)
         self.assertTrue(any(h['pattern'] == 'dls-query-empty-passthrough' for h in hits), hits)
 
 
@@ -199,7 +191,7 @@ class OwnerWeightingTests(unittest.TestCase):
 
     def test_one_repo_per_owner_by_default(self):
         sizes = {'k/c1': 1.0, 'k/c2': 1.0, 'k/c3': 1.0}
-        picked = cs.pick_repos(list(sizes), limit=3, max_mb=60, sizer=sizes.get, max_per_owner=1)
+        picked = cs.pick_repos(list(sizes), limit=3, max_mb=60, sizer=sizes.get)
         self.assertEqual(len(picked), 1)
 
 
@@ -238,3 +230,7 @@ class OversizedRepoTests(unittest.TestCase):
         sizes = {'smartcontractkit/chainlink': 1050.0, 'acme/auth-service': 12.0}
         picked = cs.pick_repos(list(sizes), limit=2, max_mb=400, sizer=sizes.get)
         self.assertEqual([r for r, _ in picked], ['acme/auth-service'])
+
+
+if __name__ == '__main__':
+    unittest.main()

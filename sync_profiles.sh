@@ -48,7 +48,9 @@ for src in "$WS"/scripts/*.py; do
     cp "$src" "$CREW/$base"
     cmp -s "$src" "$CREW/$base" || { echo "COPY FAILED: scripts/$base" >&2; fail=1; }
 done
-echo "scripts -> crew ok"
+if [ "$fail" = 0 ]; then
+    echo "scripts -> crew ok"
+fi
 
 # The sandbox tmp dir is a bind source; ensure it exists with owner-only perms.
 mkdir -p "$STATE_HOME/hermes-bwrap-sandbox/default/tmp"

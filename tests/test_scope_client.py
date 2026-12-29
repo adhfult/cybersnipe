@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -21,7 +22,6 @@ for p in (str(WORKSPACE / 'scripts'),):
 
 import scope_client  # noqa: E402
 import scope_proxy  # noqa: E402
-import scope_guard  # noqa: E402
 
 NOW = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
 
@@ -45,23 +45,12 @@ def _have_openssl():
     return which('openssl') is not None
 
 
-class ClientTests(unittest.TestCase):
+class ProxyCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-        self.sock_dir = self.dir / 'proxy'
-        self.sock_dir.mkdir(mode=0o700)
-        self.sock = self.sock_dir / 'proxy.sock'
-        self._old_env = os.environ.get(scope_client.SOCKET_ENV)
-        os.environ[scope_client.SOCKET_ENV] = str(self.sock)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
-        if self._old_env is None:
-            os.environ.pop(scope_client.SOCKET_ENV, None)
-        else:
-            os.environ[scope_client.SOCKET_ENV] = self._old_env
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sock = self.dir / 'proxy' / 'proxy.sock'
+        self.sock.parent.mkdir(mode=0o700)
+        self.enterContext(mock.patch.dict(os.environ, {scope_client.SOCKET_ENV: str(self.sock)}))
 
     def start_proxy(self, scope=None, connect=None):
         def disconnected_peer(addr, timeout=None):
@@ -72,10 +61,12 @@ class ClientTests(unittest.TestCase):
         proxy = scope_proxy.ScopeProxy(scope or make_scope(), now=NOW,
                                        connect=connect or disconnected_peer)
         server = scope_proxy.serve(str(self.sock), proxy)
-        self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
         return proxy
 
+
+class ClientTests(ProxyCase):
     def test_missing_socket_is_unavailable_not_denied(self):
         with self.assertRaises(scope_client.ProxyUnavailable):
             scope_client.connect_tunnel('www.example.test')
@@ -149,26 +140,8 @@ class DechunkTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_have_openssl(), 'openssl not available to mint a test certificate')
-class TlsRoundTripTests(unittest.TestCase):
+class TlsRoundTripTests(ProxyCase):
     """A real TLS request through the proxy, against a local self-signed server."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-        self.sock_dir = self.dir / 'proxy'
-        self.sock_dir.mkdir(mode=0o700)
-        self.sock = self.sock_dir / 'proxy.sock'
-        self._old_env = os.environ.get(scope_client.SOCKET_ENV)
-        os.environ[scope_client.SOCKET_ENV] = str(self.sock)
-        self.addCleanup(self._restore_env)
-        self.cert, self.key = self._mint()
-
-    def _restore_env(self):
-        if self._old_env is None:
-            os.environ.pop(scope_client.SOCKET_ENV, None)
-        else:
-            os.environ[scope_client.SOCKET_ENV] = self._old_env
 
     def _mint(self):
         cert = self.dir / 'cert.pem'
@@ -182,11 +155,13 @@ class TlsRoundTripTests(unittest.TestCase):
 
     def _tls_server(self):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(str(self.cert), str(self.key))
+        cert, key = self._mint()
+        ctx.load_cert_chain(str(cert), str(key))
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(('127.0.0.1', 0))
         srv.listen(1)
+        srv.settimeout(5)
         port = srv.getsockname()[1]
 
         def serve():
@@ -196,92 +171,56 @@ class TlsRoundTripTests(unittest.TestCase):
                 return
             with conn:
                 try:
-                    tls = ctx.wrap_socket(conn, server_side=True)
-                    tls.recv(4096)
-                    body = b'TLS-OK'
-                    tls.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n' + body)
-                    tls.close()
+                    with ctx.wrap_socket(conn, server_side=True) as tls:
+                        tls.recv(4096)
+                        body = b'TLS-OK'
+                        tls.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
                 except (OSError, ssl.SSLError):
                     pass
 
-        threading.Thread(target=serve, daemon=True).start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 6)
         self.addCleanup(srv.close)
-        return port
+        return port, cert
 
     def test_fetch_through_proxy_returns_the_upstream_body(self):
-        port = self._tls_server()
-        proxy = scope_proxy.ScopeProxy(
-            make_scope(), now=NOW,
-            connect=lambda addr, timeout=None: socket.create_connection(('127.0.0.1', port), timeout=timeout))
-        server = scope_proxy.serve(str(self.sock), proxy)
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-        # Trust the throwaway certificate for this call only.
-        old = ssl.create_default_context
-        ssl.create_default_context = lambda *a, **k: ssl._create_unverified_context()
-        self.addCleanup(setattr, ssl, 'create_default_context', old)
-        status, headers, body = scope_client.fetch('https://www.example.test/thing')
+        port, cert = self._tls_server()
+        self.start_proxy(connect=lambda addr, timeout=None: socket.create_connection(('127.0.0.1', port), timeout=timeout))
+        context = ssl.create_default_context(cafile=str(cert))
+        with mock.patch.object(ssl, 'create_default_context', return_value=context):
+            status, headers, body = scope_client.fetch('https://www.example.test/thing')
         self.assertEqual(status, 200)
+        self.assertEqual(headers['content-length'], str(len(body)))
         self.assertEqual(body, b'TLS-OK')
 
 
-class LoopbackRelayTests(ClientTests):
-    """Chromium needs host:port, so the relay exposes the proxy on loopback in the sandbox."""
-
-    def _start_relay(self):
-        import threading as _t
-        srv_ready = _t.Event()
-        holder = {}
-
-        def run():
-            import socket as _s
-            srv = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
-            srv.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
-            srv.bind(('127.0.0.1', 0))
-            srv.listen(8)
-            holder['port'] = srv.getsockname()[1]
-            srv_ready.set()
-            while True:
+class LoopbackRelayTests(ProxyCase):
+    def _assert_response(self, request, expected):
+        self.start_proxy()
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            with socket.create_connection(listener.getsockname(), timeout=5) as client:
+                conn, _ = listener.accept()
+                thread = threading.Thread(target=scope_client._handle_loopback, args=(conn,), daemon=True)
+                thread.start()
                 try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    return
-                _t.Thread(target=scope_client._handle_loopback, args=(conn,), daemon=True).start()
-
-        _t.Thread(target=run, daemon=True).start()
-        srv_ready.wait(5)
-        self.addCleanup(lambda: None)
-        return holder['port']
+                    client.sendall(request + b'\r\n\r\n')
+                    self.assertEqual(client.recv(200).split()[1], expected)
+                finally:
+                    client.close()
+                    thread.join(5)
+                self.assertFalse(thread.is_alive())
 
     def test_relay_denies_out_of_scope_host(self):
-        self.start_proxy()
-        port = self._start_relay()
-        s = socket.create_connection(('127.0.0.1', port), timeout=10)
-        try:
-            s.sendall(b'CONNECT evil.test:443 HTTP/1.1\r\n\r\n')
-            self.assertIn(b'403', s.recv(200).split(b'\r\n')[0])
-        finally:
-            s.close()
+        self._assert_response(b'CONNECT evil.test:443 HTTP/1.1', b'403')
 
     def test_relay_allows_in_scope_host(self):
-        self.start_proxy()
-        port = self._start_relay()
-        s = socket.create_connection(('127.0.0.1', port), timeout=10)
-        try:
-            s.sendall(b'CONNECT www.example.test:443 HTTP/1.1\r\n\r\n')
-            self.assertIn(b'200', s.recv(200).split(b'\r\n')[0])
-        finally:
-            s.close()
+        self._assert_response(b'CONNECT www.example.test:443 HTTP/1.1', b'200')
 
     def test_relay_refuses_plain_http(self):
-        self.start_proxy()
-        port = self._start_relay()
-        s = socket.create_connection(('127.0.0.1', port), timeout=10)
-        try:
-            s.sendall(b'GET http://www.example.test/x HTTP/1.1\r\n\r\n')
-            self.assertIn(b'403', s.recv(200).split(b'\r\n')[0])
-        finally:
-            s.close()
+        self._assert_response(b'GET http://www.example.test/x HTTP/1.1', b'403')
 
 
 if __name__ == '__main__':

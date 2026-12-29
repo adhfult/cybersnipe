@@ -9,12 +9,10 @@ quote policy or name exact assets means source-only even when authorization exis
 """
 import json
 import shutil
-import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import active_testing_grant
 import researcher_scope
 import scope_guard

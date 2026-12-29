@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -40,6 +41,27 @@ SCRIPTS = _HERE / 'scripts' if (_HERE / 'scripts').is_dir() else WORKSPACE / 'sc
 for _p in (str(SCRIPTS), str(_HERE), str(WORKSPACE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+
+class DispatchError(RuntimeError):
+    """The board could not confirm a dispatch prerequisite."""
+
+
+class BlockFailed(DispatchError):
+    """A required task block was not confirmed."""
+
+
+def _block_task(task_id, kind, reason):
+    if not task_id:
+        raise BlockFailed('missing task ID for required block')
+    try:
+        done = subprocess.run(
+            ['hermes', 'kanban', '--board', BOARD, 'block', task_id, '--kind', kind, reason],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BlockFailed(f'could not block {task_id} ({type(exc).__name__})') from exc
+    if done.returncode != 0:
+        raise BlockFailed(f'could not block {task_id} (exit {done.returncode})')
 
 
 def kanban_json(argv, timeout=120):
@@ -102,7 +124,6 @@ def script_handoff(name: str, workspace=None):
                 break
     if not handle:
         return None
-    data = {}
     try:
         data = source_programs.cached(max_age=10 ** 9) or {}
     except Exception:  # noqa: BLE001
@@ -187,13 +208,8 @@ def block_unseconded_submitters():
         ok, reason = second_opinion.is_fresh(case)
         if ok:
             continue
-        try:
-            subprocess.run(['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                            '--kind', 'needs_input',
-                            f'submission gated: {reason}. Run: python3 scripts/second_opinion.py {case}'],
-                           capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'needs_input',
+                    f'submission gated: {reason}. Run: python3 scripts/second_opinion.py {case}')
         print(f'  second-opinion GATED {task_id}: {reason}')
         gated.append(task_id)
     return gated
@@ -217,19 +233,15 @@ def block_ineligible_assets_live():
         case = Path(workspace)
         # Trust the case's own scope record first: the case name is a slug (research-better-auth-...)
         # and sniffing it produced `Team does not exist` on a card whose real program is vercel.
-        program = ''
-        try:
-            program = str(json.loads((case / 'researcher-scope.json').read_text(encoding='utf-8'))
-                          .get('program_name') or '').strip()
-        except (OSError, ValueError):
-            program = ''
-        program = program or _resolve_program(case.name)
-        if not program:
-            continue
         try:
             scope = json.loads((case / 'researcher-scope.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
             scope = {}
+        if not isinstance(scope, dict):
+            raise DispatchError('invalid researcher scope record')
+        program = str(scope.get('program_name') or '').strip() or _resolve_program(case.name)
+        if not program:
+            continue
         if not (scope.get('source_assets') or 'source' in str(row.get('title') or '').lower()):
             continue
         hint = ' '.join(str(scope.get('source_assets') or '').split())[:120] or case.name
@@ -241,12 +253,7 @@ def block_ineligible_assets_live():
         if ok:
             continue
         task_id = str(row.get('id') or '')
-        try:
-            subprocess.run(['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                            '--kind', 'needs_input', f'asset not bounty-eligible: {why}'],
-                           capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'needs_input', f'asset not bounty-eligible: {why}')
         print(f'  eligibility GATED {task_id}: {why}')
         gated.append(task_id)
     return gated
@@ -270,7 +277,7 @@ def merge_skills(current, required) -> list[str]:
             current = json.loads(raw) if raw else []
         except ValueError:
             current = [p.strip() for p in raw.replace(',', ' ').split() if p.strip()]
-    out = [str(s) for s in (current or []) if str(s).strip()]
+    out = list(dict.fromkeys(str(s) for s in (current or []) if str(s).strip()))
     for need in required:
         if need not in out:
             out.append(need)
@@ -285,50 +292,39 @@ def _board_db() -> Path:
 def ensure_role_skills():
     """Fill the skills column on ready reviewer/submitter cards that are missing their gates."""
     import sqlite3
-    path = _board_db()
-    changed = []
+    path = _board_db().absolute().as_uri() + '?mode=rw'
+    changed = {}
+    capped = []
     try:
-        con = sqlite3.connect(path, timeout=15)
-    except sqlite3.Error as exc:
-        print(f'  skills ATTACH skipped: {exc}')
-        return changed
-    try:
-        with con:  # one transaction: the dispatcher may be reading this board
+        with closing(sqlite3.connect(path, uri=True, timeout=15)) as con, con:
+            con.execute('BEGIN IMMEDIATE')
             rows = con.execute(
-                "SELECT id, assignee, skills, max_runtime_seconds FROM tasks WHERE status = 'ready' "
-                "AND assignee IN (%s)" % ','.join('?' * len(REQUIRED_SKILLS)),
-                tuple(REQUIRED_SKILLS)).fetchall()
+                "SELECT id, assignee, skills, max_runtime_seconds FROM tasks "
+                "WHERE status = 'ready' AND assignee LIKE 'bounty%'").fetchall()
             for task_id, assignee, skills, cap in rows:
                 if cap is None:
                     con.execute('UPDATE tasks SET max_runtime_seconds = ? WHERE id = ?',
                                 (DEFAULT_ROLE_RUNTIME_S, task_id))
-                    print(f'  runtime CAP {task_id} ({assignee}): {DEFAULT_ROLE_RUNTIME_S}s')
+                    capped.append(task_id)
+                if assignee not in REQUIRED_SKILLS:
+                    continue
                 merged = merge_skills(skills, REQUIRED_SKILLS[assignee])
-                before = merge_skills(skills, ())
-                if merged == before:
+                if merged == merge_skills(skills, ()):
                     continue
                 con.execute('UPDATE tasks SET skills = ? WHERE id = ?', (json.dumps(merged), task_id))
-                added = [s for s in merged if s not in before]
-                print(f'  skills ATTACHED {task_id} ({assignee}): +{", ".join(added)}')
-                changed.append(task_id)
-            # Researchers are created by scripts, which sometimes omit a cap; an uncapped run is a
-            # stuck run waiting to happen.
-            for task_id, cap in con.execute(
-                    "SELECT id, max_runtime_seconds FROM tasks WHERE status = 'ready' "
-                    "AND assignee LIKE 'bounty%' AND max_runtime_seconds IS NULL").fetchall():
-                con.execute('UPDATE tasks SET max_runtime_seconds = ? WHERE id = ?',
-                            (DEFAULT_ROLE_RUNTIME_S, task_id))
-                print(f'  runtime CAP {task_id}: {DEFAULT_ROLE_RUNTIME_S}s')
-        # read back so a silent failure cannot pass for success
-        for task_id in changed:
-            stored = con.execute('SELECT skills FROM tasks WHERE id = ?', (task_id,)).fetchone()
-            if not stored or not stored[0]:
-                print(f'  skills ATTACH unverified for {task_id}')
-    except sqlite3.Error as exc:
-        print(f'  skills ATTACH failed: {exc}')
-    finally:
-        con.close()
-    return changed
+                changed[task_id] = merged
+            # Verify the final state before committing or announcing success.
+            for task_id, expected in changed.items():
+                stored = con.execute('SELECT skills FROM tasks WHERE id = ?', (task_id,)).fetchone()
+                if not stored or json.loads(stored[0]) != expected:
+                    raise DispatchError(f'skills update unverified for {task_id}')
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        raise DispatchError('could not verify role settings on the board') from exc
+    for task_id in capped:
+        print(f'  runtime CAP {task_id}: {DEFAULT_ROLE_RUNTIME_S}s')
+    for task_id in changed:
+        print(f'  skills ATTACHED {task_id}')
+    return list(changed)
 
 
 def block_ungated_submitters():
@@ -355,13 +351,7 @@ def block_ungated_submitters():
         ok, message = review_guard.verify_or_explain(case_dir, case_dir.name)
         if ok:
             continue
-        try:
-            subprocess.run(
-                ['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                 '--kind', 'dependency', f'submission gated: {message}'],
-                capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        _block_task(task_id, 'dependency', f'submission gated: {message}')
         print(f'  submission GATED {task_id}: {message}')
         blocked.append(task_id)
     return blocked
@@ -392,13 +382,7 @@ def block_unmountable_reviews():
                   f'path={path!r}. Recreate the card with --workspace '
                   f'dir:{WORKSPACE}/cases/<case>, then unblock -- a reviewer cannot review a '
                   f'case it cannot read.')
-        try:
-            subprocess.run(
-                ['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                 '--kind', 'capability', reason],
-                capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'capability', reason)
         print(f'  review GATED {task_id}: {reason}')
         gated.append(task_id)
     return gated
@@ -450,13 +434,7 @@ def block_ungated_reviews():
             continue
         if _research_concluded(case_dir):
             continue
-        try:
-            subprocess.run(
-                ['hermes', 'kanban', '--board', BOARD, 'block', task_id, '--kind', 'dependency',
-                 'research produced no verdict.md, so there is no claim to review'],
-                capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        _block_task(task_id, 'dependency', 'research produced no verdict.md, so there is no claim to review')
         print(f'  review GATED {task_id}: no verdict.md in {case_dir.name}')
         blocked.append(task_id)
     return blocked
@@ -483,13 +461,7 @@ def block_unscoped_research():
             continue
         if (case_dir / 'researcher-scope.json').exists():
             continue
-        try:
-            subprocess.run(
-                ['hermes', 'kanban', '--board', BOARD, 'block', task_id, '--kind', 'dependency',
-                 'no researcher-scope.json for this case, so the run would be denied source access'],
-                capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            pass
+        _block_task(task_id, 'dependency', 'no researcher-scope.json for this case, so the run would be denied source access')
         print(f'  research GATED {task_id}: no scope in {case_dir.name}')
         blocked.append(task_id)
     return blocked
@@ -593,7 +565,9 @@ def block_unlisted_assets():
         if in_scope is None:
             reason = (f'program {program!r} is not in the scope mirror — cannot show it pays for '
                       f'this asset. Refresh the mirror or drop the target.')
-        elif in_scope:
+        elif not in_scope:
+            reason = f'program {program!r} has no in-scope assets in the mirror'
+        else:
             source_rows = [a for a in in_scope
                            if (str(a.get('asset_type')).upper() == 'SOURCE_CODE'
                                and a.get('eligible_for_bounty') is not False)
@@ -614,27 +588,13 @@ def block_unlisted_assets():
                 reason = (f'program {program!r} covers source only under its SLSA supply-chain row '
                           f'(build/dependency/package integrity), not application logic — the '
                           f'Elastic pattern: real bug, unpayable asset.')
-                try:
-                    subprocess.run(['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                                    '--kind', 'needs_input', reason],
-                                   capture_output=True, text=True, timeout=60)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                print(f'  scope GATED {task_id}: {reason}')
-                gated.append(task_id)
-                continue
-            if not source_rows and source_case:
+            elif not source_rows and source_case:
                 kinds = sorted({str(a.get('asset_type')) for a in in_scope})
                 reason = (f'program {program!r} has no in-scope row that covers source code '
                           f'(rows: {kinds}); a source-only case cannot be shown to pay here.')
             else:
                 continue
-        try:
-            subprocess.run(['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                            '--kind', 'needs_input', reason],
-                           capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'needs_input', reason)
         print(f'  scope GATED {task_id}: {reason}')
         gated.append(task_id)
     return gated
@@ -709,12 +669,7 @@ def block_retired_live_surface():
         reason = ('retired lane: unauthenticated live-surface probing with no active-testing grant '
                   'and no authenticated session. 46 such runs produced zero findings. Re-scope this '
                   'card to source review or close it.')
-        try:
-            subprocess.run(['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                            '--kind', 'needs_input', reason],
-                           capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'needs_input', reason)
         print(f'  lane GATED {task_id}: {reason}')
         gated.append(task_id)
     return gated
@@ -755,7 +710,6 @@ def block_nonpaying_work(cache_path=None):
         return []
     if not isinstance(cache, dict):
         return []
-    verified_source_handles = set()
     try:
         import source_programs
         sp_data = source_programs.cached(max_age=10 ** 9) or {}
@@ -785,13 +739,7 @@ def block_nonpaying_work(cache_path=None):
         reason = (f'program {program!r} is screened as non-paying '
                   f'({str(entry.get("reason") or "no reason recorded")[:140]}). '
                   f'The pipeline does not work for free: verify the screen, then unblock.')
-        try:
-            subprocess.run(
-                ['hermes', 'kanban', '--board', BOARD, 'block', task_id,
-                 '--kind', 'needs_input', reason],
-                capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError):
-            continue
+        _block_task(task_id, 'needs_input', reason)
         print(f'  payment GATED {task_id}: {reason}')
         gated.append(task_id)
     return gated
@@ -801,9 +749,21 @@ def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--max', type=int, default=3, help='cap spawns this pass')
-    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--dry-run', action='store_true',
+                    help='preview the dispatch limit without accessing the board, network or proxies')
     args = ap.parse_args(argv)
+    if args.dry_run:
+        print(f'dry run: not dispatching (requested limit {args.max}, '
+              f'board ceiling {MAX_CONCURRENT_WORKERS}, eligibility not evaluated)')
+        return 0
+    try:
+        return _dispatch(args)
+    except DispatchError as exc:
+        print(f'dispatch stopped: {exc}', file=sys.stderr)
+        return 1
 
+
+def _dispatch(args):
     import researcher_proxies
 
     # Cards already running keep their proxies; cards about to run need one first.
@@ -845,10 +805,6 @@ def main(argv=None) -> int:
     block_unlisted_assets()
     # The live-surface lane is retired until a program grants active testing and an account exists.
     block_retired_live_surface()
-
-    if args.dry_run:
-        print('dry run: not dispatching')
-        return 0
 
     # Concurrency ceiling. `dispatch --max N` means "spawn up to N this call" and knows nothing about
     # what is already in flight, so an hourly tick would happily add three more workers on top of

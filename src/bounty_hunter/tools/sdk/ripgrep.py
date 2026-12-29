@@ -6,7 +6,6 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Optional
 
 from bounty_hunter.tools.sdk.base import (
     BaseToolSDK,

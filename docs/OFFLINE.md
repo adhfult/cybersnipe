@@ -33,7 +33,10 @@ separately if removing historical material from another machine.
 Keep local configuration, audit files and databases in a private workspace
 outside the checkout. Before upgrading, stop writers and back up the database
 with the verified snapshot command. The first writable open upgrades recognized core databases at versions 0,
-1 or 2 to schema 3 in one transaction. The migration retires outstanding
+1, 2 or 3 to schema 4 in one transaction. Schema 4 normalizes cost timestamps
+to UTC and records usage without a case in the daily totals. Named cases
+still require a valid reference. Back up custom schemas separately and
+review custom ledger dependencies before upgrading. Schema 3 retires outstanding
 legacy approvals that lack a reviewed material digest. A status check alone
 does not migrate data. Newer or incomplete schemas are refused. To revert, restore
 the backup with the old software. Avoid mixed versions writing concurrently.

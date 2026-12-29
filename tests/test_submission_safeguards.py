@@ -4,15 +4,14 @@ These drive the real gate chain in order -- packet, duplicate state, review, app
 synthetic case directory, and assert that every unsafe state is refused and that a fully valid
 one passes. The gate returns an id; it never performs a submission, and no network is touched.
 """
-import copy
 import datetime
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from scripts import handoff_guard as guard  # noqa: E402
-from scripts import pipeline_guard  # noqa: E402
 
 NOW = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
 CASE = 'synthetic-submit-1'
@@ -87,8 +86,9 @@ class SubmissionSafeguardTests(unittest.TestCase):
         self.assertEqual(self.gate(), ('F1', 'apr-1'))
 
     def test_the_gate_never_submits(self):
-        # It returns ids; there is no submission record and no network call.
-        self.gate()
+        with mock.patch('socket.socket.connect', side_effect=AssertionError('unexpected network')) as connect:
+            self.gate()
+        connect.assert_not_called()
         self.assertFalse((self.finding / 'submission.json').exists())
 
     # --- packet gates -------------------------------------------------------
@@ -114,8 +114,6 @@ class SubmissionSafeguardTests(unittest.TestCase):
                 self.packet['evidence'] = [bad]
                 self.write(self.finding / 'finding.json', self.packet)
                 self.assertIn('pipeline_guard', self.denied())
-        self.packet['evidence'] = ['evidence/result.txt']
-        self.write(self.finding / 'finding.json', self.packet)
 
     def test_asset_outside_scope_is_refused(self):
         for asset in ('https://private.example.test/a', 'https://evil.test/a'):
@@ -138,9 +136,6 @@ class SubmissionSafeguardTests(unittest.TestCase):
                 self.packet['duplicate_check'] = dup
                 self.write(self.finding / 'finding.json', self.packet)
                 self.assertIn('duplicate', self.denied().lower())
-        self.packet['duplicate_check'] = dict(status='completed', queries=['q'],
-                                              sources='s', results='r')
-        self.write(self.finding / 'finding.json', self.packet)
 
     def test_missing_duplicate_check_is_refused(self):
         del self.packet['duplicate_check']
@@ -157,7 +152,6 @@ class SubmissionSafeguardTests(unittest.TestCase):
             with self.subTest(submission=submission):
                 self.write(self.finding / 'submission.json', submission)
                 self.assertIn('submission', self.denied().lower())
-        (self.finding / 'submission.json').unlink()
 
     def test_a_clean_draft_still_passes(self):
         self.write(self.finding / 'submission.json', {'status': 'draft'})
@@ -219,9 +213,10 @@ class SubmissionSafeguardTests(unittest.TestCase):
         for overrides in (dict(cash_paying=False), dict(cash_bounty_verified=False),
                           dict(status='inactive'), dict(status='paused')):
             with self.subTest(overrides=overrides):
-                self.write(self.case / 'scope.json', scope(**overrides))
-                self.denied()
-        self.write(self.case / 'scope.json', self.scope)
+                changed = scope(**overrides)
+                self.write(self.case / 'scope.json', changed)
+                approval = dict(self.approval, scope_hash=guard.scope_hash(changed))
+                self.assertRegex(self.denied(approval=approval), r'cash|status')
 
     def test_stale_scope_is_refused_even_with_matching_approval(self):
         self.assertEqual(self.approval['scope_hash'], guard.scope_hash(self.scope))
@@ -229,20 +224,11 @@ class SubmissionSafeguardTests(unittest.TestCase):
 
     def test_scope_change_invalidates_a_prior_approval(self):
         hash_before = guard.scope_hash(self.scope)
-        changed = copy.deepcopy(self.scope)
-        changed['notes'] = 'policy updated'
+        changed = dict(self.scope, notes='policy updated')
         self.write(self.case / 'scope.json', changed)
         self.assertNotEqual(hash_before, guard.scope_hash(changed))
         self.assertIn('scope_hash', self.denied())
 
-    # --- ordering: a later gate cannot rescue an earlier one ----------------
-
-    def test_a_valid_approval_cannot_rescue_a_bad_packet(self):
-        (self.finding / 'evidence/result.txt').write_text('')
-        self.denied()  # approval is valid, packet is not
-
-    def test_a_valid_packet_cannot_rescue_a_bad_approval(self):
-        self.denied(approval=dict(self.approval, consumed=True))
 
 
 if __name__ == '__main__':

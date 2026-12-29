@@ -5,10 +5,8 @@ Loads the REAL scope file the researcher proxy uses, builds the same proxy the l
 and asks it for a series of decisions. No network is contacted: authorize_request only decides.
 """
 import json
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import scope_proxy
 
 scope = json.loads(Path('state/researcher-proxy/scope.json').read_text(encoding='utf-8'))

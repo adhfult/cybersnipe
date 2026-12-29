@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
 
 from bounty_hunter.tools.sdk.base import (
     BaseToolSDK,
@@ -20,7 +19,6 @@ class SemgrepSDK(BaseToolSDK):
 
     tool_name = "semgrep"
     binary_names = ("semgrep",)
-    expected_version_substring = ""
 
     def scan(
         self,

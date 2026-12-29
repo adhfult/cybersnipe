@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Mapping, Optional
 
-from bounty_hunter.core.models import CostEntry, utc_now
+from bounty_hunter.core.models import CostEntry, utc_cost_time, utc_now
 from bounty_hunter.core.store import Store
 from bounty_hunter.llm.providers.base import BudgetExceededError
 from bounty_hunter.llm.types import Completion
@@ -28,20 +28,18 @@ class BudgetCaps:
     stage_caps_tokens: Mapping[str, int] = field(default_factory=dict)
 
 
-def _would_exceed(current: float, estimated: float, cap: Optional[float]) -> bool:
+def _check_cap(label: str, current: int | float, estimated: int | float, cap: int | float | None) -> None:
     if cap is None:
-        return False
-    if cap <= 0.0:
-        return current > 0.0 or estimated > 0.0
-    return current >= cap or (current + estimated) > cap
-
-
-def _would_exceed_int(current: int, estimated: int, cap: Optional[int]) -> bool:
-    if cap is None:
-        return False
+        return
+    projected = current + estimated
     if cap <= 0:
-        return current > 0 or estimated > 0
-    return current >= cap or (current + estimated) > cap
+        exceeded = current > 0 or estimated > 0
+    else:
+        exceeded = current >= cap or projected > cap
+    if exceeded:
+        raise BudgetExceededError(
+            f"{label}: current={current}, projected={projected}, cap={cap}"
+        )
 
 
 class CostTracker:
@@ -67,7 +65,7 @@ class CostTracker:
 
     @staticmethod
     def _day_key(now: Optional[datetime] = None) -> str:
-        return (now or utc_now()).isoformat()[:10]
+        return utc_cost_time(now or utc_now()).date().isoformat()
 
     def estimate_cost_usd(
         self,
@@ -117,14 +115,9 @@ class CostTracker:
         return self._case_tokens.get(case_id, 0)
 
     def get_daily_tokens(self, now: Optional[datetime] = None) -> int:
-        prefix = self._day_key(now)
         if self.store is not None:
-            row = self.store.conn.execute(
-                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM cost_ledger WHERE created_at LIKE ?",
-                (f"{prefix}%",),
-            ).fetchone()
-            return int(row[0] or 0)
-        return self._daily_tokens.get(prefix, 0)
+            return self.store.get_daily_tokens(now)
+        return self._daily_tokens.get(self._day_key(now), 0)
 
     def get_stage_tokens(self, case_id: str, stage: str) -> int:
         if self.store is not None and case_id:
@@ -147,41 +140,27 @@ class CostTracker:
         """Fail closed with ``BudgetExceededError`` if stage, case, or daily cap is reached."""
         caps = self.caps
         if stage:
-            stage_usd_cap = caps.stage_caps_usd.get(stage, caps.per_stage_usd)
-            stage_usd = self.get_stage_spend(case_id, stage)
-            if _would_exceed(stage_usd, estimated_cost_usd, stage_usd_cap):
-                raise BudgetExceededError(
-                    f"Stage USD budget exceeded for stage={stage!r}: {stage_usd:.4f} >= {stage_usd_cap:.4f}"
-                )
-            stage_tok_cap = caps.stage_caps_tokens.get(stage, caps.per_stage_tokens)
-            stage_tok = self.get_stage_tokens(case_id, stage)
-            if _would_exceed_int(stage_tok, estimated_tokens, stage_tok_cap):
-                raise BudgetExceededError(
-                    f"Stage token budget exceeded for stage={stage!r}: {stage_tok} >= {stage_tok_cap}"
-                )
-
+            _check_cap(
+                f"Stage USD budget exceeded for stage={stage!r}",
+                self.get_stage_spend(case_id, stage), estimated_cost_usd,
+                caps.stage_caps_usd.get(stage, caps.per_stage_usd),
+            )
+            _check_cap(
+                f"Stage token budget exceeded for stage={stage!r}",
+                self.get_stage_tokens(case_id, stage), estimated_tokens,
+                caps.stage_caps_tokens.get(stage, caps.per_stage_tokens),
+            )
         if case_id:
-            case_usd = self.get_case_spend(case_id)
-            if _would_exceed(case_usd, estimated_cost_usd, caps.per_case_usd):
-                raise BudgetExceededError(
-                    f"Case USD budget exceeded for case_id={case_id!r}: {case_usd:.4f} >= {caps.per_case_usd:.4f}"
-                )
-            case_tok = self.get_case_tokens(case_id)
-            if _would_exceed_int(case_tok, estimated_tokens, caps.per_case_tokens):
-                raise BudgetExceededError(
-                    f"Case token budget exceeded for case_id={case_id!r}: {case_tok} >= {caps.per_case_tokens}"
-                )
-
-        daily_usd = self.get_daily_spend(now)
-        if _would_exceed(daily_usd, estimated_cost_usd, caps.daily_usd):
-            raise BudgetExceededError(
-                f"Daily USD budget exceeded: {daily_usd:.4f} >= {caps.daily_usd:.4f}"
+            _check_cap(
+                f"Case USD budget exceeded for case_id={case_id!r}",
+                self.get_case_spend(case_id), estimated_cost_usd, caps.per_case_usd,
             )
-        daily_tok = self.get_daily_tokens(now)
-        if _would_exceed_int(daily_tok, estimated_tokens, caps.daily_tokens):
-            raise BudgetExceededError(
-                f"Daily token budget exceeded: {daily_tok} >= {caps.daily_tokens}"
+            _check_cap(
+                f"Case token budget exceeded for case_id={case_id!r}",
+                self.get_case_tokens(case_id), estimated_tokens, caps.per_case_tokens,
             )
+        _check_cap("Daily USD budget exceeded", self.get_daily_spend(now), estimated_cost_usd, caps.daily_usd)
+        _check_cap("Daily token budget exceeded", self.get_daily_tokens(now), estimated_tokens, caps.daily_tokens)
 
     def record(
         self,
@@ -204,7 +183,6 @@ class CostTracker:
             reported_cost_usd=completion.usage.cost_usd,
             local=local,
         )
-        total_tokens = max(0, int(completion.usage.input_tokens)) + max(0, int(completion.usage.output_tokens))
 
         entry = CostEntry(
             entry_id=f"cost-{uuid.uuid4().hex[:12]}",
@@ -214,14 +192,19 @@ class CostTracker:
             provider=completion.provider,
             model=completion.model,
             family=completion.family,
-            input_tokens=int(completion.usage.input_tokens),
-            output_tokens=int(completion.usage.output_tokens),
+            input_tokens=max(0, int(completion.usage.input_tokens)),
+            output_tokens=max(0, int(completion.usage.output_tokens)),
             cached_tokens=int(completion.usage.cached_tokens),
             cost_usd=cost_usd,
             latency_ms=float(completion.usage.latency_ms),
             created_at=ts,
         )
 
+        if self.store is not None:
+            self.store.record_cost(entry)
+            return entry
+
+        total_tokens = entry.input_tokens + entry.output_tokens
         day_key = self._day_key(ts)
         self._daily_usd[day_key] += cost_usd
         self._daily_tokens[day_key] += total_tokens
@@ -231,6 +214,4 @@ class CostTracker:
             self._stage_usd[(case_id, effective_stage)] += cost_usd
             self._stage_tokens[(case_id, effective_stage)] += total_tokens
 
-        if self.store is not None and case_id:
-            self.store.record_cost(entry)
         return entry

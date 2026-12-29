@@ -45,8 +45,6 @@ def _parse_scalar(raw: str) -> Any:
         return False
     if low in ("null", "~"):
         return None
-    if val == "[]":
-        return []
     if val == "{}":
         return {}
     if val.startswith("[") and val.endswith("]"):
@@ -173,7 +171,10 @@ def parse_spec_text(text: str, *, filename: str = "", force_stdlib: bool = False
         loaded = json.loads(stripped)
         return loaded if isinstance(loaded, dict) else {}
     if _yaml is not None and not force_stdlib:
-        loaded = _yaml.safe_load(stripped)
+        try:
+            loaded = _yaml.safe_load(stripped)
+        except _yaml.YAMLError as exc:
+            raise ValueError("invalid YAML specification") from exc
         return loaded if isinstance(loaded, dict) else {}
     return _parse_simple_yaml(stripped)
 
@@ -448,9 +449,4 @@ class DirectVendorAdapter(PlatformAdapter):
             platform_id=self.platform_id,
             severity_taxonomy="direct_vendor",
             severity_levels=("low", "medium", "high", "critical"),
-            required_fields=("title", "asset", "severity", "summary", "impact", "reproduction_steps"),
-            optional_fields=("cwe", "cvss_vector", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
-            supports_cwe=True,
-            supports_cvss=True,
         )

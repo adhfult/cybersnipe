@@ -26,6 +26,7 @@ from bounty_hunter.core.models import (
     ScopeDiff,
     TaskRecord,
     TaskStatus,
+    utc_cost_time,
     utc_now,
 )
 
@@ -96,7 +97,6 @@ class Store:
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
-            self.conn.execute("PRAGMA busy_timeout=30000")
             inspect_schema(self.conn, allow_empty=True)
             from .recovery import on_hold
             if on_hold(self.conn):
@@ -638,7 +638,7 @@ class Store:
                 """,
                 (
                     entry.entry_id,
-                    entry.case_id,
+                    entry.case_id or None,
                     entry.task_id,
                     entry.role,
                     entry.provider,
@@ -649,7 +649,7 @@ class Store:
                     int(entry.cached_tokens),
                     float(entry.cost_usd),
                     float(entry.latency_ms),
-                    _iso(entry.created_at) or "",
+                    utc_cost_time(entry.created_at).isoformat(),
                 ),
             )
 
@@ -660,13 +660,19 @@ class Store:
         ).fetchone()
         return float(row[0] or 0.0)
 
-    def get_daily_spend(self, day_utc: Optional[datetime] = None) -> float:
-        prefix = (_iso(day_utc or utc_now()) or "")[:10]
-        row = self.conn.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0.0) FROM cost_ledger WHERE created_at LIKE ?",
-            (f"{prefix}%",),
+    def _daily_usage(self, day_utc: Optional[datetime]) -> sqlite3.Row:
+        day = utc_cost_time(day_utc or utc_now()).date()
+        return self.conn.execute(
+            """SELECT COALESCE(SUM(cost_usd), 0), COALESCE(SUM(input_tokens + output_tokens), 0)
+               FROM cost_ledger WHERE created_at GLOB ?""",
+            (day.isoformat() + "T*",),
         ).fetchone()
-        return float(row[0] or 0.0)
+
+    def get_daily_spend(self, day_utc: Optional[datetime] = None) -> float:
+        return float(self._daily_usage(day_utc)[0])
+
+    def get_daily_tokens(self, day_utc: Optional[datetime] = None) -> int:
+        return int(self._daily_usage(day_utc)[1])
 
     # --- Notifications Outbox ---
 

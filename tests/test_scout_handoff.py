@@ -7,14 +7,12 @@ but never silently.
 """
 import importlib.util
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / 'scripts' / 'scout_handoff.py'
-sys.path.insert(0, str(ROOT / 'scripts'))
 
 spec = importlib.util.spec_from_file_location('scout_handoff', SCRIPT)
 scout_handoff = importlib.util.module_from_spec(spec)

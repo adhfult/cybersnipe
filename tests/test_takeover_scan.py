@@ -55,4 +55,5 @@ class ScanTests(unittest.TestCase):
             result = ts.scan('acme.com')
         self.assertEqual(result['checked'], 2)
         self.assertEqual(len(result['candidates']), 1)
-        self.assertTrue(fake_time.sleep.called)
+        self.assertGreater(ts.THROTTLE_S, 0)
+        self.assertEqual(fake_time.sleep.call_args_list, [mock.call(ts.THROTTLE_S)] * 2)

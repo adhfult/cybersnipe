@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import tempfile
 import time
@@ -12,18 +13,12 @@ from pathlib import Path
 
 from bounty_hunter.core.models import (
     ApprovalRecord,
-    BudgetTier,
     CaseRecord,
     CostEntry,
-    FindingRecord,
-    Hypothesis,
-    PayabilityVerdict,
     ProgramDetail,
     ProgramSummary,
-    ReviewRecord,
     Role,
     ScopeAsset,
-    StrategyBranch,
     TaskRecord,
     TaskStatus,
 )
@@ -413,6 +408,59 @@ class OrchestratorAndNotificationsTests(unittest.TestCase):
                 scope_hash="sh-1",
             )
         )
+
+    def _queue_one(self):
+        self.store.upsert_case(CaseRecord(case_id="one", program_key="hackerone:acme",
+                               workspace_path=self.tmp.name, scope_hash="sh-1", status="active"))
+        self.fsm.create_task(task_id="one", case_id="one", role=Role.SCOUT, workspace_path=self.tmp.name)
+        self.fsm.transition("one", TaskStatus.QUEUED)
+
+    def test_runner_required_and_worker_errors_propagate(self):
+        self._queue_one()
+        for continuous in (False, True):
+            orch = Orchestrator(self.store, self.fsm)
+            with self.subTest(continuous=continuous), self.assertRaises(ExceptionGroup) as caught:
+                job = orch.run_forever() if continuous else orch.run_until_empty()
+                asyncio.run(asyncio.wait_for(job, timeout=2))
+            self.assertIn("requires a task runner", str(caught.exception.exceptions[0]))
+            self.assertEqual(self.store.get_task("one").status, TaskStatus.QUEUED)
+
+    def test_transition_failure_reaches_drain_caller(self):
+        from unittest.mock import patch
+
+        self._queue_one()
+        transition = self.fsm.transition
+        def fail_on_ready(task_id, target, **kwargs):
+            if target == TaskStatus.READY:
+                raise RuntimeError("ready write failed")
+            return transition(task_id, target, **kwargs)
+
+        async def runner(task):
+            self.fail("a failed readiness transition must stop execution")
+
+        with patch.object(self.fsm, "transition", side_effect=fail_on_ready), self.assertRaises(ExceptionGroup) as caught:
+            asyncio.run(Orchestrator(self.store, self.fsm, runner=runner).run_until_empty())
+        self.assertEqual(str(caught.exception.exceptions[0]), "ready write failed")
+        self.assertEqual(self.store.get_task("one").status, TaskStatus.PROVISIONING)
+
+    def test_running_pid_is_cleared_on_completion(self):
+        self._queue_one()
+        seen = []
+        async def finish(task):
+            seen.append(self.store.get_task(task.task_id).worker_pid)
+            return TaskStatus.DONE
+
+        asyncio.run(Orchestrator(self.store, self.fsm, runner=finish).run_until_empty())
+        self.assertEqual(seen, [os.getpid()])
+        self.assertIsNone(self.store.get_task("one").worker_pid)
+
+    def test_scope_barrier_respects_shorter_policy(self):
+        self._queue_one()
+        later = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.fsm.pre_dispatch_barrier("one", now=later)
+        strict = StateMachine(self.store, scope_age=timedelta(hours=1))
+        with self.assertRaisesRegex(InvalidTransitionError, "stale"):
+            strict.pre_dispatch_barrier("one", now=later)
 
     def test_zero_idle_dispatch_under_100ms_on_no_finding(self):
         ws = str(Path(self.tmp.name) / "ws")

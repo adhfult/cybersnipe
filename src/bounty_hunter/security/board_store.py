@@ -338,12 +338,7 @@ def dedicated_db_path(board: str = DEDICATED_BOARD) -> Path:
     slug = _normalize_board_slug(board)
     if slug != DEDICATED_BOARD:
         raise ValueError(f"dedicated board must be {DEDICATED_BOARD!r}, not {board!r}")
-    saved = os.environ.pop("HERMES_KANBAN_DB", None)
-    try:
-        return kanban_db_path(board=slug).expanduser().resolve()
-    finally:
-        if saved is not None:
-            os.environ["HERMES_KANBAN_DB"] = saved
+    return (board_dir(slug) / "kanban.db").resolve()
 
 
 def check_bound(conn: sqlite3.Connection, board: str = DEDICATED_BOARD) -> Path:
@@ -432,9 +427,9 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
     """Add a parent->child dependency edge, refusing cycles and gating ready children."""
     if parent_id == child_id:
         raise ValueError("cannot link a task to itself")
-    if _reachable(conn, child_id, parent_id):
-        raise ValueError(f"linking {parent_id} -> {child_id} would create a dependency cycle")
     with write_txn(conn):
+        if _reachable(conn, child_id, parent_id):
+            raise ValueError(f"linking {parent_id} -> {child_id} would create a dependency cycle")
         conn.execute(
             "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
             (parent_id, child_id),

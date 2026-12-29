@@ -15,9 +15,10 @@ from bounty_hunter.core.models import (
     TaskStatus,
     utc_now,
 )
+from bounty_hunter.core.policy import CEILING
 from bounty_hunter.core.store import Store, _iso
 
-MAX_SCOPE_AGE = timedelta(hours=24)
+MAX_SCOPE_AGE = CEILING
 
 ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     TaskStatus.PENDING: frozenset({TaskStatus.QUEUED, TaskStatus.BLOCKED, TaskStatus.ARCHIVED}),
@@ -82,7 +83,10 @@ def _default_pid_alive(pid: int) -> bool:
 class StateMachine:
     """Atomic state machine backed by ``Store``."""
 
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, *, scope_age: timedelta = CEILING) -> None:
+        if not timedelta(0) < scope_age <= CEILING:
+            raise ValueError("invalid scope freshness limit")
+        self.scope_age = scope_age
         self.store = store
 
     def create_task(
@@ -150,7 +154,6 @@ class StateMachine:
     def validate_lineage(self, case_id: str) -> dict[Role, TaskRecord]:
         """Verify strict ``scout -> researcher -> reviewer -> submitter`` edges for *case_id*."""
         tasks = self.store.list_tasks(case_id=case_id)
-        by_id = {t.task_id: t for t in tasks}
         by_role: dict[Role, TaskRecord] = {}
         for t in tasks:
             if t.role in LINEAGE_PARENTS:
@@ -181,8 +184,6 @@ class StateMachine:
                 for e_parent, e_child in edges:
                     if e_child == scout_id:
                         raise LineageError(f"case {case_id} scout has unexpected parent {e_parent}")
-                if scout_id not in by_id:
-                    raise LineageError(f"case {case_id} scout missing")
         return by_role
 
     def pre_dispatch_barrier(self, task_id: str, *, now: Optional[datetime] = None) -> TaskRecord:
@@ -224,7 +225,7 @@ class StateMachine:
         if verified_dt.tzinfo is None:
             raise InvalidTransitionError(f"program {case.program_key!r} verified_at must carry a timezone")
         age = (now or utc_now()) - verified_dt
-        if age < timedelta(0) or age > MAX_SCOPE_AGE:
+        if age < timedelta(0) or age > self.scope_age:
             raise InvalidTransitionError(f"program {case.program_key!r} scope verification is stale ({age})")
 
         expected_parent_role = LINEAGE_PARENTS.get(task.role)
@@ -277,7 +278,7 @@ class StateMachine:
 
             stamp = _iso(now or utc_now())
             new_pid = worker_pid if target == TaskStatus.RUNNING else (None if target in (
-                TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.BLOCKED, TaskStatus.ARCHIVED, TaskStatus.NEEDS_PIVOT
+                TaskStatus.DONE, TaskStatus.TRIAGE, TaskStatus.FAILED, TaskStatus.BLOCKED, TaskStatus.ARCHIVED, TaskStatus.NEEDS_PIVOT
             ) else task.worker_pid)
             attempt = task.attempt + 1 if target == TaskStatus.RUNNING else task.attempt
 

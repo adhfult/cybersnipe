@@ -10,7 +10,6 @@ against a target asset, so it is exempt from the pin restriction -- GET only, wi
 query-inertness checks still applied. These tests pin both halves: search opens, and the
 restriction still bites everywhere it should.
 """
-import json
 import sys
 import unittest
 from datetime import datetime, timezone

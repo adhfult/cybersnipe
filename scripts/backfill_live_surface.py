@@ -10,10 +10,8 @@ Nothing is contacted except hackerone.com program pages, which the scout proxy a
 """
 import argparse
 import json
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import program_discovery as pd
 
 CACHE = Path('state/program_cache.json')

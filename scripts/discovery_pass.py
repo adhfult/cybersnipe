@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """One discovery pass: refresh the paying-source list weekly, sweep repos for fail-open shapes daily.
 
-The two discovery tools were manual, which meant "the pipeline now targets payable assets" was only
-true when someone remembered to run them. This is the cron entry point: idempotent, bounded, and it
-prints only what changed.
 
     python3 scripts/discovery_pass.py            # cron: weekly refresh, daily sweep
     python3 scripts/discovery_pass.py --refresh  # force a full HackerOne sweep now
@@ -44,8 +41,11 @@ def main(argv=None) -> int:
     ap.add_argument('--floor', type=int, default=promote_hits.FLOOR)
     ap.add_argument('--cap', type=int, default=promote_hits.CAP)
     ap.add_argument('--no-promote', action='store_true')
-    ap.add_argument('--dry-run', action='store_true', help='show promotions without creating cards')
+    ap.add_argument('--dry-run', action='store_true', help='show the plan without reads, sweeps or writes')
     args = ap.parse_args(argv)
+    if args.dry_run:
+        print(f'DRY RUN: repo limit={args.repos}, promotion enabled={not args.no_promote}. No work performed.')
+        return 0
 
     data = None if args.refresh else source_programs.cached()
     if data is None:
@@ -67,7 +67,7 @@ def main(argv=None) -> int:
         print('no repos to scan')
         return 0
     payload = class_sweep.sweep(repos, limit=args.repos, max_mb=args.max_mb,
-                                advance=not args.dry_run)
+                                advance=True)
     total = sum(r['hits'] for r in payload['results'])
     print(f'class sweep: {payload["scanned"]} repo(s), {total} candidate hit(s)')
     for result in payload['results']:
@@ -82,7 +82,7 @@ def main(argv=None) -> int:
 
     if args.no_promote:
         return 0
-    made = promote_hits.run(floor=args.floor, cap=args.cap, dry_run=args.dry_run)
+    made = promote_hits.run(floor=args.floor, cap=args.cap, dry_run=False)
     if made:
         for item in made:
             print(f'  CARD {item["card"].get("id")} for {item["program"]}: {item["card"].get("title")}')

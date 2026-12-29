@@ -292,7 +292,5 @@ class BugcrowdAdapter(PlatformAdapter):
             severity_levels=("P1", "P2", "P3", "P4", "P5"),
             required_fields=("title", "asset", "severity", "vrt_category", "summary", "impact", "reproduction_steps"),
             optional_fields=("cvss_vector", "patch_attached", "evidence"),
-            supports_patch_attachment=True,
             supports_cwe=False,
-            supports_cvss=True,
         )

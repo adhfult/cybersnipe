@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 import shutil
 import subprocess
@@ -25,12 +24,9 @@ from bounty_hunter.sandboxes.base import (
 DEFAULT_PROFILES_YAML = Path(__file__).resolve().parents[3] / "config" / "sandboxes.example.yaml"
 
 _ARCH_ALIASES = {
-    "x86_64": "x86_64",
     "amd64": "x86_64",
     "aarch64": "arm64",
-    "arm64": "arm64",
     "armv7l": "armv7",
-    "riscv64": "riscv64",
 }
 
 _IMMUTABLE_ENV_KEYS = frozenset(
@@ -281,7 +277,11 @@ def wrap_resource_limits(
                 f"TasksMax={max(16, int(limits.pids_limit))}",
             ]
             if limits.cpu_seconds is not None and limits.cpu_seconds > 0:
-                prefix += ["-p", f"CPUQuota={int(limits.cpu_seconds)}s"]
+                # CPUQuota is a rate. A CPU-time limit in seconds needs RLIMIT_CPU.
+                limiter = which("prlimit") if limits.use_prlimit else None
+                if not limiter:
+                    raise bwrap.SandboxPolicyError("CPU seconds require prlimit")
+                argv = [limiter, f"--cpu={int(limits.cpu_seconds)}", "--", *argv]
             return prefix + ["--"] + list(argv)
 
     if limits.use_prlimit:
@@ -292,6 +292,8 @@ def wrap_resource_limits(
                 prefix.append(f"--cpu={int(limits.cpu_seconds)}")
             return prefix + ["--"] + list(argv)
 
+    if limits.cpu_seconds is not None and limits.cpu_seconds > 0:
+        raise bwrap.SandboxPolicyError("CPU seconds require prlimit")
     return list(argv)
 
 
@@ -504,8 +506,6 @@ class ProfiledBubblewrapSandbox(ExecutionSandbox):
         state_root = spec.state_root if spec.state_root is not None else bwrap.default_state_root()
 
         effective_ws = spec.workspace
-        if workspace_mode == "ro_case" and effective_ws is None:
-            effective_ws = None  # ephemeral dummy dir unused since rewritten to --dir /workspace
 
         default_cwd = (
             f"{bwrap.SANDBOX_WORKSPACE}/review"

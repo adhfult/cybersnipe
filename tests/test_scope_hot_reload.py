@@ -9,10 +9,10 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 import scope_proxy
@@ -36,6 +36,12 @@ def build(tmp, program, repo):
     p = Path(tmp) / 'scope.json'
     p.write_text(json.dumps(scope_for(program, repo)), encoding='utf-8')
     return p
+
+
+def mark_changed(path, proxy):
+    # Account for filesystems with coarse timestamp resolution.
+    stamp = proxy._watch_stamp + 2_000_000_000
+    os.utime(path, ns=(stamp, stamp))
 
 
 def make_proxy(path):
@@ -68,7 +74,7 @@ class HotReloadTests(unittest.TestCase):
 
             # Publish a different program's scope, as `publish_researcher_scope` does.
             build(tmp, 'beta', 'beta/app')
-            os.utime(path, None)
+            mark_changed(path, proxy)
 
             self.assertTrue(allowed(proxy, pin('beta/app')))
             self.assertFalse(allowed(proxy, pin('alpha/app')))
@@ -78,7 +84,8 @@ class HotReloadTests(unittest.TestCase):
             path = build(tmp, 'alpha', 'alpha/app')
             proxy = make_proxy(path)
             stamp = proxy._watch_stamp
-            allowed(proxy, pin('alpha/app'))
+            with mock.patch.object(Path, 'read_text', side_effect=AssertionError('unchanged file reread')):
+                self.assertTrue(allowed(proxy, pin('alpha/app')))
             self.assertEqual(proxy._watch_stamp, stamp)
 
     def test_invalid_scope_keeps_the_previous_one(self):
@@ -89,7 +96,7 @@ class HotReloadTests(unittest.TestCase):
             self.assertTrue(allowed(proxy, pin('alpha/app')))
 
             path.write_text('{ not valid json', encoding='utf-8')
-            os.utime(path, None)
+            mark_changed(path, proxy)
 
             # Still the old scope, and still working.
             self.assertTrue(allowed(proxy, pin('alpha/app')))
@@ -102,7 +109,7 @@ class HotReloadTests(unittest.TestCase):
             broken = scope_for('beta', 'beta/app')
             broken.pop('notes')
             path.write_text(json.dumps(broken), encoding='utf-8')
-            os.utime(path, None)
+            mark_changed(path, proxy)
             self.assertTrue(allowed(proxy, pin('alpha/app')))
             self.assertFalse(allowed(proxy, pin('beta/app')))
 
@@ -133,8 +140,8 @@ class HotReloadTests(unittest.TestCase):
                 directory_hosts=scope_proxy._directory_hosts(scope, None),
                 directory_paths=['/'], watch=path)
             build(tmp, 'beta', 'beta/app')
-            os.utime(path, None)
-            allowed(proxy, pin('beta/app'))
+            mark_changed(path, proxy)
+            self.assertTrue(allowed(proxy, pin('beta/app')))
             self.assertIn('reload', audit.getvalue())
 
 

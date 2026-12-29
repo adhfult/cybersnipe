@@ -190,8 +190,6 @@ class GeminiProvider(LLMProvider):
             finish_reason = "tool_calls"
         elif raw_finish == "MAX_TOKENS":
             finish_reason = "length"
-        elif raw_finish == "STOP":
-            finish_reason = "stop"
         else:
             finish_reason = raw_finish.lower()
 
@@ -200,7 +198,6 @@ class GeminiProvider(LLMProvider):
             input_tokens=int(meta.get("promptTokenCount") or 0),
             output_tokens=int(meta.get("candidatesTokenCount") or 0),
             cached_tokens=int(meta.get("cachedContentTokenCount") or 0),
-            cost_usd=0.0,
             latency_ms=latency_ms,
         )
         return Completion(

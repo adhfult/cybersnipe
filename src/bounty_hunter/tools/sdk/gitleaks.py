@@ -6,7 +6,6 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Optional
 
 from bounty_hunter.tools.sdk.base import (
     BaseToolSDK,
@@ -33,7 +32,6 @@ class SecretScanSDK(BaseToolSDK):
 
     tool_name = "secret-scan"
     binary_names = ("gitleaks", "trufflehog")
-    expected_version_substring = ""
 
     def scan(
         self,

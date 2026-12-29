@@ -22,7 +22,6 @@ from bounty_hunter.core.watchdog import Watchdog
 from bounty_hunter.harnesses.base import sanitize_http_headers
 from bounty_hunter.sandboxes.base import ExecutionSandbox
 from bounty_hunter.sandboxes.bwrap import PROXY_SOCKET_ENV, SANDBOX_HELPERS, SandboxPolicyError
-from bounty_hunter.sandboxes.workspace import WorkspaceManager
 from bounty_hunter.security import contracts, fix_guard, scope_guard
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -101,13 +100,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "submit_gate_check",
-        "description": "Run read-only fail-closed submission gate verification (never submits).",
+        "description": "Check pipeline readiness only. Does not verify owner approval or submit.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "finding_id": {"type": "string", "minLength": 1},
-                "author": {"type": "string"},
-                "approval_file": {"type": "string"},
             },
             "required": ["finding_id"],
             "additionalProperties": False,
@@ -433,6 +430,8 @@ class MCPServer:
         return self._tool_ok({"verified": True, "finding_id": fix["finding_id"], "pinned_ref": fix["pinned_ref"]})
 
     def _handle_submit_gate_check(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        if set(args) - {"finding_id"}:
+            return self._tool_err("submit_gate_check only accepts finding_id")
         fid = args.get("finding_id")
         if not isinstance(fid, str) or not fid.strip() or "/" in fid or "\\" in fid or ".." in fid:
             return self._tool_err(f"invalid finding_id: {fid!r}")

@@ -19,7 +19,7 @@ Every PoC artifact (screenshot, HAR, raw HTTP request, terminal transcript) pote
 | Category | Examples | Treatment |
 |---|---|---|
 | **Your-account secrets** | Session cookies, OAuth tokens, refresh tokens, API keys | Always redact. Even in private bug-bounty platform attachments. Your account, your session — protect it. |
-| **Other users' PII** | Real names, emails, phone numbers, addresses, profile photos, account IDs | Redact unless explicitly demonstrating cross-account impact. Even then, mask faces and minimize the data you display. |
+| **Other users' PII** | Real names, emails, phone numbers, addresses, profile photos, account IDs | Redact in all copies. Use synthetic records for demonstrations. |
 | **Triager-useful metadata** | Trace IDs (`x-datadog-trace-id`), request IDs, server timestamps, your test account UID/email, GraphQL operation names, response shapes | **Leave visible** — these help the triager correlate to logs and reproduce. |
 | **Test-account passwords (limited use)** | Throwaway passwords on a test account (e.g., `Testing@5678`) | Acceptable in screenshots if you rotate immediately after submission so the value shown is dead. Don't leave real-use passwords in evidence. |
 
@@ -84,7 +84,7 @@ After capturing:
 
 ## 3. PII Black-Bar Protocol
 
-When a PoC necessarily exposes another user's data (e.g., demonstrating IDOR by showing the victim's email in an attacker-session response), redact the actual PII even in private attachments.
+Stop collection at the first sign of third-party data. Redact all copies, including private attachments.
 
 ### 3.1 What to mask (other-user data)
 
@@ -126,10 +126,10 @@ Reference the redaction explicitly:
 ```markdown
 ## Proof of Concept
 
-The screenshot below demonstrates the IDOR. The attacker session (uid 12345678) successfully retrieves the victim's profile data (uid 99887766). **Real PII fields in the response are masked with black rectangles to limit unauthorized exposure of victim data, per responsible-disclosure hygiene.** The unredacted response is available privately on request.
+The screenshot uses two authorized test accounts and contains only synthetic data.
 ```
 
-This signals the triager that you're disciplined and gives them a clear path to the unredacted version if they need it for verification.
+Supply a sanitized fixture if a reviewer needs to verify the result.
 
 ---
 
@@ -266,9 +266,6 @@ fetch('/api/endpoint', { /* ... */ })
   })
 ```
 
-### 6.4 Allow-pasting reminder
-
-Chrome blocks paste into DevTools Console as anti-self-XSS protection. Type `allow pasting` (literal phrase) once at the start of each session. Do this BEFORE you take any "running PoC" screenshot — otherwise the warning text appears in the screenshot.
 
 ---
 
@@ -328,9 +325,9 @@ After clicking Submit on the bug-bounty platform:
 3. Change the password to a fresh value not used elsewhere (any password shown in your screenshots is now dead)
 ```
 
-### 8.2 Save the unredacted artifacts privately
+### 8.2 Keep only sanitized evidence
 
-Keep your unredacted HARs / screenshots in a local folder accessible only to you. The triager may ask for the unredacted version during verification. **Never share unredacted artifacts via email — use the platform's private attachment system on the existing submission thread.**
+Never share originals containing sensitive data, including via private attachments.
 
 ### 8.3 Don't post about the finding publicly
 

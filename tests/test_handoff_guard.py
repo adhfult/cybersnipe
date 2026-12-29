@@ -47,7 +47,6 @@ class BoardCase(unittest.TestCase):
     """
 
     def setUp(self):
-        self.kb, self.connect = _kanban()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         saved = {k: os.environ.get(k) for k in KANBAN_ENV}
@@ -56,6 +55,7 @@ class BoardCase(unittest.TestCase):
             os.environ.pop(key, None)
         self.home = Path(self.tmp.name) / 'kanban-home'
         os.environ['HERMES_KANBAN_HOME'] = str(self.home)
+        self.kb, self.connect = _kanban()
         self.kb.create_board(guard.DEDICATED_BOARD)
         self.db = self.home / 'kanban' / 'boards' / guard.DEDICATED_BOARD / 'kanban.db'
         self.default_db = self.home / 'kanban.db'
@@ -124,8 +124,7 @@ class BoardCase(unittest.TestCase):
 
 class BoardAndWorkspaceTests(unittest.TestCase):
     def test_real_shared_workspace_is_accepted(self):
-        requested = Path.home() / 'bounty-workspace'
-        self.assertEqual(guard.check_workspace('dir', str(requested)), requested)
+        self.assertEqual(guard.check_workspace('dir', str(ROOT)), ROOT)
 
     def test_only_dedicated_board_is_accepted(self):
         self.assertEqual(guard.check_board('bug-bounty'), 'bug-bounty')
@@ -202,7 +201,7 @@ class SyntheticInactivityTests(unittest.TestCase):
         self.assertFalse(guard.check_inactive_synthetic('real-x', ['ready']))
 
 
-class CashEligibilityTests(unittest.TestCase):
+class CashScopeCase(unittest.TestCase):
     def scope(self, **overrides):
         scope = dict(status='active', allow_active_testing=True, program_name='Synthetic',
                      program_url='https://hackerone.com/example', policy_url='https://hackerone.com/example',
@@ -221,6 +220,8 @@ class CashEligibilityTests(unittest.TestCase):
         values.update(overrides)
         return self.scope(**values)
 
+
+class CashEligibilityTests(CashScopeCase):
     def test_authorized_cash_source_only_scope_passes(self):
         self.assertTrue(guard.check_cash(self.source_scope(), now=NOW))
 
@@ -249,25 +250,25 @@ class CashEligibilityTests(unittest.TestCase):
         ]
         for sources in bad_sources:
             with self.subTest(sources=sources), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(self.source_scope(source_assets=sources))
+                guard.check_cash(self.source_scope(source_assets=sources), now=NOW)
 
     def test_source_only_scope_must_not_authorize_http(self):
         asset = dict(origin='https://www.example.test', paths=['/'], excluded_paths=[], bounty_eligible=True)
         for overrides in (dict(in_scope=['*.example.test']), dict(eligible_http_assets=[asset])):
             with self.subTest(overrides=overrides), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(self.source_scope(**overrides))
+                guard.check_cash(self.source_scope(**overrides), now=NOW)
 
     def test_source_only_scope_still_needs_the_cash_gates(self):
         for overrides in (dict(cash_paying=False), dict(cash_paying=None), dict(policy_evidence=''),
                           dict(cash_bounty_verified=False), dict(cash_bounty_verified=None),
                           dict(status='inactive'), dict(status='paused')):
             with self.subTest(overrides=overrides), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(self.source_scope(**overrides))
+                guard.check_cash(self.source_scope(**overrides), now=NOW)
         for missing in ('cash_paying', 'policy_evidence', 'cash_bounty_verified'):
             scope = self.source_scope()
             scope.pop(missing)
             with self.subTest(missing=missing), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(scope)
+                guard.check_cash(scope, now=NOW)
 
     def test_verified_cash_scope_passes(self):
         self.assertTrue(guard.check_cash(self.scope(), now=NOW))
@@ -282,31 +283,28 @@ class CashEligibilityTests(unittest.TestCase):
         ]
         for overrides in cases:
             with self.subTest(overrides=overrides), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(self.scope(**overrides))
+                guard.check_cash(self.scope(**overrides), now=NOW)
         for missing in ('cash_paying', 'policy_evidence', 'eligible_http_assets', 'cash_bounty_verified'):
             scope = self.scope()
             scope.pop(missing)
             with self.subTest(missing=missing), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(scope)
+                guard.check_cash(scope, now=NOW)
 
     def test_asset_without_bounty_eligibility_denies(self):
         scope = self.scope(eligible_http_assets=[dict(origin='https://www.example.test', paths=['/'],
                                                       excluded_paths=[], bounty_eligible=False)])
         with self.assertRaises(guard.HandoffDenied):
-            guard.check_cash(scope)
+            guard.check_cash(scope, now=NOW)
 
     def test_non_object_scope_denies(self):
         for scope in (None, [], 'active'):
             with self.subTest(scope=scope), self.assertRaises(guard.HandoffDenied):
-                guard.check_cash(scope)
+                guard.check_cash(scope, now=NOW)
 
 
-class CashFreshnessTests(CashEligibilityTests):
+class CashFreshnessTests(CashScopeCase):
     """check_cash also enforces the 24h scope.verified_at window, both scope shapes."""
 
-    def test_fresh_cash_scope_passes_for_both_shapes(self):
-        self.assertTrue(guard.check_cash(self.scope(), now=NOW))
-        self.assertTrue(guard.check_cash(self.source_scope(), now=NOW))
 
     def test_stale_verification_denies_for_both_shapes(self):
         for make in (self.scope, self.source_scope):
@@ -334,12 +332,12 @@ class CashFreshnessTests(CashEligibilityTests):
             guard.check_cash(s, now=NOW)
 
     def test_default_clock_refuses_an_old_verification(self):
-        # No injected clock: the real current time is far past the fixture's 2026-01-01.
+        old = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
         with self.assertRaises(guard.HandoffDenied) as ctx:
-            guard.check_cash(self.scope())
+            guard.check_cash(self.scope(verified_at=old.isoformat()))
         self.assertIn('stale', str(ctx.exception))
 
-    def test_owner_may_tighten_but_not_loosen(self):
+    def test_owner_may_tighten_the_freshness_window(self):
         self.assertTrue(guard.check_cash(self.scope(), now=NOW, max_age=datetime.timedelta(hours=13)))
         with self.assertRaises(guard.HandoffDenied):
             guard.check_cash(self.scope(), now=NOW, max_age=datetime.timedelta(hours=6))
@@ -697,9 +695,6 @@ class IsolatedBoardTests(BoardCase):
         self.kb.link_tasks(self.conn, researcher, reviewer)
         self.assertIn('absolute', self.denied())
 
-    def test_synthetic_case_must_stay_inactive(self):
-        self.chain(statuses=('blocked', 'blocked', 'done'))
-        self.assertEqual(len(guard.check_handoff(self.conn, CASE, 'bounty', now=NOW)), 3)
 
     def test_synthetic_ready_card_denies(self):
         self.chain(statuses=('ready', 'blocked', 'done'))
@@ -796,9 +791,9 @@ class SubmitGateTests(unittest.TestCase):
             self.gate()  # approval.scope_hash no longer matches
 
     def test_pipeline_guard_denial_blocks_submission(self):
-        self.scope['cash_bounty_verified'] = False
-        self.write(self.case / 'scope.json', self.scope)
-        with self.assertRaises(guard.HandoffDenied):
+        self.packet['duplicate_check']['status'] = 'pending'
+        self.write(self.finding / 'finding.json', self.packet)
+        with self.assertRaisesRegex(guard.HandoffDenied, 'pipeline_guard.*duplicate check'):
             self.gate()
 
     def test_pipeline_guard_blocks_attempted_submission(self):

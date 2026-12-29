@@ -4,7 +4,6 @@ Cards used to be created `ready` and then never executed: `kanban.dispatch_in_ga
 so nothing promoted them to `running` and an unattended hourly tick piled up work that only ran
 when a human typed `kanban dispatch`. The tick now dispatches at the end.
 """
-import json
 import subprocess
 import sys
 import unittest
@@ -18,7 +17,7 @@ import bounty_scout_tick as tick
 def completed(payload, returncode=0, stderr=''):
     return subprocess.CompletedProcess(
         args=['hermes'], returncode=returncode,
-        stdout=json.dumps(payload) if not isinstance(payload, str) else payload,
+        stdout=payload,
         stderr=stderr)
 
 
@@ -30,15 +29,15 @@ class SpawnReadyCardsTests(unittest.TestCase):
         self.assertEqual(tick.spawn_ready_cards(runner=runner), ['t_a', 't_b'])
 
     def test_nothing_ready_is_not_an_error(self):
-        runner = mock.Mock(return_value=completed({'spawned': []}))
+        runner = mock.Mock(return_value=completed(''))
         self.assertEqual(tick.spawn_ready_cards(runner=runner), [])
 
     def test_nonzero_exit_returns_empty_and_does_not_raise(self):
-        runner = mock.Mock(return_value=completed('', returncode=2, stderr='boom'))
+        runner = mock.Mock(return_value=completed('dispatched t_bad\n', returncode=2, stderr='boom'))
         self.assertEqual(tick.spawn_ready_cards(runner=runner), [])
 
     def test_unparseable_output_returns_empty(self):
-        runner = mock.Mock(return_value=completed('not json'))
+        runner = mock.Mock(return_value=completed('unexpected line'))
         self.assertEqual(tick.spawn_ready_cards(runner=runner), [])
 
     def test_missing_binary_does_not_raise(self):
@@ -51,7 +50,7 @@ class SpawnReadyCardsTests(unittest.TestCase):
 
     def test_dispatch_is_bounded(self):
         # A 3.7 GB box must not start an unbounded number of profiles per tick.
-        runner = mock.Mock(return_value=completed({'spawned': []}))
+        runner = mock.Mock(return_value=completed(''))
         tick.spawn_ready_cards(runner=runner, limit=2)
         argv = runner.call_args[0][0]
         self.assertIn('--max', argv)

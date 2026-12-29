@@ -59,17 +59,18 @@ class _StaticProvider(LLMProvider):
         )
         self._text = text
 
-    async def complete(self, messages, *, model: str, tools=(), temperature: float = 0.1, max_tokens=None, response_format=None):
+    async def complete(self, messages, tools=(), *, model: str = "", temperature: float = 0.1,
+                       max_tokens=None, response_format=None, extra_headers=None, metadata=None):
         return Completion(
             content=self._text,
             model=model,
-            provider=self.name,
+            provider=self.provider_name,
             family=self.family,
             usage=UsageCost(input_tokens=10, output_tokens=5, cost_usd=0.0),
         )
 
-    async def health_check(self) -> tuple[bool, str]:
-        return True, "ok"
+    async def health_check(self) -> bool:
+        return True
 
 
 class PreDeployHardeningTests(unittest.TestCase):
@@ -150,7 +151,7 @@ class PreDeployHardeningTests(unittest.TestCase):
             self.assertIn("workspace_override", kinds)
             self.assertEqual(kinds[-1], "inline")
             # Base contract appears BEFORE advisory overlay banner
-            self.assertLess(composed.text.find("Researcher"), composed.text.find("Operator Optimization Overlays"))
+            self.assertLess(composed.text.index("Researcher"), composed.text.index("Operator Optimization Overlays"))
             self.assertIn("Workspace DeepSeek tip", composed.text)
             self.assertIn("Model tip: verify every line number", composed.text)
             self.assertIn("Job tip: focus on pickle", composed.text)

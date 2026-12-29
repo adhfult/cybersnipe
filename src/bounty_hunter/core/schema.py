@@ -15,7 +15,7 @@ TERMINAL_SQL = """CREATE TRIGGER approval_terminal BEFORE UPDATE ON approvals
 MATERIAL_SQL = """CREATE TRIGGER approval_material BEFORE UPDATE OF material_hash ON approvals
         BEGIN SELECT RAISE(ABORT, 'immutable approval material'); END"""
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TABLES = {"programs", "scope_assets", "scope_diffs", "cases", "tasks", "task_edges",
           "task_events", "checklists", "approvals", "cost_ledger", "notifications_outbox"}
 
@@ -47,6 +47,13 @@ def inspect_schema(conn: sqlite3.Connection, *, allow_empty: bool = False) -> in
         _check_trigger(conn, "approval_material", MATERIAL_SQL)
         if "material_hash" not in columns:
             raise StoreBindingError("missing material binding")
+    if version >= 4:
+        columns = {r[1]: r[3] for r in conn.execute("PRAGMA table_info(cost_ledger)")}
+        if columns.get("case_id") != 0 or not any(
+            tuple(fk[2:5]) == ("cases", "case_id", "case_id")
+            for fk in conn.execute("PRAGMA foreign_key_list(cost_ledger)")
+        ):
+            raise StoreBindingError("invalid cost ledger binding")
     return version
 
 

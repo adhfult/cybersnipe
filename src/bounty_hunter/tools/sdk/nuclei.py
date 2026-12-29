@@ -98,7 +98,6 @@ class NucleiSDK(BaseToolSDK):
 
     tool_name = "nuclei"
     binary_names = ("nuclei",)
-    expected_version_substring = ""
 
     def scan(
         self,

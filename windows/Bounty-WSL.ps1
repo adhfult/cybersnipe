@@ -30,7 +30,17 @@ $distroArgs = @()
 if ($Distro) { $distroArgs = @("-d", $Distro) }
 
 function Invoke-Wsl([string]$Cmd) {
-    & wsl.exe @distroArgs -- bash -lc "export PATH=`"`$HOME/.local/bin:`$PATH`"; $Cmd"
+    $setup = @'
+set -e
+export PATH="$HOME/.local/bin:$PATH"
+workspace=$1
+if [[ $workspace == '~/'* ]]; then workspace="$HOME/${workspace:2}"; fi
+'@
+    $script = ($setup + "`n" + $Cmd) -replace "`r", ""
+    if ($PSVersionTable.PSVersion -lt [version]'7.3' -or $PSNativeCommandArgumentPassing -eq 'Legacy') {
+        $script = $script.Replace('"', '\"')
+    }
+    & wsl.exe @distroArgs --exec bash -lc $script -- $Workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
@@ -58,17 +68,19 @@ hermes gateway status
 "@
     }
     "Stop" {
-        Invoke-Wsl @"
-hermes gateway stop || true
-systemctl --user stop hermes-scope-proxy.service hermes-researcher-proxy.service opencode-go-shim.service || true
-"@
+        Invoke-Wsl @'
+status=0
+hermes gateway stop || status=$?
+systemctl --user stop hermes-scope-proxy.service hermes-researcher-proxy.service opencode-go-shim.service || status=$?
+exit "$status"
+'@
     }
     "Sync" {
-        Invoke-Wsl "cd $Workspace && ./sync_profiles.sh"
+        Invoke-Wsl 'cd -- "$workspace" && BOUNTY_WORKSPACE="$PWD" ./sync_profiles.sh'
     }
     "Test" {
         Invoke-Wsl @"
-cd $Workspace
+cd -- "`$workspace"
 PY=`$(find "`${HERMES_ROOT:-`$HOME/.hermes}/installs" -maxdepth 4 -path '*/venv/bin/python3' 2>/dev/null | head -n 1 || true)
 PY=`${PY:-python3}
 echo "Using Python: `$PY"

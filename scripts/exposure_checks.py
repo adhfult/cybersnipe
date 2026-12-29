@@ -14,8 +14,6 @@ redirect needs a client_id that a real user would have.
 from __future__ import annotations
 
 import argparse
-import json
-import re
 import sys
 import time
 import urllib.error
@@ -86,8 +84,6 @@ def oauth_check(base: str) -> dict | None:
             return {'kind': 'oauth-redirect-uri', 'url': f'{base}{path}', 'status': status,
                     'location': location,
                     'note': 'authorize endpoint bounced to a foreign redirect_uri without a real client'}
-        if re.search(r'redirect_uri', body, re.I) and status >= 400:
-            continue   # validated and rejected: the healthy answer
     return None
 
 

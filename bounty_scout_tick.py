@@ -8,7 +8,6 @@ be picked up by the dispatcher and act.
 Durability rules:
   * one card per UTC hour through a Hermes idempotency key;
   * an exclusive lock stops overlapping ticks;
-  * stdout stays empty; problems go to stderr with a nonzero exit.
 """
 try:
     import fcntl
@@ -679,7 +678,6 @@ def settled_programs(workspace=WORKSPACE):
         if not ledger.is_file():
             continue
         try:
-            import lead_carry
             parsed = lead_carry.parse_ledger(ledger)
         except Exception:  # noqa: BLE001
             continue
@@ -990,8 +988,6 @@ def app_logic_verdicts(handles, workspace=WORKSPACE, ttl=APP_LOGIC_CACHE_TTL_S, 
     tick, not pinned for a week. ``lookup`` is injectable so tests never reach the network.
     """
     if lookup is None:
-        sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
-        import h1_scope
 
         def lookup(handle):
             return classify_source_payability(h1_scope.program(handle))
@@ -1073,11 +1069,6 @@ def discover_programs(case_dir, workspace=WORKSPACE, limit=600, letters=None):
         import program_discovery
     except ImportError:
         return None, [], [], ['program_discovery import failed']
-    sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
-    try:
-        import program_discovery
-    except ImportError:
-        return None, [], [], ['program_discovery unavailable']
 
     socket_path = os.environ.get('HERMES_SCOUT_PROXY_SOCKET',
                                  str(workspace / 'state/scout-proxy/run/proxy.sock'))
@@ -1437,8 +1428,7 @@ def _block_kinds(card_ids, workspace=WORKSPACE):
 
     ``kanban list --json`` and ``kanban show --json`` both omit the typed block reason, so the
     reaper cannot otherwise tell an unmounted case (retrying is pointless) from a transient
-    failure (retrying is exactly right). A failed lookup returns {} and the reaper falls back to
-    its old behaviour rather than refusing to recover anything.
+    failure. A failed lookup returns {} so uncertain holds stay in place.
     """
     ids = [c for c in card_ids if isinstance(c, str) and c]
     if not ids:
@@ -1457,7 +1447,7 @@ def _block_kinds(card_ids, workspace=WORKSPACE):
                 f'SELECT id, block_kind FROM tasks WHERE id IN ({marks})', ids).fetchall()
         finally:
             con.close()
-    except Exception:  # noqa: BLE001 - a missing hint must never stop recovery
+    except Exception:  # noqa: BLE001 - keep all holds when lookup fails
         return {}
     return {row[0]: (row[1] or '') for row in rows}
 
@@ -1573,8 +1563,8 @@ def reap_stale_blocks(workspace=WORKSPACE, runner=subprocess.run, stale_after_s=
     * a card with a recorded error is left alone unless the error is an infrastructure failure
       AND there is evidence the outage is over: the same profile has completed a later card, or
       it is running later work right now (a fresh heartbeat);
-    * otherwise a card blocked longer than ``stale_after_s`` with no recorded error is freed, and
-      a card that keeps re-blocking is left for a human.
+    * require an actual block timestamp and a known reason. Only an explicit initial hold
+      can qualify without a recorded infrastructure error.
 
     Returns ``[(card_id, reason)]`` for what it freed.
     """
@@ -1600,24 +1590,27 @@ def reap_stale_blocks(workspace=WORKSPACE, runner=subprocess.run, stale_after_s=
         if not isinstance(card_id, str):
             continue
         # A typed block that needs the world to change: a human's call, not a timer's.
-        if kinds.get(card_id) in NON_RETRYABLE_BLOCKS:
+        if card_id not in kinds or kinds[card_id] in NON_RETRYABLE_BLOCKS:
             continue
         # Do not reap the same card forever: a card re-blocked this many times is genuinely stuck.
         try:
             recurrences = int(row.get('block_recurrences') or 0)
         except (TypeError, ValueError):
-            recurrences = 0
-        if recurrences >= 3:
             continue
-        created = row.get('created_at')
+        if not 0 <= recurrences < 3:
+            continue
         try:
-            age = now - float(created)
-        except (TypeError, ValueError):
-            age = None
-        if age is None or age < stale_after_s:
+            age = now - float(row['blocked_at'])
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        reason = f'blocked {int(age // 60)}m with no recorded error'
+        if not stale_after_s <= age < now:
+            continue
+        if kinds[card_id] not in ('', 'initial_status', 'infrastructure'):
+            continue
+        reason = f'initial hold for {int(age // 60)}m'
         error = str(row.get('last_failure_error') or '').lower()
+        if not error and kinds[card_id] != 'initial_status':
+            continue
         if error:
             if not any(marker in ' '.join(error.split()) for marker in INFRA_FAILURE_MARKERS):
                 continue  # a content failure: a human should read it, not have it retried
@@ -1764,8 +1757,6 @@ def tick(when, workspace=WORKSPACE, runner=subprocess.run, dispatchable=None):
     with open(state_dir / 'scout_tick.lock', 'a+') as lock:
         if not _try_lock(lock):
             return 'locked', None
-        # Enforce the handoff contract on runs that have already finished, before creating the
-        # next card. A run that produced no handoff is blocked, not silently accepted.
         enforced = enforce_handoffs(workspace, runner)
         # The Scout cannot write into a sibling research dir (its sandbox binds only its own
         # case dir), so relay its settlement file to the researcher on the host.
@@ -1860,11 +1851,9 @@ def tick(when, workspace=WORKSPACE, runner=subprocess.run, dispatchable=None):
             )
         body = ('\n\n'.join(header_parts) + '\n\n' + BODY) if header_parts else BODY
         if existing is not None and existing.get('status') in ('done', 'archived'):
-            effective_dispatchable = dispatchable and gated
             packet = _run(build_command(when, workspace, effective_dispatchable,
                                         key_suffix='-rerun', body=body), runner)
         else:
-            effective_dispatchable = dispatchable and gated
             packet = _run(build_command(when, workspace, effective_dispatchable, body=body), runner)
         if not isinstance(packet, dict) or not isinstance(packet.get('id'), str) or not packet['id']:
             raise ValueError('Hermes returned no card id')

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from bounty_hunter.core.models import TaskRecord, TaskStatus
-from bounty_hunter.core.state_machine import StateMachine
+from bounty_hunter.core.state_machine import InvalidTransitionError, StateMachine
 from bounty_hunter.core.store import Store
 
 TaskRunner = Callable[[TaskRecord], Awaitable[TaskStatus]]
@@ -79,58 +80,60 @@ class Orchestrator:
                 break
             try:
                 self.fsm.pre_dispatch_barrier(task.task_id)
-            except Exception:  # noqa: BLE001 — park ineligible queued tasks in blocked/skip
+            except InvalidTransitionError:
                 continue
             picked.append(task)
         return picked
 
     async def _execute_one(self, task: TaskRecord) -> None:
+        if self.runner is None:
+            raise RuntimeError("dispatch requires a task runner")
+        self.fsm.transition(task.task_id, TaskStatus.PROVISIONING)
+        self.fsm.transition(task.task_id, TaskStatus.READY)
+        running_task = self.fsm.transition(task.task_id, TaskStatus.RUNNING, worker_pid=os.getpid())
         try:
-            self.fsm.transition(task.task_id, TaskStatus.PROVISIONING)
-            self.fsm.transition(task.task_id, TaskStatus.READY)
-            running_task = self.fsm.transition(task.task_id, TaskStatus.RUNNING)
-            try:
-                if self.runner is None:
-                    outcome = TaskStatus.DONE
-                else:
-                    outcome = await self.runner(running_task)
-            except Exception as exc:  # noqa: BLE001 — fail closed and transition running -> failed
-                self.fsm.transition(
-                    task.task_id,
-                    TaskStatus.FAILED,
-                    last_error=f"{type(exc).__name__}: {exc}",
-                )
-                return
-            if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE, TaskStatus.NEEDS_PIVOT, TaskStatus.BLOCKED, TaskStatus.FAILED):
-                if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE):
-                    self.fsm.transition(task.task_id, TaskStatus.VALIDATING)
-                self.fsm.transition(task.task_id, outcome)
-            else:
-                self.fsm.transition(
-                    task.task_id,
-                    TaskStatus.FAILED,
-                    last_error=f"unexpected runner outcome: {outcome!r}",
-                )
-        finally:
-            self.notify()
+            outcome = await self.runner(running_task)
+        except asyncio.CancelledError:
+            self.fsm.transition(task.task_id, TaskStatus.FAILED, last_error="runner cancelled")
+            raise
+        except Exception as exc:  # noqa: BLE001 — fail closed and transition running -> failed
+            self.fsm.transition(
+                task.task_id,
+                TaskStatus.FAILED,
+                last_error=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE, TaskStatus.NEEDS_PIVOT, TaskStatus.BLOCKED, TaskStatus.FAILED):
+            if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE):
+                self.fsm.transition(task.task_id, TaskStatus.VALIDATING)
+            self.fsm.transition(task.task_id, outcome)
+        else:
+            self.fsm.transition(
+                task.task_id,
+                TaskStatus.FAILED,
+                last_error=f"unexpected runner outcome: {outcome!r}",
+            )
+
+    def _settled(self, future: asyncio.Task[None]) -> None:
+        self._active.discard(future)
+        self.notify()
+
+    def _start_ready(self, group: asyncio.TaskGroup) -> None:
+        capacity = self.effective_concurrency() - len(self._active)
+        for task in self._next_dispatchable_tasks(capacity):
+            worker = group.create_task(self._execute_one(task))
+            self._active.add(worker)
+            worker.add_done_callback(self._settled)
 
     async def run_until_empty(self) -> None:
-        """Drain all currently queued dispatchable leads with zero-idle wakeup."""
-        while True:
-            self._wakeup.clear()
-            capacity = self.effective_concurrency() - len(self._active)
-            batch = self._next_dispatchable_tasks(capacity)
-            for task in batch:
-                coro = self._execute_one(task)
-                t = asyncio.create_task(coro)
-                self._active.add(t)
-                t.add_done_callback(self._active.discard)
-                t.add_done_callback(lambda _fut: self.notify())
-            if not self._active:
-                if not self._next_dispatchable_tasks(1):
-                    break
-                continue
-            await self._wakeup.wait()
+        """Drain dispatchable tasks and propagate transition failures to the caller."""
+        async with asyncio.TaskGroup() as group:
+            while True:
+                self._wakeup.clear()
+                self._start_ready(group)
+                if not self._active:
+                    return
+                await self._wakeup.wait()
 
     async def run_forever(
         self,
@@ -144,36 +147,29 @@ class Orchestrator:
         interval = max(0.05, float(poll_interval_seconds))
         stop = stop_event or asyncio.Event()
         try:
-            while not stop.is_set():
-                self._wakeup.clear()
-                if on_cycle is not None:
-                    res = on_cycle()
-                    if asyncio.iscoroutine(res):
-                        await res
-                capacity = self.effective_concurrency() - len(self._active)
-                batch = self._next_dispatchable_tasks(capacity)
-                for task in batch:
-                    coro = self._execute_one(task)
-                    t = asyncio.create_task(coro)
-                    self._active.add(t)
-                    t.add_done_callback(self._active.discard)
-                    t.add_done_callback(lambda _fut: self.notify())
-                if stop.is_set():
-                    break
-                wait_wake = asyncio.create_task(self._wakeup.wait())
-                wait_stop = asyncio.create_task(stop.wait())
-                try:
-                    await asyncio.wait(
-                        {wait_wake, wait_stop},
-                        timeout=interval,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    for pending in (wait_wake, wait_stop):
-                        if not pending.done():
-                            pending.cancel()
-            if self._active:
-                await asyncio.gather(*list(self._active), return_exceptions=True)
+            async with asyncio.TaskGroup() as group:
+                while not stop.is_set():
+                    self._wakeup.clear()
+                    if on_cycle is not None:
+                        res = on_cycle()
+                        if asyncio.iscoroutine(res):
+                            await res
+                    if stop.is_set():
+                        break
+                    self._start_ready(group)
+                    wait_wake = asyncio.create_task(self._wakeup.wait())
+                    wait_stop = asyncio.create_task(stop.wait())
+                    try:
+                        await asyncio.wait(
+                            {wait_wake, wait_stop},
+                            timeout=interval,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for pending in (wait_wake, wait_stop):
+                            if not pending.done():
+                                pending.cancel()
+                        await asyncio.gather(wait_wake, wait_stop, return_exceptions=True)
         finally:
             if on_shutdown is not None:
                 res = on_shutdown()

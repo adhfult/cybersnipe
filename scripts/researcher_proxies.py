@@ -18,10 +18,8 @@ over a scope file that ``researcher_scope`` already derived and validated.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -62,6 +60,8 @@ def socket_dir_for(case_name: str, state: Path = STATE) -> Path:
         digest = hashlib.sha1(safe.encode('utf-8')).hexdigest()[:10]
         keep = 96 - len(str(run)) - len('proxy.sock') - len(digest) - 3  # two slashes and a dash
         candidate = run / f'{safe[:max(8, keep)]}-{digest}'
+    if len(os.fsencode(candidate / SOCKET_NAME)) > 96:
+        raise ValueError("socket path exceeds 96 bytes; use a shorter workspace path")
     return candidate
 
 

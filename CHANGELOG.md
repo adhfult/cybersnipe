@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Keep status, board, diff and dry runs read-only. Preserve local configuration
+  on installation and require manual reconciliation after uncertain card creation.
+- Block incomplete reviews, missing findings and incomplete ACP sessions.
+  Surface worker transition failures and honor shorter scope freshness limits.
+- Upgrade the cost ledger to schema 4 on the first writable open. Back up
+  existing databases first. Daily totals include usage without a case.
+- Leave ambiguous holds blocked. Automatic recovery requires a known block
+  reason and timestamp. The watcher no longer releases cards by creation time.
+- Replace host-data diagnostics with synthetic, offline sandbox checks.
+  Existing installations need a separate review before changing any live profile.
+
 ## 0.4.2 candidate
 
 - Keep full CLI previews read-only, including disabled dispatch. Require

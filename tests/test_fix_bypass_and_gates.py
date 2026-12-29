@@ -91,7 +91,7 @@ class GateTests(unittest.TestCase):
             cards = [{'id': 't_1', 'workspace_path': str(case), 'title': 'Research acme source'}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
                  mock.patch.object(dws, 'H1_MIRROR', mirror), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_unlisted_assets(), ['t_1'])
             self.assertTrue(run.called)
 
@@ -105,7 +105,7 @@ class GateTests(unittest.TestCase):
             cards = [{'id': 't_2', 'workspace_path': str(case), 'title': 'Research acme hosts'}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
                  mock.patch.object(dws, 'H1_MIRROR', mirror), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_unlisted_assets(), [])
             run.assert_not_called()
 
@@ -121,7 +121,7 @@ class GateTests(unittest.TestCase):
             cards = [{'id': 't_sc', 'workspace_path': str(case), 'title': 'Research acme source'}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
                  mock.patch.object(dws, 'H1_MIRROR', mirror), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_unlisted_assets(), [])
             run.assert_not_called()
 
@@ -133,7 +133,7 @@ class GateTests(unittest.TestCase):
             cards = [{'id': 't_3', 'workspace_path': str(case),
                       'title': 'Research: unauthenticated GET/HEAD on www.acme.com'}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_retired_live_surface(), ['t_3'])
             self.assertTrue(run.called)
 
@@ -152,7 +152,7 @@ class GateTests(unittest.TestCase):
                 cards = [{'id': f't_g{idx}', 'workspace_path': str(case),
                           'title': 'Research: unauthenticated GET/HEAD on www.acme.com'}]
                 with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
-                     mock.patch('subprocess.run') as run:
+                     mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                     self.assertEqual(dws.block_retired_live_surface(), [f't_g{idx}'])
                 self.assertTrue(run.called)
 
@@ -170,13 +170,9 @@ class GateTests(unittest.TestCase):
             cards = [{'id': 't_4', 'workspace_path': str(case),
                       'title': 'Research: live surface on www.acme.com'}]
             with mock.patch.object(dws, 'rows_for', side_effect=lambda s: cards if s == 'ready' else []), \
-                 mock.patch('subprocess.run') as run:
+                 mock.patch('subprocess.run', return_value=mock.Mock(returncode=0)) as run:
                 self.assertEqual(dws.block_retired_live_surface(), [])
             run.assert_not_called()
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class RotationTests(unittest.TestCase):
@@ -196,3 +192,7 @@ class RotationTests(unittest.TestCase):
 
     def test_small_list_is_returned_whole(self):
         self.assertEqual(am.rotate(['a', 'b'], max_repos=12), ['a', 'b'])
+
+
+if __name__ == '__main__':
+    unittest.main()

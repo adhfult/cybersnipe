@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from bounty_hunter.llm.router import LLMRouter
 from bounty_hunter.llm.types import ChatMessage, Completion
@@ -24,16 +24,6 @@ class SecondOpinionResult:
     opinion_md_path: Path
     opinion_json_path: Path
     opinions: list[dict[str, Any]] = field(default_factory=list)
-
-
-def _extract_verdict(text: str) -> str:
-    for line in (text or "").splitlines():
-        up = line.strip().upper()
-        if up.startswith("SECOND OPINION:"):
-            word = up.split(":", 1)[1].strip().split()[0].strip(".,;:")
-            if word in ("CONCUR", "DISSENT"):
-                return word
-    return ""
 
 
 class SecondOpinionRole:
@@ -117,7 +107,7 @@ class SecondOpinionRole:
         for comp in completions:
             fam = (comp.family or "").strip().lower()
             model = comp.model or comp.provider or "unknown"
-            verdict = _extract_verdict(comp.content) or "DISSENT"
+            verdict = contracts.second_opinion_verdict(comp.content) or "DISSENT"
             sections.append(f"## {model} ({fam})")
             sections.append(comp.content.strip())
             if "SECOND OPINION:" not in comp.content.upper():

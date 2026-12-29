@@ -1,8 +1,5 @@
 """Print the ranked shortlist so the ranking change can be inspected on real cached data."""
-import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'scripts'))
 import program_discovery as pd
 
 cache = pd.load_cache('state/program_cache.json')

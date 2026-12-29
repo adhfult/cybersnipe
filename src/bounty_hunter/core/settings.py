@@ -115,7 +115,7 @@ def load_workspace_config(
 ) -> LoadedConfig:
     """Use packaged safety defaults. True opts into examples, False disables all fallbacks."""
     ws = Path(workspace).expanduser().resolve()
-    root = (repo_root or default_repo_root()).resolve()
+    root = ws if allow_example_fallback is False else (repo_root or default_repo_root()).resolve()
     return _load(ws, root, allow_example_fallback, ("pipeline", "routing", "platforms", "harnesses", "sandboxes"))
 
 

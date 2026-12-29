@@ -13,6 +13,12 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def utc_cost_time(stamp: datetime) -> datetime:
+    if stamp.tzinfo is None:
+        return stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(timezone.utc)
+
+
 class TaskStatus(str, Enum):
     PENDING = "pending"
     QUEUED = "queued"

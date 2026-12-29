@@ -196,6 +196,12 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
         self.assertIn("MemoryMax=512M", wrapped_systemd)
         self.assertIn("TasksMax=128", wrapped_systemd)
 
+        bounded = wrap_resource_limits(
+            ["bwrap"], ResourceLimits(cpu_seconds=4, use_systemd_scope=True, use_prlimit=True),
+            which=lambda name: f"/usr/bin/{name}", systemd_active=True,
+        )
+        self.assertEqual(bounded[-4:], ["/usr/bin/prlimit", "--cpu=4", "--", "bwrap"])
+        self.assertFalse(any("CPUQuota" in item for item in bounded))
         wrapped_prlimit = wrap_resource_limits(
             ["bwrap", "--", "true"],
             limits,
@@ -440,6 +446,10 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
                 last_cmd_argv = run_mock.call_args.args[0]
                 self.assertIn("cd '/workspace/bad dir; id' || exit 1", last_cmd_argv[-1])
                 self.assertNotIn("|| true", last_cmd_argv[-1])
+                run_mock.side_effect = subprocess.TimeoutExpired("stub", 1, output=b"partial", stderr=b"\xff")
+                timeout = csb.execute("echo hi")
+                self.assertTrue(timeout.timed_out)
+                self.assertEqual((timeout.returncode, timeout.output), (124, "partial\ufffd"))
 
             # ContainerSandbox env_overrides cannot override immutable proxy/sandbox env vars
             override_spec = SandboxSpec(
@@ -487,8 +497,6 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
         class _MockSandbox(ExecutionSandbox):
             def __init__(self, spec: SandboxSpec, case_dir: Path) -> None:
                 self._spec = spec
-                self._case_dir = case_dir
-                self.commands: list[str] = []
 
             @property
             def spec(self) -> SandboxSpec:
@@ -509,7 +517,6 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 timeout: Optional[int] = None,
                 stdin_data: Optional[str] = None,
             ) -> CommandResult:
-                self.commands.append(command)
                 if "echo poc" in command:
                     return CommandResult(returncode=0, output="POC_CONFIRMED\n")
                 return CommandResult(returncode=0, output="no match\n")
@@ -1030,6 +1037,7 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 self.assertTrue(oc_cfg_path.is_file())
                 cfg_data = json.loads(oc_cfg_path.read_text(encoding="utf-8"))
                 self.assertIn("bounty_scoped_mcp", cfg_data.get("mcp", {}))
+                oc_cfg_path.unlink()
 
             # Simulate OpenCode JSONL stdout with a repeating tool call -> Watchdog kills process
             jsonl = "\n".join(
@@ -1106,6 +1114,9 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                     self.written.append(data)
                     return len(data)
 
+                def close(self) -> None:
+                    self.stdin = None
+
                 def flush(self) -> None:
                     return None
 
@@ -1120,6 +1131,13 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 # Denied raw host execute permission!
                 self.assertIn('"cancelled"', sent_payloads)
 
+            for invalid in ("", acp_lines.splitlines()[0], acp_lines.replace("sess-1", ""),
+                            acp_lines.replace("end_turn", "cancelled"),
+                            acp_lines.replace('"result": {"stopReason"', '"error": {"stopReason"')):
+                with self.subTest(stream=invalid), mock.patch("shutil.which", return_value="/usr/bin/t3"), \
+                        mock.patch("subprocess.Popen", return_value=_ACPProc(invalid)):
+                    self.assertEqual(asyncio.run(acp.execute(req)).status, "error")
+
             # GenericCLIHarness enforces NO shell=True and safe argv templates
             gcli = GenericCLIHarness(
                 command="goose",
@@ -1129,6 +1147,13 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 g_argv = gcli.build_argv(req, mcp_config=case_dir / "mcp.json")
                 self.assertEqual(g_argv[0], "/usr/bin/goose")
                 self.assertIn(req.prompt, g_argv)
+            with mock.patch("shutil.which", return_value="/fake/cli"), mock.patch(
+                "subprocess.Popen", side_effect=OSError("spawn failed")
+            ):
+                self.assertEqual(asyncio.run(gcli.execute(req)).status, "error")
+                with self.assertRaisesRegex(OSError, "spawn failed"):
+                    asyncio.run(oc.execute(req))
+                self.assertEqual(list(case_dir.glob(".*-mcp-*.json")), [])
             # Shell injection in executable raises error
             with self.assertRaises(ValueError):
                 GenericCLIHarness(command="goose; rm -rf /", args_template=[])

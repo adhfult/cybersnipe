@@ -111,7 +111,6 @@ def free_mb(path: Path = WORKSPACE) -> float:
 
 def repo_size_mb(repo: str, cache_path: Path = SIZES, fetcher=None) -> float:
     """KB size from the GitHub API, cached; transient errors return -1.0 without poisoning cache."""
-    cache = {}
     try:
         cache = json.loads(Path(cache_path).read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -356,13 +355,10 @@ def sweep(repos: list[str], limit: int = 5, max_mb: float = 120.0, keep: bool = 
         results.append({'repo': repo, 'size_mb': mb, 'hits': len(hits), 'top': hits[:5]})
         if not keep:
             shutil.rmtree(dest, ignore_errors=True)
-    previous = {}
     try:
         previous = json.loads(Path(out).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         previous = {}
-    results = [{'repo': r['repo'], 'size_mb': r['size_mb'], 'hits': r['hits'], 'top': r['top']}
-               for r in results]
     library = merge_library(previous, results)
     payload = {'generated_at': time.strftime('%Y-%m-%dT%H:%M:%S'),
                'fetched_ts': time.time(), 'scanned': len(results),

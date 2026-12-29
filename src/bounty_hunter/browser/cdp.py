@@ -180,6 +180,7 @@ class CDPClient:
         self._waiters: dict[str, list[tuple[Optional[Callable[[dict[str, Any]], bool]], asyncio.Future[dict[str, Any]]]]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
+        self._disposed = False
         self._close_sent = False
         self._reader_task: Optional[asyncio.Task[None]] = None
 
@@ -360,8 +361,9 @@ class CDPClient:
         await self._send_frame(_OP_PING, data)
 
     async def close(self) -> None:
-        if self._closed:
+        if self._disposed:
             return
+        self._disposed = True
         self._closed = True
         if not self._close_sent:
             self._close_sent = True
@@ -501,6 +503,7 @@ class CDPClient:
         except asyncio.CancelledError:
             raise
         finally:
+            self._closed = True
             self._fail_pending(CDPConnectionError("CDP reader terminated"))
 
     def _handle_message(self, raw_text: str) -> None:

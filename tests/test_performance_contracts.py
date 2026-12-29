@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -43,10 +44,16 @@ assert 'yaml' not in sys.modules
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs measurements")
-def test_resource_smoke():
+def test_resource_smoke(monkeypatch):
+    # Control only the sampling clock. Keep the database, backups and procfs checks real.
+    clock = Mock(wraps=soak_offline.time)
+    clock.monotonic.side_effect = [0.0, 0.04, 0.04, 0.08, 0.08, 0.12, 0.12]
+    clock.sleep.return_value = None
+    monkeypatch.setattr(soak_offline, "time", clock)
     result = soak_offline.run(0.1, 0.01)
     assert result["stable"]
-    assert result["cycles"] >= 2
+    assert result["cycles"] == 3
+    assert clock.sleep.call_count == 2
     assert result["final"]["fds"] == result["initial"]["fds"]
 
 

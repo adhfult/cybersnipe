@@ -1,13 +1,4 @@
-"""A plain-language pipeline update for Photon.
-
-The owner does not want a dashboard on his phone; he wants someone telling him how the hunt is
-going. So this reads like a short message from a person: which of the four steps is happening,
-how long it has been at it, what is stuck, and whether anything has actually turned up.
-
-It stays quiet unless something real changed, with a slow heartbeat, so the phone does not buzz
-for nothing -- but a stall cannot pass unnoticed either. The change signature is built from the
-raw facts, not the wording, so a re-rounded "about 40 minutes" does not count as news.
-"""
+"""Render the current board status. Only verified receipts establish submission."""
 from __future__ import annotations
 
 import json
@@ -21,16 +12,11 @@ WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-wo
 STATE = WORKSPACE / 'state' / 'phone_status.json'
 BOARD = 'bug-bounty'
 
-# Always send. The owner asked for an hourly progress message and would rather see "nothing has
-# changed" on a schedule than infer it from silence -- silence is indistinguishable from the
-# pipeline being broken, which is exactly how a six-hour import failure went unnoticed.
-ALWAYS_SEND = True
-
 STAGE = {
     'bounty-scout': 'finding a target',
     'bounty-researcher': 'researching',
     'bounty-reviewer': 'double-checking',
-    'bounty-submitter': 'sending the report',
+    'bounty-submitter': 'preparing a report',
 }
 DOING = {
     'bounty-scout': 'It is going through bug bounty programs, looking for one worth the effort.',
@@ -44,7 +30,7 @@ NOUN = {
     'bounty-scout': 'target-hunting',
     'bounty-researcher': 'research',
     'bounty-reviewer': 'checking',
-    'bounty-submitter': 'sending',
+    'bounty-submitter': 'preparing',
 }
 
 
@@ -222,17 +208,14 @@ def collect():
             "FROM tasks WHERE status IN ('running','ready','blocked') "
             "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'ready' THEN 1 ELSE 2 END, "
             "COALESCE(started_at, created_at) DESC"))
-        submitted = con.execute(
-            "SELECT COUNT(*) FROM tasks WHERE assignee='bounty-submitter' AND status='done'"
-        ).fetchone()[0]
     finally:
         con.close()
-    return counts, live, submitted
+    return counts, live
 
 
 def build():
     """Return (message, change_signature)."""
-    counts, live, submitted = collect()
+    counts, live = collect()
     running = [t for t in live if t[3] == 'running']
     ready = [t for t in live if t[3] == 'ready']
     blocked = [t for t in live if t[3] == 'blocked']
@@ -247,8 +230,7 @@ def build():
         parts.append(f'It is {STAGE.get(task[2], "working")} right now, '
                      f'{_age(task[4])} in. {DOING.get(task[2], "")}'.strip())
     else:
-        parts.append('Nothing is running this minute. It is between runs, waiting for the next '
-                     'hourly start.')
+        parts.append('Nothing is running this minute.')
 
     if ready:
         parts.append(f'{len(ready)} more {"is" if len(ready) == 1 else "are"} lined up to start.')
@@ -265,11 +247,7 @@ def build():
         parts.append(line)
 
     done = counts.get('done', 0)
-    if submitted:
-        parts.append(f'So far {done} steps have finished and {submitted} '
-                     f'report{"s" if submitted != 1 else ""} went in.')
-    else:
-        parts.append(f'So far {done} steps have finished and nothing has been sent in.')
+    parts.append(f'So far {done} steps have finished.')
 
     if outcome:
         parts.append(outcome)
@@ -279,7 +257,6 @@ def build():
         'ready': len(ready),
         'blocked': [(t[0], t[6]) for t in blocked],
         'done': done,
-        'submitted': submitted,
         'outcome': kind,
     }, sort_keys=True)
     return '\n\n'.join(parts), signature
@@ -290,17 +267,9 @@ def main() -> int:
         text, signature = build()
     except Exception as exc:  # a broken reader must not go silent
         print(f'Could not read the bug hunt status just now ({type(exc).__name__}).')
-        return 0
-
-    try:
-        state = json.loads(STATE.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        state = {}
+        return 1
 
     now = time.time()
-    unchanged = state.get('fingerprint') == signature
-    if unchanged and not ALWAYS_SEND:
-        return 0
 
     print(text)
     STATE.parent.mkdir(parents=True, exist_ok=True)

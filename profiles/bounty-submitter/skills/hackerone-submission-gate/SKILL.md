@@ -55,7 +55,10 @@ If authentication, CAPTCHA, Cloudflare, or 2FA blocks you: stop and record
 `blocker.kind=submission_only_human_action`. That is the one legitimate human handoff. Do not
 attempt to solve the challenge, enter a code, or guess a credential.
 
-## 5. Trial-report approval
+## 5. Owner approval for every public submission
+
+Stop before submission. Require independent review and fresh, explicit owner approval for this
+exact report, recipient and action. Changes invalidate the decision. A missing decision blocks submission.
 
 If HackerOne warns that submitting consumes a trial report, **stop before Submit** and record
 `blocker.kind=trial_report_approval` with the program, severity, and exact action needed. Approval
@@ -64,7 +67,7 @@ for one report never authorizes another; ask again for each.
 ## 6. Submit exactly once
 
 - Fill the official form from the validated packet.
-- Upload the real evidence files.
+- Upload only the reviewed, redacted evidence.
 - Validate the form.
 - Click Submit **once**.
 

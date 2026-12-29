@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -25,7 +25,7 @@ class ReportWriterResult:
     finding_json_path: Path
     report_md_path: Path
     reproduction_md_path: Path
-    submission_draft_path: Path
+    submission_draft_path: Optional[Path]
     submission_draft: dict[str, Any]
     duplicate_report: DuplicateSearchReport
     potential_duplicate: bool = False
@@ -164,33 +164,31 @@ class ReportWriterRole:
             if isinstance(refined.get("impact"), str) and refined["impact"].strip():
                 impact_note = refined["impact"].strip()
 
-        sources_str = ", ".join(dup_report.sources_queried) or adapter.platform_id
-        results_summary = (
-            "no matching prior reports or advisories found"
-            if not dup_report.hits
-            else "; ".join(f"{h.source}:{h.identifier or h.url} ({h.similarity:.2f})" for h in dup_report.hits[:5])
-        )
+        sources_str = ", ".join(dup_report.sources_queried)
+        complete = bool(sources_str.strip()) and not dup_report.errors
+        if dup_report.hits:
+            results_summary = "; ".join(
+                f"{h.source}:{h.identifier or h.url} ({h.similarity:.2f})" for h in dup_report.hits[:5]
+            )
+        elif complete:
+            results_summary = "no matching prior reports or advisories found"
+        else:
+            results_summary = "search incomplete, duplicate status unknown"
         dup_check_dict = {
-            "status": "completed",
+            "status": "completed" if complete else "incomplete",
             "queries": [terms],
             "sources": sources_str,
             "results": results_summary,
             "errors": dict(dup_report.errors),
         }
 
-        updated_finding = FindingRecord(
-            finding_id=finding.finding_id,
-            case_id=finding.case_id,
-            title=finding.title,
-            asset=finding.asset,
-            scope_entry=finding.scope_entry,
-            severity=finding.severity,
+        updated_finding = replace(
+            finding,
             summary=root_cause_note,
             confirmed_impact=impact_note,
             reproduction_steps=list(finding.reproduction_steps),
             evidence=list(finding.evidence),
             duplicate_check=dup_check_dict,
-            bounty_eligible=finding.bounty_eligible,
             fix_attached=bool(fix_record) or finding.fix_attached,
         )
 
@@ -238,7 +236,9 @@ class ReportWriterRole:
                 impact_note,
                 "",
                 "## Duplicate Pre-Check",
-                f"- Sources queried: {sources_str}",
+                f"- Status: {dup_check_dict['status']}",
+                f"- Sources queried: {sources_str or 'none'}",
+                *[f"- Search failed: {source}" for source in dup_report.errors],
                 f"- Query: `{terms}`",
                 f"- Results: {results_summary}",
                 "",
@@ -271,18 +271,23 @@ class ReportWriterRole:
         reproduction_md_path = fdir / "reproduction.md"
         reproduction_md_path.write_text("\n".join(repro_lines), encoding="utf-8")
 
-        draft_extra: dict[str, Any] = dict(extra_fields or {})
-        if cwe:
-            draft_extra.setdefault("cwe", cwe)
-        if cvss_vector:
-            draft_extra.setdefault("cvss_vector", cvss_vector)
-        draft = adapter.build_submission_draft(
-            detail,
-            updated_finding,
-            extra=draft_extra,
-        )
-        submission_draft_path = fdir / "submission_draft.json"
-        submission_draft_path.write_text(json.dumps(draft, indent=2) + "\n", encoding="utf-8")
+        submission_draft_path = None
+        draft: dict[str, Any] = {}
+        artifacts = [finding_json_path, report_md_path, reproduction_md_path]
+        if complete:
+            draft_extra: dict[str, Any] = dict(extra_fields or {})
+            if cwe:
+                draft_extra.setdefault("cwe", cwe)
+            if cvss_vector:
+                draft_extra.setdefault("cvss_vector", cvss_vector)
+            draft = adapter.build_submission_draft(
+                detail,
+                updated_finding,
+                extra=draft_extra,
+            )
+            submission_draft_path = fdir / "submission_draft.json"
+            submission_draft_path.write_text(json.dumps(draft, indent=2) + "\n", encoding="utf-8")
+            artifacts.append(submission_draft_path)
 
         return ReportWriterResult(
             finding_id=updated_finding.finding_id,
@@ -293,10 +298,5 @@ class ReportWriterRole:
             submission_draft=draft,
             duplicate_report=dup_report,
             potential_duplicate=bool(high_sim),
-            artifacts=[
-                str(finding_json_path.relative_to(cdir)),
-                str(report_md_path.relative_to(cdir)),
-                str(reproduction_md_path.relative_to(cdir)),
-                str(submission_draft_path.relative_to(cdir)),
-            ],
+            artifacts=[str(path.relative_to(cdir)) for path in artifacts],
         )

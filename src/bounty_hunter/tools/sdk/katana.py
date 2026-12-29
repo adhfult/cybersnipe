@@ -41,7 +41,6 @@ class KatanaSDK(BaseToolSDK):
 
     tool_name = "katana"
     binary_names = ("katana",)
-    expected_version_substring = ""
 
     def crawl(
         self,
