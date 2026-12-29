@@ -116,6 +116,10 @@ and revocation at the issuer. Never put passwords in command arguments.
 Use the full application from a trusted operator account. Keep automated
 tasks paused and keep workspace write access private. An owner label records
 a local decision. It cannot authenticate someone sharing your OS account.
+The full desktop beta packages the full application and the same approval
+requirements; passing CLI arguments to its launcher runs the `bounty-hunter`
+CLI, while no arguments or `--gui` opens the local dashboard. Public submission
+remains manual and approval-gated.
 
 1. Inspect the final report, reproduction notes, evidence, independent review,
    second opinions and intended recipient. Check the program rules separately.

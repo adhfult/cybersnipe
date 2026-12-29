@@ -5,7 +5,9 @@ checkout with the locked development environment, substitute
 `PYTHONPATH=src .venv/bin/python -m bounty_hunter.maintenance`. Status and recovery use local files only. The optional dashboard
 serves aggregate data to an authenticated browser on loopback. No maintenance
 command starts agents or contacts providers.
-Use a private directory owned by the operator.
+Use a private directory owned by the operator. The full desktop beta packages
+the full application and the same maintenance commands, but maintenance still
+runs locally and never starts agents or contacts providers.
 
 For the one-shot `checkup` command, scheduler integration, backup
 freshness and recovery states, see [local automation](AUTOMATION.md).

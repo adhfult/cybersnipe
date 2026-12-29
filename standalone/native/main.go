@@ -1,4 +1,4 @@
-// CyberSnipe desktop beta. Each launch uses its own private, disposable runtime.
+// CyberSnipe beta launcher. Each launch uses its own private, disposable runtime.
 package main
 
 import (
@@ -74,50 +74,95 @@ func copyFile(root *os.Root, entry *zip.File, name string) error {
 	return closeErr
 }
 
-func start(check bool) error {
+func run(cli, check bool, args []string) (int, error) {
 	dir, err := os.MkdirTemp("", "CyberSnipe-")
 	if err != nil {
-		return err
+		return 1, err
 	}
 	defer os.RemoveAll(dir)
 	dir, err = filepath.Abs(dir)
 	if err != nil {
-		return err
+		return 1, err
 	}
 	if err := extract(dir); err != nil {
-		return err
+		return 1, err
 	}
 	exe, tcl, tk := "bin/python3.13", "lib/tcl9.0", "lib/tk9.0"
 	if runtime.GOOS == "windows" {
 		exe, tcl, tk = "pythonw.exe", "tcl/tcl8.6", "tcl/tk8.6"
 	}
 	python := filepath.Join(dir, "python")
-	cmd := exec.Command(filepath.Join(python, exe), "-I", "-S", "-B", filepath.Join(dir, "desktop.py"))
-	cmd.Dir = dir
+	argv := []string{"-I", "-S", "-B", filepath.Join(dir, "desktop.py")}
 	if check {
-		cmd.Args = append(cmd.Args, "--self-test")
+		argv = append(argv, "--self-test")
+	}
+	if cli {
+		argv = append(argv, args...)
+	}
+	if cli || check {
+		attachParentConsole()
+	}
+	cmd := exec.Command(filepath.Join(python, exe), argv...)
+	if !cli {
+		cmd.Dir = dir
+	}
+	if cli || check {
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
 	}
 	for _, pair := range os.Environ() {
 		key, _, _ := strings.Cut(strings.ToUpper(pair), "=")
-		if strings.HasPrefix(key, "FONTCONFIG_") || strings.HasPrefix(key, "TCL") || strings.HasPrefix(key, "TK_") || strings.HasPrefix(key, "PYTHON") ||
-			strings.HasPrefix(key, "BOUNTY_") || strings.HasPrefix(key, "HERMES_") {
+		if strings.HasPrefix(key, "FONTCONFIG_") || strings.HasPrefix(key, "TCL") || strings.HasPrefix(key, "TK_") || strings.HasPrefix(key, "PYTHON") {
 			continue
 		}
 		cmd.Env = append(cmd.Env, pair)
 	}
-	cmd.Env = append(cmd.Env, "TCL_LIBRARY="+filepath.Join(python, tcl), "TK_LIBRARY="+filepath.Join(python, tk))
+	packagedPath := filepath.Join(dir, "vendor") + string(os.PathListSeparator) + filepath.Join(dir, "src") + string(os.PathListSeparator) + dir
+	cmd.Env = append(cmd.Env,
+		"TCL_LIBRARY="+filepath.Join(python, tcl),
+		"TK_LIBRARY="+filepath.Join(python, tk),
+		"PYTHONPATH="+packagedPath,
+	)
 	if runtime.GOOS == "linux" {
 		cmd.Env = append(cmd.Env, "FONTCONFIG_FILE="+filepath.Join(dir, "fonts.conf"))
 	}
-	return cmd.Run()
+	err = cmd.Run()
+	if err == nil {
+		return 0, nil
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		return exitErr.ExitCode(), err
+	}
+	return 1, err
 }
 
 func main() {
-	check := len(os.Args) == 2 && os.Args[1] == "--self-test"
-	if err := start(check); err != nil {
-		if !check {
+	args := os.Args[1:]
+	cli := false
+	check := false
+	gui := false
+	switch {
+	case len(args) == 0 || (len(args) == 1 && args[0] == "--gui"):
+		gui = true
+	case len(args) == 1 && args[0] == "--self-test":
+		check = true
+	default:
+		cli = true
+	}
+	code, err := run(cli, check, args)
+	if err != nil {
+		if gui {
 			alert("CyberSnipe could not start. Check free space, temporary folder access and the download checksum. Use the build for this computer.")
+		} else {
+			fmt.Fprintln(os.Stderr, err)
 		}
-		os.Exit(1)
+		if code == 0 {
+			code = 1
+		}
+		os.Exit(code)
+	}
+	if code != 0 {
+		os.Exit(code)
 	}
 }

@@ -7,8 +7,10 @@ tool. This kit carries no production authorization or independent approval.
 
 The wheel contains the local maintenance interface. The full research engine,
 live workspaces, provider accounts, private signing keys and personal profiles
-are excluded. The included threat model also describes full-project controls
-that require separate source review.
+are excluded. The desktop beta described in STANDALONE.md is a separate
+full-feature distribution and is not part of this maintenance-only review kit.
+The included threat model also describes full-project controls that require
+separate source review.
 
 ## Reproduce the checks
 

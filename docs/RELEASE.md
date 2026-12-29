@@ -47,6 +47,36 @@ been verified. Check the project's collective contributor attribution in
 On a dependency change, inspect the new release metadata and any bundled
 licenses before replacing the corresponding notes. Unmatched versions fail.
 
+## Desktop beta
+
+The full desktop beta is built separately from the review reports. On a Linux
+x86-64 build machine, use host Python 3.12 or 3.13 in a build virtual
+environment with Pillow, fonttools, Brotli, zstd, GNU tar and curl.
+`tools/build_native.py` extracts the Go toolchain pinned in
+`standalone/native/runtimes.json`, so no host Go installation is required.
+`rsvg-convert` and `go-winres` are optional: scene art falls back to PIL when
+`rsvg-convert` is unavailable, and Windows resource compilation is skipped
+when `go-winres` is unavailable.
+
+```sh
+python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop-full
+(cd dist/desktop-full && sha256sum -c SHA256SUMS)
+```
+
+The output directory must contain `CyberSnipe-Beta-Windows-x64.exe`,
+`CyberSnipe-Beta-Windows-ARM64.exe`, `CyberSnipe-Beta-Mac-Intel.zip`,
+`CyberSnipe-Beta-Mac-Apple-Silicon.zip`, `CyberSnipe-Beta-Linux-x64.tar.gz`
+and `SHA256SUMS`. The launcher opens the local case/health dashboard with no
+arguments or `--gui`, runs the GUI self-test with `--self-test`, and passes any
+other arguments to the full `bounty-hunter` CLI. Desktop smoke tests cover the
+dashboard, sample case workflow and packaged CLI. Network access, credentials,
+browser binaries, OS sandboxes and external tools are operator-supplied and not
+bundled; live integrations and submissions are not exercised by desktop smoke
+tests. Public submission remains approval-gated and never autonomous. On
+Windows the launcher attaches to the parent console for CLI commands when one
+is available; use WSL, Linux or macOS for an interactive terminal if needed.
+See the [desktop beta](STANDALONE.md#desktop-beta).
+
 ## Check compatibility
 
 Cache the four interpreters and locked development dependencies once. The
@@ -113,8 +143,9 @@ maintainer review. They create no support commitment or automatic release.
   changes require a new schema number.
 - Target the current pre-1.0 line on Linux x86-64 with CPython 3.11 through
   3.14. Recheck the actual versions at release time. Desktop smoke tests cover
-  local maintenance only. No previous minor line or operating system gains
-  support automatically from this matrix.
+  the dashboard, sample case workflow and packaged CLI; live integrations
+  require operator-supplied credentials and external tools. No previous minor
+  line or operating system gains support automatically from this matrix.
 - Review dependencies at least monthly and before any release. Check upstream
   advisories for the exact locked versions, proposed version changes, install
   sources, license terms and transitive changes. Record review decisions,
@@ -253,8 +284,10 @@ proposes weekly updates. Review the lock, hashes and license inventory before
 accepting a dependency change.
 
 Linux CPython 3.11–3.14 is the full offline release-check target. macOS and
-Windows jobs cover portable maintenance smoke tests only. Checkpoints and
-reconciliation require POSIX. Secret Service requires Linux. Do not promote
-a build without a clean platform matrix, a separately verified publisher
-signature and independent review of the exact artifact and source revision.
+Windows jobs cover portable maintenance smoke tests only; the full desktop beta
+is cross-built on Linux and requires per-target smoke tests before
+distribution. Checkpoints and reconciliation require POSIX. Secret Service
+requires Linux. Do not promote a build without a clean platform matrix, a
+separately verified publisher signature and independent review of the exact
+artifact and source revision.
 Record the reviewer, date, unresolved risks and release decision privately.

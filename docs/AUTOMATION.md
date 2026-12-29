@@ -6,7 +6,9 @@ external service, plugin registration or persistent worker is required.
 Maintenance cannot dispatch work, contact a target or submit anything.
 
 For a separate installation with no agent modules, use [CyberSnipe standalone](STANDALONE.md).
-The two command names use the same maintenance code.
+The two command names use the same maintenance code. The full desktop beta also
+includes these maintenance commands alongside the full application; maintenance
+itself still never starts agents, contacts targets or submits reports.
 
 ## Start with standard Python
 

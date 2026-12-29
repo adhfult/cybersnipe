@@ -1,4 +1,4 @@
-"""Build standalone desktop demos from pinned CPython archives on Linux."""
+"""Build self-contained CyberSnipe beta downloads from pinned CPython archives on Linux."""
 
 import argparse
 import hashlib
@@ -7,10 +7,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import plistlib
+import re
+import shutil
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
+from urllib.parse import urlsplit
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from tools.build_admin import sources
@@ -84,6 +87,25 @@ def linux_fonts(source):
     return assets
 
 
+def fallback_scene():
+    from PIL import Image, ImageDraw
+
+    width, height = 900, 150
+    scene = Image.new("RGBA", (width, height), "#0a1630")
+    draw = ImageDraw.Draw(scene)
+    for y in range(height):
+        t = y / (height - 1)
+        color = tuple(round(a + (b - a) * t) for a, b in zip((10, 22, 48), (34, 56, 102))) + (255,)
+        draw.line([(0, y), (width, y)], fill=color)
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    accent = ImageDraw.Draw(overlay)
+    for i, color in enumerate(((57, 122, 255, 42), (141, 202, 255, 34), (86, 154, 255, 28))):
+        accent.polygon([(width - 380 + i * 60, 0), (width - 60 + i * 40, 0),
+                        (width - 200 + i * 50, height), (width - 520 + i * 50, height)], fill=color)
+    accent.line([(0, height - 1), (width, height - 1)], fill=(141, 202, 255, 70), width=1)
+    return Image.alpha_composite(scene, overlay)
+
+
 def artwork(files):
     from PIL import Image, ImageDraw
     logo = Image.new("RGBA", (1024, 1024))
@@ -96,8 +118,17 @@ def artwork(files):
         ("#bce8ff", [(12,2),(25,10),(22,13)]),
     ]:
         draw.polygon([(75 + x*23, 110 + y*23) for x,y in points], fill=color)
-    pixels = subprocess.check_output(["rsvg-convert", "-w", "900"], input=files["src/bounty_hunter/dashboard.svg"])
-    scene = Image.open(io.BytesIO(pixels)).convert("RGBA").crop((0, 0, 900, 150))
+    scene = None
+    rsvg = shutil.which("rsvg-convert")
+    if rsvg:
+        try:
+            pixels = subprocess.check_output([rsvg, "-w", "900"], input=files["src/bounty_hunter/dashboard.svg"])
+            with Image.open(io.BytesIO(pixels)) as rendered:
+                scene = rendered.convert("RGBA").crop((0, 0, 900, 150))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            scene = None
+    if scene is None:
+        scene = fallback_scene()
     shade = Image.new("RGBA", scene.size, "#101935")
     mask = Image.linear_gradient("L").rotate(90).resize(scene.size)
     shade.putalpha(mask.point(lambda x: min(255, max(0, 400 - x * 1.8))))
@@ -110,6 +141,34 @@ def artwork(files):
     return logo, result
 
 
+def runtime_licenses(notices):
+    zstd = shutil.which("zstd")
+    if not zstd:
+        raise ValueError("zstd is required to read runtime licenses")
+    proc = subprocess.Popen([zstd, "-dc", str(notices)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    chunks = []
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            for info in archive:
+                if info.isfile() and info.name.startswith("python/licenses/"):
+                    stream = archive.extractfile(info)
+                    if stream is not None:
+                        chunks.append((info.name, stream.read()))
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        stderr = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        code = proc.wait()
+    if code != 0:
+        raise ValueError("unable to read runtime licenses: " + stderr.decode("utf-8", errors="replace")[:200])
+    if not chunks:
+        raise ValueError("incomplete runtime licenses")
+    chunks.sort(key=lambda item: item[0])
+    return b"\n".join(data.rstrip(b"\n") for _, data in chunks) + b"\n"
+
+
 def payload(path, runtime, notices, app):
     with ZipFile(path, "x") as out, tarfile.open(runtime, "r:gz") as archive:
         for info in archive:
@@ -117,7 +176,7 @@ def payload(path, runtime, notices, app):
                 member(out, info.name, archive.extractfile(info).read())
         for name, data in app.items():
             member(out, name, data)
-        licenses = subprocess.check_output(["tar", "-xOf", notices, "--wildcards", "python/licenses/*"])
+        licenses = runtime_licenses(notices)
         member(out, "notices/Runtime.txt", licenses)
         required = ("python/pythonw.exe", "python/DLLs/_tkinter.pyd", "python/DLLs/_sqlite3.pyd") if (
             "python/pythonw.exe" in out.namelist()) else ("python/bin/python3.13", "python/lib/tk9.0/tk.tcl")
@@ -126,29 +185,72 @@ def payload(path, runtime, notices, app):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build_target(folder, target, files, runtime, notices, app, logo, version, output):
+def pinned_go(compiler, folder, item):
+    folder.mkdir(parents=True)
+    with tarfile.open(compiler) as archive:
+        archive.extractall(folder, filter="data")
+    go_root = folder / "go"
+    go_bin = go_root / "bin" / "go"
+    version_file = go_root / "VERSION"
+    if not go_bin.is_file() or not version_file.is_file():
+        raise ValueError("incomplete pinned Go toolchain")
+    version = version_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    archive_name = PurePosixPath(urlsplit(item["url"]).path).name
+    match = re.match(r"^(go[0-9]+(?:\.[0-9]+)+(?:rc[0-9]+|beta[0-9]+)?)\.", archive_name)
+    if not match or version != match.group(1):
+        raise ValueError("unexpected pinned Go version")
+    os.chmod(go_bin, 0o755)
+    return go_root
+
+
+def app_files(files):
+    prefixes = ("src/bounty_hunter/", "config/", "vendor/", "adapters/", "sandbox_backend/",
+                "scripts/", "ops/", "windows/", "docs/")
+    roots = {"pyproject.toml", "LICENSE", "README.md", "PIPELINE.md", "SECURITY.md", "CHANGELOG.md",
+             "bounty_hourly_review.py", "bounty_progress_watch.py", "bounty_scout_tick.py",
+             "dispatch_with_scopes.py", "install.sh", "sync_profiles.sh", "export_bundle.sh"}
+    app = {name: data for name, data in files.items() if name in roots or name.startswith(prefixes)}
+    for name, data in sources(files).items():
+        if name.startswith("src/"):
+            app[name] = data
+    for name in ("desktop.py", "case_view.py", "casebook.py"):
+        app[name] = files[NATIVE + name]
+    app["notices/CyberSnipe.txt"] = files["LICENSE"]
+    app["notices/Geist.txt"] = files["src/bounty_hunter/Geist-OFL.md"]
+    app["notices/PyYAML.txt"] = files["vendor/yaml/LICENSE.md"]
+    return app
+
+
+def build_target(folder, target, files, runtime, notices, app, logo, version, output, go_root):
     system, arch, suffix = TARGETS[target]
     folder.mkdir()
     if system == "linux":
         app = {**app, **linux_fonts(files["src/bounty_hunter/geist.woff2"])}
     digest = payload(folder / "payload.zip", runtime, notices, app)
-    for name in ("main.go", f"alert_{system}.go"):
+    for name in ("main.go", f"alert_{system}.go", "console_windows.go", "console_other.go"):
         (folder / name).write_bytes(files[NATIVE + name])
     # Give Go a stable module name. Without one the binary can include the build directory.
-    (folder / "go.mod").write_text("module cybersnipe.local/desktop\n\ngo 1.27\n")
+    (folder / "go.mod").write_text("module cybersnipe.local/beta\n\ngo 1.27\n")
     flags = "-X main.expectedDigest=" + digest
+    go_bin = go_root / "bin" / "go"
+    env = dict(os.environ, GOROOT=str(go_root), GOOS=system, GOARCH=arch, GO111MODULE="on", CGO_ENABLED="0",
+               GOTOOLCHAIN="local", GOFLAGS="", GOWORK="off", GOPROXY="off",
+               GOCACHE=str(folder / "gocache"), GOPATH=str(folder / "gopath"))
+    env["PATH"] = str(go_root / "bin") + os.pathsep + env.get("PATH", "")
     if system == "windows":
         logo.save(folder / "app.png")
-        subprocess.run(["go-winres", "simply", "--arch", arch, "--manifest", "gui", "--icon", "app.png",
-                        "--product-name", "CyberSnipe", "--file-description", "CyberSnipe private beta",
-                        "--product-version", version, "--file-version", version], cwd=folder, check=True)
+        winres = shutil.which("go-winres")
+        if winres:
+            subprocess.run([winres, "simply", "--arch", arch, "--manifest", "gui", "--icon", "app.png",
+                            "--product-name", "CyberSnipe", "--file-description", "CyberSnipe beta",
+                            "--product-version", version, "--file-version", version], cwd=folder, check=True)
+        else:
+            print(f"warning: go-winres not found; building {target} without Windows resources", flush=True)
         flags += " -H=windowsgui"
-    env = dict(os.environ, GOOS=system, GOARCH=arch, GO111MODULE="on", CGO_ENABLED="0",
-               GOTOOLCHAIN="local", GOFLAGS="", GOWORK="off", GOPROXY="off")
     binary = folder / "CyberSnipe"
-    subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags", flags,
+    subprocess.run([str(go_bin), "build", "-trimpath", "-buildvcs=false", "-ldflags", flags,
                     "-o", binary, "."], cwd=folder, env=env, check=True)
-    dest = output / ("CyberSnipe-Cases-" + suffix)
+    dest = output / ("CyberSnipe-Beta-" + suffix)
     if system == "darwin":
         logo.save(folder / "AppIcon.icns")
         info = dict(CFBundleName="CyberSnipe", CFBundleDisplayName="CyberSnipe", CFBundleExecutable="CyberSnipe",
@@ -200,26 +302,20 @@ def main():
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=False)
     logo, app = artwork(files)
-    app["desktop.py"] = files[NATIVE+"desktop.py"]
-    app.update(case_sources(files))
-    app["notices/CyberSnipe.txt"] = files["LICENSE"]
-    app["notices/Geist.txt"] = files["src/bounty_hunter/Geist-OFL.md"]
+    app.update(app_files(files))
     compiler = checked(cache, "go.tar.gz", lock["go"], args.fetch)
-    with tarfile.open(compiler) as archive:
-        app["notices/Go.txt"] = archive.extractfile("go/LICENSE").read()
-        go_version = archive.extractfile("go/VERSION").readline().strip()
-        if subprocess.check_output(["go", "env", "GOVERSION"], env=dict(os.environ, GOTOOLCHAIN="local")).strip() != go_version:
-            raise ValueError("Use the pinned Go toolchain")
-    app.update({k[4:]: v for k,v in sources(files).items() if k.startswith("src/")})
-    checks = []
     with TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        go_root = pinned_go(compiler, tmp_path / "toolchain", lock["go"])
+        app["notices/Go.txt"] = (go_root / "LICENSE").read_bytes()
+        checks = []
         for target in args.target or TARGETS:
             runtime = checked(cache, target+".tar.gz", lock[target], args.fetch)
             notices = checked(cache, target+".tar.zst", lock[target]["licenses"], args.fetch)
-            result = build_target(Path(tmp)/target, target, files, runtime, notices, app, logo, version, output)
+            result = build_target(tmp_path / target, target, files, runtime, notices, app, logo, version, output, go_root)
             print(result.strip(), flush=True)
             checks.append(result)
-    (output/"SHA256SUMS").write_text("".join(checks))
+        (output/"SHA256SUMS").write_text("".join(checks))
 
 
 if __name__ == "__main__":

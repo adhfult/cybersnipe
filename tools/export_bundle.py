@@ -17,7 +17,7 @@ MANIFEST = "release.sha256"
 # Always check the bytes as well as the allowlist. Never echo matched data.
 EXCLUDED = {"profiles", "references", "state", "cases", "clones", "reviews", "archives",
             "archive", "node_modules", "__pycache__", "auth.json", "project.md", "secrets"}
-TEXT_TYPES = {".py", ".sh", ".toml", ".md", ".json", ".yaml", ".blood", ".rs"}
+TEXT_TYPES = {".py", ".sh", ".ps1", ".service", ".timer", ".toml", ".md", ".json", ".yaml", ".blood", ".rs"}
 PRIVATE = (
     ("private key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
     ("token", re.compile(r"\b(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{40,}|"
@@ -43,9 +43,13 @@ def _check_path(name: str) -> None:
             or (name not in {FONT, "LICENSE", "uv.lock", "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg",
                               "standalone/start.cmd", "standalone/welcome.html",
                               "standalone/native/main.go", "standalone/native/alert_windows.go",
-                              "standalone/native/alert_linux.go", "standalone/native/alert_darwin.go"}
+                              "standalone/native/alert_linux.go", "standalone/native/alert_darwin.go",
+                              "standalone/native/console_windows.go", "standalone/native/console_other.go"}
                 and rel.suffix not in TEXT_TYPES)
-            or (parts[0] == "config" and not name.endswith(".example.yaml"))):
+            or (parts[0] == "config" and not (
+                name.endswith(".example.yaml")
+                or (name.startswith("config/prompts/") and name.endswith(".md"))
+                or (name.startswith("config/direct_programs/") and name.endswith(".yaml"))))):
         raise ValueError("forbidden release path")
 
 
