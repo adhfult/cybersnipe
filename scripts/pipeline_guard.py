@@ -7,7 +7,10 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from scope_guard import MAX_SCOPE_AGE, authorize, check_fresh, validate_scope
+if __package__:
+    from .scope_guard import MAX_SCOPE_AGE, authorize, check_fresh, matches, validate_scope
+else:
+    from scope_guard import MAX_SCOPE_AGE, authorize, check_fresh, matches, validate_scope
 
 
 class InvalidPacket(ValueError):
@@ -79,7 +82,10 @@ def validate(case, finding_dir, now=None, max_age=MAX_SCOPE_AGE):
     # exists and does not actually fix the finding must never reach review as if it did.
     if (finding_real / 'fix.patch').exists() or (finding_real / 'fix.json').exists():
         try:
-            import fix_guard
+            if __package__:
+                from . import fix_guard
+            else:
+                import fix_guard
             fix_guard.verify_fix(finding_real)
         except ImportError as exc:
             raise InvalidPacket(f'fix packet present but fix_guard unavailable: {exc}') from exc
@@ -114,7 +120,6 @@ def validate(case, finding_dir, now=None, max_age=MAX_SCOPE_AGE):
         except (ValueError, TypeError) as exc:
             raise InvalidPacket(f'asset outside HTTP scope: {exc}') from exc
         entry = finding['scope_entry']
-        from scope_guard import matches
         if entry not in scope['in_scope'] or not matches(host, entry):
             raise InvalidPacket('scope_entry does not authorize the asset')
     evidence = finding.get('evidence')

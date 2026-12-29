@@ -1,0 +1,113 @@
+{
+  "recovery-5": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "large_backup": {
+      "bytes": 5391540224,
+      "snapshot_s": 25.619,
+      "checkup_s": 44.004
+    }
+  },
+  "recovery-10": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "large_backup": {
+      "bytes": 10766147584,
+      "snapshot_s": 18.385,
+      "checkup_s": 74.639
+    }
+  },
+  "admin": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "history": [
+      {
+        "rows": 1000,
+        "page": {
+          "n": 21,
+          "median_ms": 2.6221,
+          "p95_ms": 5.0814,
+          "max_ms": 6.4515,
+          "stdev_ms": 1.2517
+        },
+        "gzip": {
+          "1": {
+            "bytes": 29594,
+            "cpu_ms": 1.7
+          },
+          "6": {
+            "bytes": 28067,
+            "cpu_ms": 2.16
+          },
+          "9": {
+            "bytes": 27126,
+            "cpu_ms": 11.53
+          }
+        },
+        "bytes": 77824
+      },
+      {
+        "rows": 100000,
+        "page": {
+          "n": 21,
+          "median_ms": 1.9881,
+          "p95_ms": 2.7837,
+          "max_ms": 14.7835,
+          "stdev_ms": 2.7214
+        },
+        "gzip": {
+          "1": {
+            "bytes": 2618622,
+            "cpu_ms": 92.93
+          },
+          "6": {
+            "bytes": 2511273,
+            "cpu_ms": 386.85
+          },
+          "9": {
+            "bytes": 2397085,
+            "cpu_ms": 1364.4
+          }
+        },
+        "bytes": 7426048
+      }
+    ]
+  },
+  "profile": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "imports": {
+      "runs": 7,
+      "top_median_self_us": {
+        "ipaddress": 3222,
+        "typing": 2915,
+        "importlib.resources.abc": 2896,
+        "inspect": 2573,
+        "bounty_hunter.core.settings": 2475,
+        "bounty_hunter.core.capabilities": 1730,
+        "argparse": 1593,
+        "ast": 1490,
+        "urllib.parse": 1475,
+        "collections": 1323
+      }
+    },
+    "reloads": {
+      "reads": 10000,
+      "edits": 100,
+      "live_bytes_every_2000": [
+        419476,
+        427092,
+        429130,
+        433115,
+        433442
+      ],
+      "real_seconds": 14.804
+    },
+    "simulated_day": {
+      "simulated_hours": 24,
+      "checks": 289,
+      "interval_s": 300,
+      "real_seconds": 1.974
+    }
+  }
+}

@@ -5,10 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from bounty_hunter.core.approvals import CEILING, permits_consumption
+from bounty_hunter.core.migrations import CORE_SCHEMA_SQL, SCHEMA_VERSION, StoreBindingError, inspect_schema, migrate
 from bounty_hunter.core.models import (
     ApprovalRecord,
     BudgetTier,
@@ -23,161 +26,6 @@ from bounty_hunter.core.models import (
     TaskStatus,
     utc_now,
 )
-
-
-class StoreBindingError(RuntimeError):
-    """Raised when a SQLite connection is not bound to the expected on-disk file."""
-
-
-CORE_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS programs (
-    program_key           TEXT PRIMARY KEY,
-    platform              TEXT NOT NULL,
-    handle                TEXT NOT NULL,
-    name                  TEXT NOT NULL,
-    program_url           TEXT NOT NULL,
-    policy_url            TEXT NOT NULL,
-    submission_state      TEXT NOT NULL,
-    offers_bounties       INTEGER NOT NULL DEFAULT 0,
-    resolved_report_count INTEGER NOT NULL DEFAULT 0,
-    max_payout            INTEGER NOT NULL DEFAULT 0,
-    payout_currency       TEXT NOT NULL DEFAULT 'USD',
-    cash_paying           INTEGER NOT NULL DEFAULT 0,
-    cash_bounty_verified  INTEGER NOT NULL DEFAULT 0,
-    allow_active_testing  INTEGER NOT NULL DEFAULT 0,
-    policy_evidence       TEXT NOT NULL DEFAULT '',
-    scope_hash            TEXT NOT NULL DEFAULT '',
-    verified_at           TEXT,
-    updated_at            TEXT NOT NULL,
-    detail_json           TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS scope_assets (
-    asset_key       TEXT PRIMARY KEY,
-    program_key     TEXT NOT NULL REFERENCES programs(program_key) ON DELETE CASCADE,
-    asset_type      TEXT NOT NULL,
-    identifier      TEXT NOT NULL,
-    origin          TEXT NOT NULL DEFAULT '',
-    ref             TEXT NOT NULL DEFAULT '',
-    bounty_eligible INTEGER NOT NULL DEFAULT 0,
-    asset_json      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS scope_diffs (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    program_key TEXT NOT NULL REFERENCES programs(program_key) ON DELETE CASCADE,
-    added_json  TEXT NOT NULL,
-    removed_json TEXT NOT NULL,
-    changed_json TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS cases (
-    case_id        TEXT PRIMARY KEY,
-    program_key    TEXT NOT NULL REFERENCES programs(program_key) ON DELETE RESTRICT,
-    workspace_path TEXT NOT NULL,
-    scope_hash     TEXT NOT NULL,
-    status         TEXT NOT NULL,
-    synthetic      INTEGER NOT NULL DEFAULT 0,
-    metadata_json  TEXT NOT NULL DEFAULT '{}',
-    created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-    task_id           TEXT PRIMARY KEY,
-    case_id           TEXT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
-    role              TEXT NOT NULL,
-    status            TEXT NOT NULL,
-    assignee          TEXT NOT NULL DEFAULT '',
-    idempotency_key   TEXT UNIQUE NOT NULL,
-    workspace_kind    TEXT NOT NULL DEFAULT 'dir',
-    workspace_path    TEXT NOT NULL DEFAULT '',
-    parent_id         TEXT REFERENCES tasks(task_id) ON DELETE SET NULL,
-    priority          INTEGER NOT NULL DEFAULT 0,
-    ev_score          REAL NOT NULL DEFAULT 0.0,
-    budget_tier       TEXT NOT NULL DEFAULT 'tier_0',
-    allocated_seconds INTEGER NOT NULL DEFAULT 420,
-    max_turns         INTEGER NOT NULL DEFAULT 12,
-    turns_used        INTEGER NOT NULL DEFAULT 0,
-    worker_pid        INTEGER,
-    worker_started_at INTEGER,
-    last_heartbeat_at TEXT,
-    attempt           INTEGER NOT NULL DEFAULT 0,
-    last_error        TEXT,
-    created_at        TEXT NOT NULL,
-    updated_at        TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS task_edges (
-    parent_id  TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
-    child_id   TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (parent_id, child_id)
-);
-
-CREATE TABLE IF NOT EXISTS task_events (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id    TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
-    kind       TEXT NOT NULL,
-    payload    TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS checklists (
-    case_id        TEXT PRIMARY KEY REFERENCES cases(case_id) ON DELETE CASCADE,
-    checklist_json TEXT NOT NULL,
-    updated_at     TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS approvals (
-    approval_id TEXT PRIMARY KEY,
-    case_id     TEXT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
-    finding_id  TEXT NOT NULL,
-    approver    TEXT NOT NULL,
-    action      TEXT NOT NULL,
-    approved    INTEGER NOT NULL DEFAULT 0,
-    consumed    INTEGER NOT NULL DEFAULT 0,
-    scope_hash  TEXT NOT NULL,
-    approved_at TEXT NOT NULL,
-    consumed_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS cost_ledger (
-    entry_id      TEXT PRIMARY KEY,
-    case_id       TEXT NOT NULL REFERENCES cases(case_id) ON DELETE CASCADE,
-    task_id       TEXT NOT NULL,
-    role          TEXT NOT NULL,
-    provider      TEXT NOT NULL,
-    model         TEXT NOT NULL,
-    family        TEXT NOT NULL,
-    input_tokens  INTEGER NOT NULL DEFAULT 0,
-    output_tokens INTEGER NOT NULL DEFAULT 0,
-    cached_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd      REAL NOT NULL DEFAULT 0.0,
-    latency_ms    REAL NOT NULL DEFAULT 0.0,
-    created_at    TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS notifications_outbox (
-    event_id     TEXT PRIMARY KEY,
-    kind         TEXT NOT NULL,
-    fingerprint  TEXT NOT NULL UNIQUE,
-    payload_json TEXT NOT NULL,
-    status       TEXT NOT NULL DEFAULT 'pending',
-    execution_id TEXT,
-    created_at   TEXT NOT NULL,
-    sent_at      TEXT,
-    acked_at     TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_status_prio ON tasks(status, priority DESC, ev_score DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_case ON tasks(case_id);
-CREATE INDEX IF NOT EXISTS idx_scope_assets_prog ON scope_assets(program_key);
-CREATE INDEX IF NOT EXISTS idx_cost_case_created ON cost_ledger(case_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_outbox_status ON notifications_outbox(status);
-"""
 
 
 def _iso(dt: Optional[datetime]) -> Optional[str]:
@@ -237,15 +85,17 @@ class Store:
             raise StoreBindingError("Store refuses in-memory SQLite databases; pass a concrete file path")
         self.db_path = Path(raw).expanduser().resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._writer = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.execute("PRAGMA busy_timeout=30000")
+            inspect_schema(self.conn, allow_empty=True)
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.verify_binding(self.conn)
-            self.conn.executescript(CORE_SCHEMA_SQL)
+            migrate(self.conn, CORE_SCHEMA_SQL)
         except BaseException:
             with contextlib.suppress(Exception):
                 self.conn.close()
@@ -277,19 +127,22 @@ class Store:
 
     @contextlib.contextmanager
     def write_txn(self) -> Iterator[sqlite3.Connection]:
-        self.verify_binding()
-        if getattr(self.conn, "in_transaction", False):
-            yield self.conn
-            return
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self.conn
-        except BaseException:
-            with contextlib.suppress(sqlite3.OperationalError):
-                self.conn.execute("ROLLBACK")
-            raise
-        else:
-            self.conn.execute("COMMIT")
+        # check_same_thread=False does not give each thread its own transaction.
+        with self._writer:
+            self.verify_binding()
+            nested = self.conn.in_transaction
+            self.conn.execute("SAVEPOINT nested_write" if nested else "BEGIN IMMEDIATE")
+            try:
+                yield self.conn
+                self.conn.execute("RELEASE nested_write" if nested else "COMMIT")
+            except BaseException:
+                if self.conn.in_transaction:
+                    if nested:
+                        self.conn.execute("ROLLBACK TO nested_write")
+                        self.conn.execute("RELEASE nested_write")
+                    else:
+                        self.conn.rollback()
+                raise
 
     # --- Programs & scope diffs ---
 
@@ -604,6 +457,10 @@ class Store:
     # --- Approvals (atomic single-use) ---
 
     def save_approval(self, approval: ApprovalRecord) -> None:
+        if approval.approved_at.utcoffset() is None:
+            raise ValueError("approval time must be timezone-aware")
+        if type(approval.approved) is not bool or type(approval.consumed) is not bool:
+            raise ValueError("approval flags must be boolean")
         with self.write_txn():
             self.conn.execute(
                 """
@@ -625,6 +482,19 @@ class Store:
                 ),
             )
 
+    def revoke_approval(self, approval_id: str, *, now: Optional[datetime] = None) -> bool:
+        """Revoke an unused decision without removing its audit history."""
+        current = now or utc_now()
+        if current.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        with self.write_txn():
+            return self.conn.execute(
+                """UPDATE approvals SET approved = 0, revoked_at = ?
+                   WHERE approval_id = ? AND approved = 1 AND consumed = 0
+                     AND revoked_at IS NULL AND expired_at IS NULL""",
+                (_iso(current), approval_id),
+            ).rowcount == 1
+
     def consume_approval_atomic(
         self,
         approval_id: str,
@@ -633,56 +503,50 @@ class Store:
         finding_id: str,
         scope_hash: str,
         now: Optional[datetime] = None,
-        max_age: timedelta = timedelta(hours=24),
+        max_age: timedelta = CEILING,
     ) -> bool:
-        """Atomically verify freshness (<= 24h, non-future) and consume an owner approval."""
+        """Check under a write lock, then record a single terminal transition."""
         current = now or utc_now()
-        if current.tzinfo is None:
+        if current.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
         with self.write_txn():
             row = self.conn.execute(
-                """
-                SELECT approved_at
-                FROM approvals
-                WHERE approval_id = ?
-                  AND case_id = ?
-                  AND finding_id = ?
-                  AND approver = 'owner'
-                  AND action = 'submit-public-report'
-                  AND approved = 1
-                  AND consumed = 0
-                  AND scope_hash = ?
-                """,
-                (approval_id, case_id, finding_id, scope_hash),
+                """SELECT a.* FROM approvals AS a JOIN cases AS c ON c.case_id = a.case_id
+                   WHERE a.approval_id = ? AND c.scope_hash = a.scope_hash
+                     AND a.expired_at IS NULL AND a.revoked_at IS NULL
+                     AND a.consumed = 0 AND a.approved = 1""",
+                (approval_id,),
             ).fetchone()
-            if row is None or not row["approved_at"]:
+            if row is None:
                 return False
             try:
-                raw_ts = str(row["approved_at"]).strip()
-                approved_dt = datetime.fromisoformat(raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts)
-            except ValueError:
+                stamp = datetime.fromisoformat(row["approved_at"])
+            except (TypeError, ValueError):
                 return False
-            if approved_dt.tzinfo is None:
+            if stamp.utcoffset() is None:
                 return False
-            age = current - approved_dt
-            if age < timedelta(0) or age > max_age:
+            if current.astimezone(timezone.utc) - stamp > CEILING:
+                self.conn.execute(
+                    "UPDATE approvals SET approved = 0, expired_at = ? WHERE approval_id = ?",
+                    (_iso(current), approval_id),
+                )
                 return False
-            cur = self.conn.execute(
-                """
-                UPDATE approvals
-                SET consumed = 1, consumed_at = ?
-                WHERE approval_id = ?
-                  AND case_id = ?
-                  AND finding_id = ?
-                  AND approver = 'owner'
-                  AND action = 'submit-public-report'
-                  AND approved = 1
-                  AND consumed = 0
-                  AND scope_hash = ?
-                """,
-                (_iso(current), approval_id, case_id, finding_id, scope_hash),
+            record = ApprovalRecord(
+                approval_id=row["approval_id"], case_id=row["case_id"], finding_id=row["finding_id"],
+                approver=row["approver"], action=row["action"], approved=row["approved"] == 1,
+                consumed=row["consumed"] != 0, scope_hash=row["scope_hash"], approved_at=stamp,
             )
-            return cur.rowcount == 1
+            if not permits_consumption(
+                record, case_id=case_id, finding_id=finding_id, scope_hash=scope_hash,
+                revoked=row["revoked_at"] is not None, now=current, max_age=max_age,
+            ):
+                return False
+            return self.conn.execute(
+                """UPDATE approvals SET consumed = 1, consumed_at = ?
+                   WHERE approval_id = ? AND approved = 1 AND consumed = 0
+                     AND revoked_at IS NULL AND expired_at IS NULL""",
+                (_iso(current), approval_id),
+            ).rowcount == 1
 
     # --- Cost Ledger ---
 

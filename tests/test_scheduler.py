@@ -26,8 +26,8 @@ class ScoutSchedulerTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         now = datetime.datetime(2026, 11, 11, 12, tzinfo=datetime.timezone.utc)
-        args = module.build_command(now, Path('/home/example/bounty-workspace'))
-        for value in ('bug-bounty', 'bounty-scout', 'dir:/home/example/bounty-workspace/cases/scout-2026-11-11T12',
+        args = module.build_command(now, Path('/tmp/synthetic/bounty-workspace'))
+        for value in ('bug-bounty', 'bounty-scout', 'dir:/tmp/synthetic/bounty-workspace/cases/scout-2026-11-11T12',
                       'bounty-scout:2026-11-11T12', '3h', '3', 'blocked'):
             self.assertIn(value, args)
         self.assertEqual(args[args.index('--initial-status') + 1], 'blocked')

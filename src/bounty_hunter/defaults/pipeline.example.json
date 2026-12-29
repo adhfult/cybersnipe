@@ -1,0 +1,12 @@
+{
+  "pipeline": {
+    "dispatch_enabled": false,
+    "cron_paused": true,
+    "allow_active_testing_default": false,
+    "dedicated_board": "bug-bounty",
+    "max_scope_age_hours": 24,
+    "max_review_age_hours": 24,
+    "max_approval_age_hours": 24,
+    "poll_interval_seconds": 5.0
+  }
+}

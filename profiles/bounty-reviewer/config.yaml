@@ -1,56 +1,5 @@
-model:
-  # Gemini 4 Neon reviews and verifies findings. The reviewer's job is to *disbelieve* a
-  # confident packet, verify PoCs/scope/severity rigorously, and fix issues before submission.
-  default: deepseek-v4.1-flash
-  provider: opencode-go
-  aliases:
-    v-glm: opencode-go/glm-5.3
-    v-deepseek: opencode-go/deepseek-v4.1-flash
-    r-driver: openai-codex/gpt-6.1-terra
-    r-builder: openai-codex/gpt-6.1-sol
-    r-builder-alt: anthropic/claude-sonnet-5-5
-    r-escalate: anthropic/claude-opus-5-5
-    r-escalate-alt: openai-codex/gpt-6-astra
-    r-planner: anthropic/claude-opus-5-5
-    r-planner-alt: openai-codex/gpt-6.1-sol
-    r-reviewer: anthropic/claude-sonnet-5-5
-    r-reviewer-alt: openai-codex/gpt-6.1-sol
-    r-writer: anthropic/claude-sonnet-5-5
-    r-writer-alt: openai-codex/gpt-6.1-terra
-    r-worker: alibaba/deepseek-v4.1-flash-1017
-    r-worker-alt1: opencode-go/glm-5.3
-    r-worker-alt2: anthropic/claude-haiku-5-5
-    r-research-gather: openai-codex/gpt-6.1-terra
-    r-research-synth: anthropic/claude-sonnet-5-5
-    r-bulk: openai-codex/gpt-6-luna
-    r-bulk-alt1: alibaba/deepseek-v4.1-flash-1017
-    r-bulk-alt2: alibaba/qwen3.8-flash
-    r-longctx: anthropic/claude-sonnet-5-5
-    r-longctx-alt: anthropic/claude-opus-5-5
-    r-debug: openai-codex/gpt-6.1-sol
-    r-security: anthropic/claude-opus-5-5
-    r-security-alt: openai-codex/gpt-6.1-sol
-    r-logsum: openai-codex/gpt-6-luna
-    r-logsum-alt: anthropic/claude-haiku-5-5
-    r-glm: opencode-go/glm-5.3
-    r-glm-flash: opencode-go/glm-5.3
-    x-sol: openai-codex/gpt-6.1-sol
-    x-terra: openai-codex/gpt-6.1-terra
-    x-astra: openai-codex/gpt-6-astra
-    x-luna: openai-codex/gpt-6-luna
-    x-opus: anthropic/claude-opus-5-5
-    x-sonnet: anthropic/claude-sonnet-5-5
-    x-haiku: anthropic/claude-haiku-5-5
-    x-deepseek: alibaba/deepseek-v4.1-flash-1017
-    x-glm: opencode-go/glm-5.3
-    x-glm-flash: opencode-go/glm-5.3
-    x-qwen-max: alibaba/qwen3.8-max
-    x-qwen-flash: alibaba/qwen3.8-flash
-  fallback_providers:
-    - provider: openai-codex
-      model: gpt-6.2-sol
-    - provider: opencode-go
-      model: deepseek-v4-pro
+# Select the model and provider locally. No bundled fallback accounts.
+fallback_providers: []
 _config_version: 57
 plugins:
   enabled:
@@ -121,30 +70,3 @@ terminal:
 browser:
   engine: lightpanda
   inactivity_timeout: 120
-
-moa:
-  presets:
-    default:
-      reference_models:
-        - provider: opencode-go
-          model: deepseek-v4.1-flash
-        - provider: anthropic
-          model: claude-sonnet-5-5
-        - provider: openai-codex
-          model: gpt-6.2-sol
-      aggregator:
-        provider: opencode-go
-        model: deepseek-v4.1-flash
-      enabled: true
-
-delegation:
-  # Neon leads review/fixing and delegates quick lookup/fixture sub-tasks to DeepSeek.
-  provider: opencode-go
-  model: deepseek-v4.1-flash
-
-# Top-level fallback chain read by the CLI.
-fallback_providers:
-  - provider: openai-codex
-    model: gpt-6.2-sol
-  - provider: opencode-go
-    model: deepseek-v4-pro

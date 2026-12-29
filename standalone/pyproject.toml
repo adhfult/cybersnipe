@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "workspace-care"
+version = "0.3.0"
+description = "Local workspace health, backup verification and diagnostic history"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+workspace-care = "workspace_care.maintenance:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+workspace_care = ["dashboard.css", "defaults/pipeline.example.json"]

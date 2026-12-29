@@ -10,15 +10,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).parents[1]
-sys.path.insert(0, str(HERE / 'scripts'))
 # The real kanban layer lives in the Hermes installation. Importing it directly
 # (rather than through hermes_bootstrap) keeps the suite runnable when the
 # installation is read-only: bootstrap takes dependency leases and writes there.
 HERMES_AGENT_DIR = os.environ.get('HERMES_AGENT_DIR', str(Path.home() / '.hermes' / 'hermes-agent'))
 if HERMES_AGENT_DIR not in sys.path:
     sys.path.insert(0, HERMES_AGENT_DIR)
-import handoff_guard as guard  # noqa: E402
+from scripts import handoff_guard as guard  # noqa: E402
 
 NOW = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
 ROOT = guard.SHARED_WORKSPACE

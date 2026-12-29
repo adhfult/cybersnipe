@@ -1,0 +1,305 @@
+{
+  "aiohappyeyeballs==2.7.1": {
+    "expression": "PSF-2.0",
+    "source": "license"
+  },
+  "aiohttp==3.14.5": {
+    "expression": "Apache-2.0 AND MIT",
+    "source": "license_expression"
+  },
+  "aiosignal==1.4.0": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "annotated-types==0.9.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "anyio==4.16.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "attrs==26.1.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "boto3==1.45.9": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "botocore==1.45.9": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "cachetools==7.3.6": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "certifi==2026.11.20": {
+    "expression": "MPL-2.0",
+    "source": "license"
+  },
+  "charset-normalizer==3.5.3": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "click==8.5.1": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "colorama==0.4.6": {
+    "expression": "BSD-3-Clause",
+    "hash": "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+    "source": "wheel"
+  },
+  "fastuuid==0.14.0": {
+    "expression": "BSD-3-Clause",
+    "hash": "sha256:9579618be6280700ae36ac42c3efd157049fe4dd40ca49b021280481c78c3176",
+    "source": "wheel"
+  },
+  "filelock==4.7.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "frozenlist==1.8.0": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "fsspec==2026.9.0": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "h11==0.16.0": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "h2==4.4.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "hf-xet==1.8.2": {
+    "expression": "Apache-2.0",
+    "source": "license_expression"
+  },
+  "hpack==4.2.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "httpcore2==2.18.4": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "httpcore==1.0.9": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "httpx2-jsfetch==1.0": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "httpx2==2.18.4": {
+    "expression": "BSD-3-Clause AND MIT",
+    "source": "license_expression"
+  },
+  "httpx==0.29.0": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "huggingface-hub==2.8.0": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "hyperframe==6.2.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "hypothesis==6.179.0": {
+    "expression": "MPL-2.0",
+    "source": "license_expression"
+  },
+  "idna==3.22": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "importlib-metadata==8.9.0": {
+    "expression": "Apache-2.0",
+    "source": "license_expression"
+  },
+  "iniconfig==2.3.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "jinja2==3.1.6": {
+    "expression": "BSD-3-Clause",
+    "hash": "sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67",
+    "source": "wheel"
+  },
+  "jiter==0.21.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "jmespath==1.1.0": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "jsonschema-specifications==2025.9.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "jsonschema==4.26.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "litellm==1.115.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "markupsafe==3.0.4": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "multidict==7.3.0": {
+    "expression": "Apache-2.0",
+    "source": "license_expression"
+  },
+  "openai==3.76.1": {
+    "expression": "Apache-2.0",
+    "source": "license_expression"
+  },
+  "packaging==26.4": {
+    "expression": "Apache-2.0 OR BSD-2-Clause",
+    "source": "license_expression"
+  },
+  "pluggy==1.7.0": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "propcache==0.5.4": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "pydantic-core==2.50.5": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "pydantic-settings==2.16.4": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "pydantic==2.14.4": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "pygments==2.21.1": {
+    "expression": "BSD-2-Clause",
+    "source": "license_expression"
+  },
+  "pytest-asyncio==1.5.0": {
+    "expression": "Apache-2.0",
+    "source": "license_expression"
+  },
+  "pytest==9.2.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "python-dateutil==4.0.0": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "python-dotenv==1.2.5": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "pyyaml==6.0.5": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "referencing==0.37.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "regex==2026.12.31": {
+    "expression": "Apache-2.0 AND CNRI-Python",
+    "source": "license_expression"
+  },
+  "requests==2.34.2": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "rpds-py==2026.12.2": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "rpds-py==2026.9.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "ruamel-yaml==0.19.1": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "s3transfer==0.19.5": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "setuptools==84.2.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "sniffio==1.3.1": {
+    "expression": "MIT OR Apache-2.0",
+    "source": "license"
+  },
+  "sortedcontainers==2.4.0": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "tiktoken==0.14.0": {
+    "expression": "MIT",
+    "source": "license"
+  },
+  "tokenizers==0.23.3": {
+    "name": "Apache Software License",
+    "source": "classifier"
+  },
+  "tqdm==4.70.2": {
+    "expression": "MPL-2.0 AND MIT",
+    "source": "license"
+  },
+  "truststore==0.10.5": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "typing-extensions==4.16.0": {
+    "expression": "PSF-2.0",
+    "source": "license_expression"
+  },
+  "typing-inspection==0.4.5": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "tzdata==2026.6": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "urllib3==2.8.1": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "websockets==17.4": {
+    "expression": "BSD-3-Clause",
+    "source": "license_expression"
+  },
+  "wheel==0.48.0": {
+    "expression": "MIT",
+    "source": "license_expression"
+  },
+  "yarl==1.25.1": {
+    "expression": "Apache-2.0",
+    "source": "license"
+  },
+  "zipp==4.1.2": {
+    "expression": "MIT",
+    "source": "license_expression"
+  }
+}

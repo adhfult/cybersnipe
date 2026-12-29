@@ -1,21 +1,15 @@
 """A reviewer that finishes without a decision must not count as a review.
 
-The Chainlink review card completed having written only a sha256 pin-check. It did real work,
-then marked itself done without judging distinctness, duplicate risk or severity. The board read
-"reviewed" and nothing downstream could tell the difference.
-
 These tests pin the gate: no decision, stale decision, empty or malformed decision all refuse.
 """
 import json
 import os
-import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
-import review_guard
+from scripts import review_guard
 
 
 def case(tmp, *, research=True, verdict=None, name='review.md', age_offset=0.0):
@@ -113,18 +107,13 @@ class ReviewGuardTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn('does not exist', msg)
 
-    def test_real_chainlink_case_has_no_verdict(self):
-        # The case that exposed this: reviewer wrote review_pincheck.json only.
-        import os
-        chainlink = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-workspace'))) / 'cases' / 'research-chainlink'
-        try:
-            present = chainlink.is_dir()
-        except OSError:
-            present = False
-        if not present:
-            self.skipTest('chainlink case not present')
-        ok, msg = review_guard.verify_or_explain(chainlink)
-        self.assertFalse(ok, msg)
+    def test_pin_check_alone_is_not_a_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = case(tmp)
+            (folder / "review_pincheck.json").write_text(json.dumps({"verified": True}))
+            ok, message = review_guard.verify_or_explain(folder)
+            self.assertFalse(ok, message)
+            self.assertIn("no review.md", message)
 
 
 if __name__ == '__main__':

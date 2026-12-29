@@ -89,7 +89,7 @@ class PreDeployHardeningTests(unittest.TestCase):
             self.assertEqual(len(parsed["roles"]["second_opinion"]["candidates"]), 2)
 
             # Default example configs must have ZERO 'fail' diagnostics
-            diags = validate_configs(ws, env={"DEEPSEEK_API_KEY": "x", "ANTHROPIC_API_KEY": "x", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"})
+            diags = validate_configs(ws, allow_example_fallback=True, env={"DEEPSEEK_API_KEY": "x", "ANTHROPIC_API_KEY": "x", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"})
             fails = [d for d in diags if d.level == "fail"]
             self.assertEqual(fails, [], f"unexpected config failures: {fails}")
 

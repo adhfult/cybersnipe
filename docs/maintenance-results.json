@@ -1,0 +1,57 @@
+{
+  "research": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "imports": {
+      "runs": 7,
+      "top_median_self_us": {
+        "typing": 3934,
+        "ipaddress": 3418,
+        "inspect": 3380,
+        "importlib.resources.abc": 2299,
+        "ast": 2050,
+        "bounty_hunter.core.capabilities": 1896,
+        "bounty_hunter.core.settings": 1633,
+        "enum": 1521,
+        "argparse": 1490,
+        "dis": 1463
+      }
+    },
+    "reloads": {
+      "reads": 10000,
+      "edits": 100,
+      "live_bytes_every_2000": [
+        431226,
+        433414,
+        433682,
+        434068,
+        434572
+      ],
+      "real_seconds": 13.59
+    },
+    "simulated_day": {
+      "simulated_hours": 24,
+      "checks": 289,
+      "interval_s": 300,
+      "real_seconds": 2.59
+    }
+  },
+  "overlay": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "large_backup": {
+      "bytes": 1091854336,
+      "snapshot_s": 2.41,
+      "checkup_s": 2.346
+    }
+  },
+  "tmpfs": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "large_backup": {
+      "bytes": 1091854336,
+      "snapshot_s": 1.038,
+      "checkup_s": 2.303
+    }
+  }
+}

@@ -1,0 +1,87 @@
+namespace auditstream
+
+struct Stats {
+    rows: u64 = 0, rejected: u64 = 0, failures: u64 = 0,
+    elapsed: u64 = 0, changes: u64 = 0, last: u8 = 0
+}
+
+// The tail is private. Only a status and a checked integer may leave this function.
+fn parse(line: [u8]) -> Option<(u8, u64)> {
+    if line.len() < 5 || line.len() > 255 { return .None }
+    if (line[0] != 'O' && line[0] != 'E') || line[1] != ',' { return .None }
+    let pos: u64 = 2
+    let value: u64 = 0
+    while pos < line.len() && line[pos] != ',' {
+        let digit = line[pos]
+        if pos >= 8 || digit < '0' || digit > '9' { return .None }
+        value = value * 10 + (digit - '0').to_u64()
+        pos += 1
+    }
+    if pos == 2 || pos + 1 >= line.len() { return .None }
+    try { std.bytes.validate_utf8(line[pos + 1..])? } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((line[0], value))
+}
+
+fn accept(line: [u8], redact: bool, mut stats: Stats, mut out: std.bytes.Bytes) {
+    let .Some(row) = parse(line) else {
+        stats.rejected += 1
+        return
+    }
+    let kind = row.0
+    let ms = row.1
+    if redact {
+        out.push_str("{\"status\":\"")
+        out.push_byte(kind)
+        out.push_str("\",\"ms\":")
+        out.push_u64(ms)
+        out.push_str("}\n")
+        return
+    }
+    stats.rows += 1
+    stats.elapsed += ms
+    if kind == 'E' { stats.failures += 1 }
+    if stats.last != 0 && kind != stats.last { stats.changes += 1 }
+    stats.last = kind
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let line = std.bytes.Bytes.with_capacity(256)
+    let out = std.bytes.Bytes.with_capacity(65600)
+    let stats = Stats {}
+    let mode: u8 = 0
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        for x in input.view_of() {
+            if mode == 0 {
+                if x != 'R' && x != 'S' { return 2 }
+                mode = x
+            } else if x == '\n' {
+                accept(line, mode == 'R', mut stats, mut out)
+                line.clear()
+                if out.len() >= 65536 {
+                    std.sys.Stdio.write_out(out)?
+                    out.clear()
+                }
+            } else if line.len() < 256 {
+                line.push_byte(x)
+            }
+        }
+        input.clear()
+    }
+    if mode == 0 { return 2 }
+    if line.len() > 0 { stats.rejected += 1 }
+    if mode == 'S' {
+        out.push_str("${stats.rows},${stats.rejected},${stats.failures},${stats.elapsed},${stats.changes}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+test "strict header and private tail" {
+    assert parse(b"O,000012,note") is .Some(_)
+    assert parse(b"O,1234567,other") is .None
+    assert parse(b"E,,note") is .None
+    assert parse(b"E,9,") is .None
+}

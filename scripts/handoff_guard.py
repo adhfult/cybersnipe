@@ -33,9 +33,11 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import pipeline_guard  # noqa: E402
-import scope_guard  # noqa: E402
+if __package__:
+    from . import pipeline_guard, scope_guard
+else:
+    import pipeline_guard
+    import scope_guard
 
 DEDICATED_BOARD = 'bug-bounty'
 SHARED_WORKSPACE = Path(os.environ.get('BOUNTY_WORKSPACE', str(Path.home() / 'bounty-workspace')))

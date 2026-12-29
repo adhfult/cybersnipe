@@ -1,0 +1,683 @@
+{
+  "schema": 1,
+  "with_soak": {
+    "original": {
+      "schema": 2,
+      "python": "3.12.14",
+      "sqlite": "3.53.1",
+      "architecture": "x86_64",
+      "fresh_status": {
+        "n": 21,
+        "median_ms": 120.8274,
+        "p95_ms": 276.1088,
+        "max_ms": 281.0934,
+        "stdev_ms": 58.4465
+      },
+      "fresh_import": {
+        "n": 11,
+        "median_ms": 165.3577,
+        "p95_ms": 216.7477,
+        "max_ms": 216.7477,
+        "stdev_ms": 33.0874
+      },
+      "defaults_load": {
+        "n": 101,
+        "median_ms": 0.8844,
+        "p95_ms": 2.1913,
+        "max_ms": 4.8706,
+        "stdev_ms": 0.7226
+      },
+      "validation": {
+        "n": 101,
+        "median_ms": 0.7096,
+        "p95_ms": 2.648,
+        "max_ms": 4.2683,
+        "stdev_ms": 0.7001
+      },
+      "warm_status": {
+        "n": 101,
+        "median_ms": 2.9031,
+        "p95_ms": 7.6103,
+        "max_ms": 14.9567,
+        "stdev_ms": 2.2757
+      },
+      "store_close": {
+        "n": 31,
+        "median_ms": 0.0578,
+        "p95_ms": 0.1784,
+        "max_ms": 0.3874,
+        "stdev_ms": 0.0614
+      },
+      "local_events_1": {
+        "n": 11,
+        "median_ms": 0.6328,
+        "p95_ms": 2.5201,
+        "max_ms": 2.5201,
+        "stdev_ms": 0.6695,
+        "sql": {
+          "PRAGMA": 3,
+          "BEGIN": 3,
+          "SELECT": 2,
+          "COMMIT": 3,
+          "UPDATE": 2
+        },
+        "peak_python_bytes": 9154
+      },
+      "local_events_100": {
+        "n": 11,
+        "median_ms": 49.105,
+        "p95_ms": 94.9733,
+        "max_ms": 94.9733,
+        "stdev_ms": 20.0424,
+        "sql": {
+          "PRAGMA": 201,
+          "BEGIN": 201,
+          "SELECT": 2,
+          "COMMIT": 201,
+          "UPDATE": 200
+        },
+        "peak_python_bytes": 75811
+      },
+      "peak_rss_kib_linux": 21188,
+      "p95_limits_ms": {
+        "fresh_status": 250,
+        "defaults_load": 10,
+        "validation": 50
+      },
+      "over_budget": [
+        "fresh_status"
+      ]
+    },
+    "updated": {
+      "schema": 2,
+      "python": "3.12.14",
+      "sqlite": "3.53.1",
+      "architecture": "x86_64",
+      "fresh_status": {
+        "n": 21,
+        "median_ms": 114.2464,
+        "p95_ms": 266.4038,
+        "max_ms": 298.35,
+        "stdev_ms": 61.4672
+      },
+      "fresh_import": {
+        "n": 11,
+        "median_ms": 114.825,
+        "p95_ms": 167.6231,
+        "max_ms": 167.6231,
+        "stdev_ms": 25.7668
+      },
+      "defaults_load": {
+        "n": 101,
+        "median_ms": 0.1677,
+        "p95_ms": 0.4839,
+        "max_ms": 0.636,
+        "stdev_ms": 0.1075
+      },
+      "validation": {
+        "n": 101,
+        "median_ms": 0.2764,
+        "p95_ms": 0.8848,
+        "max_ms": 1.5336,
+        "stdev_ms": 0.2396
+      },
+      "warm_status": {
+        "n": 101,
+        "median_ms": 1.3245,
+        "p95_ms": 3.4048,
+        "max_ms": 4.3857,
+        "stdev_ms": 0.8913
+      },
+      "store_close": {
+        "n": 31,
+        "median_ms": 0.063,
+        "p95_ms": 0.3387,
+        "max_ms": 1.1862,
+        "stdev_ms": 0.2032
+      },
+      "local_events_1": {
+        "n": 11,
+        "median_ms": 0.6792,
+        "p95_ms": 3.3299,
+        "max_ms": 3.3299,
+        "stdev_ms": 0.806,
+        "sql": {
+          "PRAGMA": 3,
+          "BEGIN": 3,
+          "SELECT": 2,
+          "COMMIT": 3,
+          "UPDATE": 2
+        },
+        "peak_python_bytes": 9154
+      },
+      "local_events_100": {
+        "n": 11,
+        "median_ms": 25.1629,
+        "p95_ms": 43.4217,
+        "max_ms": 43.4217,
+        "stdev_ms": 8.7963,
+        "sql": {
+          "PRAGMA": 201,
+          "BEGIN": 201,
+          "SELECT": 2,
+          "COMMIT": 201,
+          "UPDATE": 200
+        },
+        "peak_python_bytes": 75484
+      },
+      "peak_rss_kib_linux": 19960,
+      "p95_limits_ms": {
+        "fresh_status": 250,
+        "defaults_load": 10,
+        "validation": 50
+      },
+      "over_budget": [
+        "fresh_status"
+      ]
+    }
+  },
+  "after_soak": {
+    "original": {
+      "schema": 2,
+      "python": "3.12.14",
+      "sqlite": "3.53.1",
+      "architecture": "x86_64",
+      "fresh_status": {
+        "n": 21,
+        "median_ms": 124.339,
+        "p95_ms": 158.6442,
+        "max_ms": 219.5174,
+        "stdev_ms": 27.4134
+      },
+      "fresh_import": {
+        "n": 11,
+        "median_ms": 165.47,
+        "p95_ms": 285.5842,
+        "max_ms": 285.5842,
+        "stdev_ms": 42.2794
+      },
+      "defaults_load": {
+        "n": 101,
+        "median_ms": 0.8651,
+        "p95_ms": 2.0775,
+        "max_ms": 3.162,
+        "stdev_ms": 0.4802
+      },
+      "validation": {
+        "n": 101,
+        "median_ms": 0.9167,
+        "p95_ms": 1.6095,
+        "max_ms": 2.914,
+        "stdev_ms": 0.3712
+      },
+      "warm_status": {
+        "n": 101,
+        "median_ms": 2.4646,
+        "p95_ms": 4.8567,
+        "max_ms": 16.3318,
+        "stdev_ms": 1.8561
+      },
+      "store_close": {
+        "n": 31,
+        "median_ms": 0.0626,
+        "p95_ms": 0.3953,
+        "max_ms": 0.5703,
+        "stdev_ms": 0.1124
+      },
+      "local_events_1": {
+        "n": 11,
+        "median_ms": 0.7821,
+        "p95_ms": 1.0178,
+        "max_ms": 1.0178,
+        "stdev_ms": 0.1256,
+        "sql": {
+          "PRAGMA": 3,
+          "BEGIN": 3,
+          "SELECT": 2,
+          "COMMIT": 3,
+          "UPDATE": 2
+        },
+        "peak_python_bytes": 9154
+      },
+      "local_events_100": {
+        "n": 11,
+        "median_ms": 25.05,
+        "p95_ms": 34.1289,
+        "max_ms": 34.1289,
+        "stdev_ms": 4.3352,
+        "sql": {
+          "PRAGMA": 201,
+          "BEGIN": 201,
+          "SELECT": 2,
+          "COMMIT": 201,
+          "UPDATE": 200
+        },
+        "peak_python_bytes": 75652
+      },
+      "peak_rss_kib_linux": 20924,
+      "p95_limits_ms": {
+        "fresh_status": 250,
+        "defaults_load": 10,
+        "validation": 50
+      },
+      "over_budget": []
+    },
+    "updated": {
+      "schema": 2,
+      "python": "3.12.14",
+      "sqlite": "3.53.1",
+      "architecture": "x86_64",
+      "fresh_status": {
+        "n": 21,
+        "median_ms": 96.4235,
+        "p95_ms": 158.2672,
+        "max_ms": 164.7547,
+        "stdev_ms": 24.51
+      },
+      "fresh_import": {
+        "n": 11,
+        "median_ms": 164.7874,
+        "p95_ms": 173.5421,
+        "max_ms": 173.5421,
+        "stdev_ms": 24.764
+      },
+      "defaults_load": {
+        "n": 101,
+        "median_ms": 0.2228,
+        "p95_ms": 0.514,
+        "max_ms": 0.6922,
+        "stdev_ms": 0.1266
+      },
+      "validation": {
+        "n": 101,
+        "median_ms": 0.1997,
+        "p95_ms": 0.4846,
+        "max_ms": 0.7372,
+        "stdev_ms": 0.1186
+      },
+      "warm_status": {
+        "n": 101,
+        "median_ms": 1.2783,
+        "p95_ms": 2.9112,
+        "max_ms": 5.1806,
+        "stdev_ms": 0.7131
+      },
+      "store_close": {
+        "n": 31,
+        "median_ms": 0.0617,
+        "p95_ms": 0.2121,
+        "max_ms": 0.4107,
+        "stdev_ms": 0.07
+      },
+      "local_events_1": {
+        "n": 11,
+        "median_ms": 0.7682,
+        "p95_ms": 3.2336,
+        "max_ms": 3.2336,
+        "stdev_ms": 0.7211,
+        "sql": {
+          "PRAGMA": 3,
+          "BEGIN": 3,
+          "SELECT": 2,
+          "COMMIT": 3,
+          "UPDATE": 2
+        },
+        "peak_python_bytes": 9154
+      },
+      "local_events_100": {
+        "n": 11,
+        "median_ms": 23.772,
+        "p95_ms": 37.0589,
+        "max_ms": 37.0589,
+        "stdev_ms": 7.6024,
+        "sql": {
+          "PRAGMA": 201,
+          "BEGIN": 201,
+          "SELECT": 2,
+          "COMMIT": 201,
+          "UPDATE": 200
+        },
+        "peak_python_bytes": 75879
+      },
+      "peak_rss_kib_linux": 19952,
+      "p95_limits_ms": {
+        "fresh_status": 250,
+        "defaults_load": 10,
+        "validation": 50
+      },
+      "over_budget": []
+    }
+  },
+  "soak": {
+    "schema": 1,
+    "cycles": 1070,
+    "seconds": 300.029,
+    "cpu_seconds": 22.132,
+    "interval_seconds": 0.25,
+    "initial": {
+      "fds": 4,
+      "rss_bytes": 16510976,
+      "live_python_bytes": 351587,
+      "files": 3,
+      "disk_bytes": 159744
+    },
+    "max_sampled": {
+      "fds": 4,
+      "rss_bytes": 16986112,
+      "live_python_bytes": 786829,
+      "files": 3,
+      "disk_bytes": 159744
+    },
+    "final": {
+      "fds": 4,
+      "rss_bytes": 16986112,
+      "live_python_bytes": 786829,
+      "files": 3,
+      "disk_bytes": 159744
+    },
+    "peak_python_bytes": 1213444,
+    "stable": true
+  },
+  "stream": [
+    {
+      "schema": 1,
+      "machine": "x86_64",
+      "python": "3.12.14",
+      "runs": 21,
+      "rows": 100000,
+      "input_bytes": 4332171,
+      "jsonl_bytes": 2420253,
+      "executables_bytes": {
+        "rust": 399872,
+        "blood25": 235848,
+        "blood26": 231752
+      },
+      "workloads": {
+        "summary": {
+          "python": {
+            "median_ms": 174.908,
+            "p95_ms": 223.562,
+            "cpu_median_ms": 174.325,
+            "peak_rss_kib": 7552
+          },
+          "rust": {
+            "median_ms": 15.991,
+            "p95_ms": 32.284,
+            "cpu_median_ms": 15.115,
+            "peak_rss_kib": 1112
+          },
+          "blood25": {
+            "median_ms": 16.086,
+            "p95_ms": 22.557,
+            "cpu_median_ms": 15.789,
+            "peak_rss_kib": 900
+          },
+          "blood26": {
+            "median_ms": 15.386,
+            "p95_ms": 21.721,
+            "cpu_median_ms": 14.963,
+            "peak_rss_kib": 936
+          }
+        },
+        "redaction": {
+          "python": {
+            "median_ms": 157.003,
+            "p95_ms": 219.187,
+            "cpu_median_ms": 156.526,
+            "peak_rss_kib": 7680
+          },
+          "rust": {
+            "median_ms": 22.17,
+            "p95_ms": 28.717,
+            "cpu_median_ms": 21.822,
+            "peak_rss_kib": 1056
+          },
+          "blood25": {
+            "median_ms": 17.131,
+            "p95_ms": 25.88,
+            "cpu_median_ms": 16.8,
+            "peak_rss_kib": 940
+          },
+          "blood26": {
+            "median_ms": 19.223,
+            "p95_ms": 46.318,
+            "cpu_median_ms": 18.567,
+            "peak_rss_kib": 948
+          }
+        }
+      }
+    },
+    {
+      "schema": 1,
+      "machine": "x86_64",
+      "python": "3.12.14",
+      "runs": 21,
+      "rows": 100000,
+      "input_bytes": 4332171,
+      "jsonl_bytes": 2420253,
+      "executables_bytes": {
+        "rust": 399872,
+        "blood25": 235848,
+        "blood26": 231752
+      },
+      "workloads": {
+        "summary": {
+          "python": {
+            "median_ms": 147.949,
+            "p95_ms": 191.275,
+            "cpu_median_ms": 147.49,
+            "peak_rss_kib": 7552
+          },
+          "rust": {
+            "median_ms": 16.053,
+            "p95_ms": 21.323,
+            "cpu_median_ms": 15.577,
+            "peak_rss_kib": 1100
+          },
+          "blood25": {
+            "median_ms": 14.067,
+            "p95_ms": 25.79,
+            "cpu_median_ms": 13.583,
+            "peak_rss_kib": 936
+          },
+          "blood26": {
+            "median_ms": 15.396,
+            "p95_ms": 28.514,
+            "cpu_median_ms": 14.699,
+            "peak_rss_kib": 936
+          }
+        },
+        "redaction": {
+          "python": {
+            "median_ms": 181.831,
+            "p95_ms": 246.459,
+            "cpu_median_ms": 180.955,
+            "peak_rss_kib": 7680
+          },
+          "rust": {
+            "median_ms": 29.383,
+            "p95_ms": 50.871,
+            "cpu_median_ms": 28.088,
+            "peak_rss_kib": 1116
+          },
+          "blood25": {
+            "median_ms": 19.093,
+            "p95_ms": 49.663,
+            "cpu_median_ms": 18.554,
+            "peak_rss_kib": 936
+          },
+          "blood26": {
+            "median_ms": 20.819,
+            "p95_ms": 35.403,
+            "cpu_median_ms": 20.365,
+            "peak_rss_kib": 936
+          }
+        }
+      },
+      "compilers": {
+        "rust": "rustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)",
+        "blood25": "0.0.25",
+        "blood26": "0.0.26"
+      },
+      "build": {
+        "rust": {
+          "first_ms": 668.29,
+          "repeat_median_ms": 496.185
+        },
+        "blood25": {
+          "first_ms": 667.6,
+          "repeat_median_ms": 65.255
+        },
+        "blood26": {
+          "first_ms": 575.09,
+          "repeat_median_ms": 163.15
+        }
+      }
+    }
+  ],
+  "recovery_pairs": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "platform": "Linux",
+    "architecture": "x86_64",
+    "recovery": [
+      {
+        "rows": 0,
+        "bytes": 126976,
+        "initial": {
+          "n": 21,
+          "median_ms": 13.6879,
+          "p95_ms": 51.6205,
+          "max_ms": 84.0257,
+          "stdev_ms": 18.662
+        },
+        "updated": {
+          "n": 21,
+          "median_ms": 13.27,
+          "p95_ms": 43.96,
+          "max_ms": 51.11,
+          "stdev_ms": 12.9613
+        }
+      },
+      {
+        "rows": 1024,
+        "bytes": 1568768,
+        "initial": {
+          "n": 21,
+          "median_ms": 42.1786,
+          "p95_ms": 112.869,
+          "max_ms": 151.9708,
+          "stdev_ms": 31.5838
+        },
+        "updated": {
+          "n": 21,
+          "median_ms": 38.0848,
+          "p95_ms": 84.2398,
+          "max_ms": 249.5365,
+          "stdev_ms": 46.6746
+        }
+      },
+      {
+        "rows": 8192,
+        "bytes": 11689984,
+        "initial": {
+          "n": 21,
+          "median_ms": 127.4483,
+          "p95_ms": 233.2281,
+          "max_ms": 233.247,
+          "stdev_ms": 44.8705
+        },
+        "updated": {
+          "n": 21,
+          "median_ms": 95.4918,
+          "p95_ms": 129.3618,
+          "max_ms": 170.8477,
+          "stdev_ms": 26.0723
+        }
+      },
+      {
+        "rows": 32768,
+        "bytes": 46444544,
+        "initial": {
+          "n": 21,
+          "median_ms": 307.2449,
+          "p95_ms": 535.8603,
+          "max_ms": 540.4676,
+          "stdev_ms": 81.6972
+        },
+        "updated": {
+          "n": 21,
+          "median_ms": 282.9142,
+          "p95_ms": 462.4789,
+          "max_ms": 544.5347,
+          "stdev_ms": 88.2876
+        }
+      }
+    ]
+  },
+  "half_hour": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "platform": "Linux x86-64",
+    "previous_validator": {
+      "schema": 1,
+      "cycles": 6505,
+      "seconds": 1800.028,
+      "cpu_seconds": 112.885,
+      "interval_seconds": 0.25,
+      "initial": {
+        "fds": 4,
+        "rss_bytes": 16519168,
+        "live_python_bytes": 351600,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "max_sampled": {
+        "fds": 4,
+        "rss_bytes": 17596416,
+        "live_python_bytes": 788866,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "final": {
+        "fds": 4,
+        "rss_bytes": 16982016,
+        "live_python_bytes": 785889,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "peak_python_bytes": 1218255,
+      "stable": true
+    },
+    "refactored_validator": {
+      "schema": 1,
+      "cycles": 6500,
+      "seconds": 1800.044,
+      "cpu_seconds": 111.365,
+      "interval_seconds": 0.25,
+      "initial": {
+        "fds": 4,
+        "rss_bytes": 16584704,
+        "live_python_bytes": 351960,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "max_sampled": {
+        "fds": 4,
+        "rss_bytes": 17653760,
+        "live_python_bytes": 781098,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "final": {
+        "fds": 4,
+        "rss_bytes": 17248256,
+        "live_python_bytes": 779773,
+        "files": 3,
+        "disk_bytes": 159744
+      },
+      "peak_python_bytes": 1213551,
+      "stable": true
+    }
+  }
+}

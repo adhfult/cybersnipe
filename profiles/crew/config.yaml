@@ -1,20 +1,10 @@
-# Coordinator / cron profile for the bug-bounty pipeline.
-# Scheduled jobs run no-agent scripts from this profile's scripts/ directory.
-model:
-  default: deepseek-v4.1-flash
-  provider: opencode-go
-
-fallback_providers:
-  - provider: openai-codex
-    model: gpt-6.2-sol
-  - provider: opencode-go
-    model: deepseek-v4-pro
-
+# Select the model and provider locally. No bundled fallback accounts.
+fallback_providers: []
 delegation:
-  provider: opencode-go
-  model: deepseek-v4.1-flash
   max_concurrent_children: 1
 
+# Coordinator / cron profile for the bug-bounty pipeline.
+# Scheduled jobs run no-agent scripts from this profile's scripts/ directory.
 kanban:
   dispatch_in_gateway: false
   review_dispatch: false

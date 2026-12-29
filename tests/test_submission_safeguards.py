@@ -7,14 +7,12 @@ one passes. The gate returns an id; it never performs a submission, and no netwo
 import copy
 import datetime
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
-import handoff_guard as guard  # noqa: E402
-import pipeline_guard  # noqa: E402
+from scripts import handoff_guard as guard  # noqa: E402
+from scripts import pipeline_guard  # noqa: E402
 
 NOW = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
 CASE = 'synthetic-submit-1'

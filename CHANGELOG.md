@@ -1,0 +1,59 @@
+# Changelog
+
+## Unreleased changes against the 0.3.0 checkout
+
+### Data and compatibility
+
+- Personal reference archives and workspace notes were removed from the
+  working tree. The source export includes only reviewed files. Existing
+  installations and Git history are separate.
+- The first writable database open upgrades recognized schemas 0 and 1 to
+  version 2. Stop writers and create a verified backup before upgrading.
+  [Recovery instructions](docs/MAINTENANCE.md) cover restoring the older file.
+- An empty installation uses packaged JSON safety defaults. Local JSON and
+  YAML settings still take precedence. Examples require explicit opt-in.
+
+### Maintenance
+
+- Added read-only status, optional local metrics, pruning previews and
+  verified SQLite snapshots. Delivery attempts retain event and lease
+  identifiers across interrupted work.
+- Isolated approval rules and provider declarations from storage and optional
+  clients. Added generated tests and import checks.
+- Added local performance measurements, synthetic language experiments,
+  artifact integrity checks and a Linux Python compatibility check.
+- Fixed the legacy review script's Python 3.11 syntax compatibility.
+
+### Local automation and verification
+
+- Added a one-shot health and recovery check for schedulers and custom clients.
+  It rehearses restoring a recent backup in temporary storage.
+- Split configuration validation into focused checks. Status now parses each
+  provider declaration once. Malformed jobs and oversized age limits fail validation.
+- Added pull request checks for the selected Linux suite and portable maintenance
+  smoke tests for Windows and macOS. No service or schedule is installed.
+
+### Standalone administration
+
+- Local diagnostics now read only the selected workspace and packaged
+  defaults. Explicit workspace selection takes precedence over BOUNTY_WORKSPACE.
+- Added bounded foreground schedules, private job history and an authenticated
+  read-only loopback dashboard. The first new history write adds columns.
+  Keep older writers separate. Core database schema version 2 is unchanged.
+- Added a pre-install dependency review, independent signature and artifact
+  verification, import boundaries and complexity limits for maintenance.
+- Added reproducible local research tools for configuration reloads,
+  simulated scheduling and large-database recovery.
+
+### Workspace Care and dashboard
+
+- Added an independently installable maintenance wheel, isolated package
+  namespace and CLI. The application still exports its original CLI.
+- Separated read-only schema recognition from migration code. Added
+  plan previews, opt-in persistent plans, interrupted-run handling,
+  missed-interval reporting and disk preflight checks.
+- Added UTC date filters, dark mode, storage summaries and a redacted
+  JSON download to the authenticated dashboard. An index is added to
+  the diagnostic history on its next write.
+- Distinguished recovery timeouts and bounded copy progress. Added
+  larger local recovery and history benchmarks.

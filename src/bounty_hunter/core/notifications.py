@@ -7,10 +7,11 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
@@ -66,24 +67,45 @@ class NotificationOutbox:
     def list_pending(self) -> list[NotificationEvent]:
         return self.store.list_notifications(status="pending")
 
-    def mark_inflight(self, event_id: str, *, execution_id: str) -> None:
+    def mark_inflight(self, event_id: str, *, execution_id: str, now: Optional[datetime] = None) -> int:
+        """Return the attempt number, or zero when another consumer claimed it."""
+        sql = """
+            UPDATE notifications_outbox
+            SET status = 'inflight', execution_id = ?, sent_at = ?, attempts = attempts + 1
+            WHERE event_id = ? AND status = 'pending'
+        """
+        params = (execution_id, _iso(now or utc_now()), event_id)
         with self.store.write_txn():
-            self.store.conn.execute(
+            if sqlite3.sqlite_version_info >= (3, 35):
+                row = self.store.conn.execute(sql + " RETURNING attempts", params).fetchone()
+                return row[0] if row else 0
+            claimed = self.store.conn.execute(sql, params)
+            if not claimed.rowcount:
+                return 0
+            return self.store.conn.execute(
+                "SELECT attempts FROM notifications_outbox WHERE event_id = ?", (event_id,)
+            ).fetchone()[0]
+
+    def finish_attempt(self, event_id: str, execution_id: str, ok: bool, now: datetime) -> bool:
+        """A late result must never complete a newer lease."""
+        with self.store.write_txn():
+            result = self.store.conn.execute(
                 """
-                UPDATE notifications_outbox
-                SET status = 'inflight', execution_id = ?, sent_at = ?
-                WHERE event_id = ? AND status = 'pending'
+                UPDATE notifications_outbox SET status = ?, execution_id = ?, acked_at = ?
+                WHERE event_id = ? AND status = 'inflight' AND execution_id = ?
                 """,
-                (execution_id, _iso(utc_now()), event_id),
+                ("acked" if ok else "pending", execution_id if ok else None,
+                 _iso(now) if ok else None, event_id, execution_id),
             )
+            return result.rowcount == 1
 
     def reconcile(self, receipts: Mapping[str, str], *, now=None) -> tuple[int, int]:
         """Ack delivered inflight events; return failed/expired ones to pending retry."""
         current = now or utc_now()
         acked = 0
         requeued = 0
-        inflight = self.store.list_notifications(status="inflight")
         with self.store.write_txn():
+            inflight = self.store.list_notifications(status="inflight")
             for ev in inflight:
                 outcome = str(receipts.get(ev.execution_id or "", "")).strip().lower()
                 if outcome in ACKED_OUTCOMES:
@@ -127,7 +149,7 @@ def validate_webhook_url(url: str) -> str:
         return raw
     if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
         return raw
-    raise ValueError(f"webhook URL must be https:// (or loopback http://), got {raw!r}")
+    raise ValueError("webhook URL must be https:// (or loopback http://)")
 
 
 def _post_webhook_json(url: str, payload: Mapping[str, Any], *, token: str = "", timeout: float = 10.0) -> bool:
@@ -160,7 +182,7 @@ class NotificationDispatcher:
         timeout_seconds: float = 10.0,
     ) -> None:
         self.outbox = outbox
-        self.alerts_log = Path(alerts_log).expanduser().resolve() if alerts_log is not None else None
+        self.alerts_log = Path(alerts_log).expanduser().absolute() if alerts_log is not None else None
         self.webhook_url = validate_webhook_url(webhook_url) if (webhook_url and webhook_url.strip()) else None
         self.webhook_token = str(webhook_token or "").strip()
         self._webhook_sender = webhook_sender
@@ -178,6 +200,7 @@ class NotificationDispatcher:
             0o600,
         )
         with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
     def flush(self, *, now=None) -> DeliverySummary:
@@ -188,15 +211,21 @@ class NotificationDispatcher:
         failed = 0
         for ev in pending:
             exec_id = f"deliver_{secrets.token_hex(6)}"
-            self.outbox.mark_inflight(ev.event_id, execution_id=exec_id)
+            when = now or utc_now()
+            attempt = self.outbox.mark_inflight(ev.event_id, execution_id=exec_id, now=when)
+            if not attempt:
+                continue
             record = {
                 "event_id": ev.event_id,
                 "kind": ev.kind,
                 "fingerprint": ev.fingerprint,
                 "payload": ev.payload,
-                "at": _iso(now or utc_now()),
+                "at": _iso(when),
+                "record_type": "delivery_attempt",
+                "attempt": attempt,
+                "execution_id": exec_id,
             }
-            ok = True
+            ok = self.alerts_log is not None or self.webhook_url is not None
             try:
                 self._append_log(record)
                 if self.webhook_url is not None:
@@ -211,9 +240,9 @@ class NotificationDispatcher:
                         )
             except Exception:  # noqa: BLE001
                 ok = False
-            acked, req2 = self.outbox.reconcile({exec_id: "delivered" if ok else "failed"}, now=now)
-            delivered += acked
-            requeued += req2
+            if self.outbox.finish_attempt(ev.event_id, exec_id, ok, now or utc_now()):
+                delivered += int(ok)
+                requeued += int(not ok)
             if not ok:
                 failed += 1
         return DeliverySummary(

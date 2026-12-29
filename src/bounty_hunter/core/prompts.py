@@ -14,12 +14,13 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from bounty_hunter.core.config import LoadedConfig, default_repo_root, load_workspace_config
 
-_BASE_PROMPTS_DIR = Path(__file__).resolve().parents[1] / "roles" / "prompts"
+_BASE_PROMPTS_DIR = Path(str(files("bounty_hunter").joinpath("roles", "prompts")))
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_PROMPT_BYTES = 64 * 1024
 
@@ -122,7 +123,7 @@ class PromptComposer:
         if self._config is not None:
             return self._config
         try:
-            self._config = load_workspace_config(self.workspace, repo_root=self.repo_root, allow_example_fallback=True)
+            self._config = load_workspace_config(self.workspace, repo_root=self.repo_root)
         except Exception:  # noqa: BLE001
             self._config = None
         return self._config
@@ -170,6 +171,8 @@ class PromptComposer:
             if base_text is not None:
                 seen_paths.add(base_path.resolve())
                 layers.append(PromptLayer("base_role", str(base_path), base_text))
+        if base_text is None and role_slug in {"reviewer", "second_opinion", "submitter"}:
+            raise ValueError(f"missing or unreadable safety contract for {role_slug}")
         if base_text is None:
             fallback = f"# Role: {role_name}\n\nFail closed on missing, stale, ambiguous, or non-paying scope."
             layers.append(PromptLayer("base_role", "builtin:fallback", fallback))

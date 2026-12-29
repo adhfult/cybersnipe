@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Fail-closed, multi-platform, yield-optimized bug-bounty research engine"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
 dependencies = [
     "httpx>=0.27.0",
     "pyyaml>=6.0",
@@ -25,16 +25,36 @@ hermes = [
     "ruamel.yaml>=0.18.0",
 ]
 dev = [
+    "hypothesis>=6.100",
+    "setuptools>=77",
+    "wheel",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
 ]
 
 [project.scripts]
+bounty-maintenance = "bounty_hunter.maintenance:main"
 bounty-hunter = "bounty_hunter.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = [".", "src"]
+
+[tool.setuptools.package-data]
+bounty_hunter = [
+    "dashboard.css",
+    "roles/prompts/fixer.md",
+    "roles/prompts/lead_analyst.md",
+    "roles/prompts/planner.md",
+    "roles/prompts/report_writer.md",
+    "roles/prompts/researcher.md",
+    "roles/prompts/reviewer.md",
+    "roles/prompts/scout.md",
+    "roles/prompts/second_opinion.md",
+    "roles/prompts/submitter.md",
+    "defaults/pipeline.example.json",
+]

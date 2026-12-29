@@ -1,10 +1,5 @@
 """A reviewer must not be able to finish without saying yes or no.
 
-A review card completed at 00:26 having written only ``review_pincheck.json`` -- a sha256
-comparison of six files. It did useful work, then marked itself ``done`` without ever judging
-distinctness, duplicate risk or severity, and without writing the packet it was asked for. The
-board said "reviewed". Nobody reading it could tell.
-
 Cards that reach ``done`` cannot be moved back, so the gate has to sit in front of the next
 stage instead: nothing may promote a submitter card for a case that has no review verdict.
 

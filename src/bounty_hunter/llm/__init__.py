@@ -1,60 +1,45 @@
-"""Provider-agnostic LLM routing and normalized message/tool contracts."""
+"""Public compatibility imports. Load adapters only on explicit access."""
 
-from bounty_hunter.llm.cost_tracker import BudgetCaps, CostTracker
-from bounty_hunter.llm.providers import (
-    AnthropicProvider,
-    AuthLLMError,
-    BudgetExceededError,
-    GeminiProvider,
-    LLMError,
-    LLMProvider,
-    LiteLLMProvider,
-    OpenAICompatProvider,
-    PermanentLLMError,
-    TransientLLMError,
-)
-from bounty_hunter.llm.router import (
-    CircuitBreaker,
-    FamilyExclusionError,
-    InsufficientConsensusError,
-    LLMRouter,
-    RouteCandidate,
-    build_provider,
-)
-from bounty_hunter.llm.types import (
-    ChatMessage,
-    Completion,
-    LLMRoute,
-    ProviderConfig,
-    ToolCall,
-    ToolDef,
-    UsageCost,
-)
+from importlib import import_module
 
-__all__ = [
-    "AnthropicProvider",
-    "AuthLLMError",
-    "BudgetCaps",
-    "BudgetExceededError",
-    "ChatMessage",
-    "CircuitBreaker",
-    "Completion",
-    "CostTracker",
-    "FamilyExclusionError",
-    "GeminiProvider",
-    "InsufficientConsensusError",
-    "LLMError",
-    "LLMProvider",
-    "LLMRoute",
-    "LLMRouter",
-    "LiteLLMProvider",
-    "OpenAICompatProvider",
-    "PermanentLLMError",
-    "ProviderConfig",
-    "RouteCandidate",
-    "ToolCall",
-    "ToolDef",
-    "TransientLLMError",
-    "UsageCost",
-    "build_provider",
-]
+_EXPORTS = {
+    "AnthropicProvider": "providers",
+    "AuthLLMError": "providers",
+    "BudgetCaps": "cost_tracker",
+    "BudgetExceededError": "providers",
+    "ChatMessage": "types",
+    "CircuitBreaker": "router",
+    "Completion": "types",
+    "CostTracker": "cost_tracker",
+    "FamilyExclusionError": "router",
+    "GeminiProvider": "providers",
+    "InsufficientConsensusError": "router",
+    "LLMError": "providers",
+    "LLMProvider": "providers",
+    "LLMRoute": "types",
+    "LLMRouter": "router",
+    "LiteLLMProvider": "providers",
+    "OpenAICompatProvider": "providers",
+    "PermanentLLMError": "providers",
+    "ProviderConfig": "types",
+    "RouteCandidate": "router",
+    "ToolCall": "types",
+    "ToolDef": "types",
+    "TransientLLMError": "providers",
+    "UsageCost": "types",
+    "build_provider": "router",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module("." + _EXPORTS[name], __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

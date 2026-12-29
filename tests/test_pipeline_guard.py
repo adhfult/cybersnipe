@@ -1,13 +1,11 @@
 import copy
 import datetime
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
-import pipeline_guard as guard
+from scripts import pipeline_guard as guard
 
 
 class PipelineTests(unittest.TestCase):
@@ -65,7 +63,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('stale', str(ctx.exception))
 
     def test_scope_window_is_shared_with_scope_guard(self):
-        import scope_guard
+        from scripts import scope_guard
         self.assertEqual(guard.MAX_SCOPE_AGE, scope_guard.MAX_SCOPE_AGE)
         self.assertEqual(guard.MAX_SCOPE_AGE, datetime.timedelta(hours=24))
 

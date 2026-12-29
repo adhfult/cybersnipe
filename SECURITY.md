@@ -1,0 +1,57 @@
+# Security and privacy
+
+## Reporting a problem
+
+Use the repository's private vulnerability reporting channel if enabled.
+Otherwise contact a maintainer privately to arrange a secure channel before
+sharing details. Include the package version, Python version, platform,
+expected behavior and a minimal synthetic reproduction. Omit credentials,
+operator identifiers, third-party data, personal paths and live case material.
+No response time or supported release lifetime has been established.
+
+## If private data entered a build
+
+Stop distributing the affected files. Revoke or rotate exposed credentials
+and check access logs. Identify shared copies, caches and historical commits
+separately. Removing a file from the working tree cannot recall those copies.
+Review the manifest and rebuild from a clean, trusted checkout. Verify the
+result against a separately trusted digest if one is available.
+
+## Trust boundaries
+
+- Treat the checkout, manifest, build tools and package cache as trusted
+  inputs. Never execute the build or test scripts of an untrusted archive.
+- Keep private configuration, snapshots, state and reports outside source
+  control. Use synthetic fixtures in tests. A database backup may contain all
+  the sensitive data of the original workspace.
+- Review allowlist changes alongside source changes. The privacy check looks
+  for common tokens, private keys, credentials, personal addresses, phone
+  numbers and home paths. It can miss encoded values and unrecognized formats.
+  It can also reject harmless examples. Review a rejection locally without
+  copying the matched value into a public issue.
+- Keep dispatch disabled and scheduled work paused. A passing offline check
+  grants no authorization for external activity or submission.
+
+See [release checks](docs/RELEASE.md) and [backup and recovery](docs/MAINTENANCE.md).
+
+## Local audit and release boundaries
+
+Run `python3 -m tools.privacy_audit` from a trusted full checkout to count
+possible findings without printing matches, paths or identities. The current
+scan checks tracked and nonignored untracked files. The historical scan
+reads unique reachable blobs and commit messages from local Git refs.
+It does not enumerate identities in commit headers, ignored files,
+unreachable objects, remote caches or other clones. One category is counted
+per flagged file or object. Code references, synthetic test data and API
+paths can match the heuristics. A clean report cannot prove absence of
+private data.
+
+The ordinary working tree and Git object database are outside the source
+export. Deleting personal references from the working tree leaves historical
+versions in Git. Treat the checkout as private. Review history separately
+before publishing an existing repository. Do not distribute a copy of
+the Git directory with the package.
+
+The standalone wheel has a separate signing namespace. Follow the
+[Workspace Care verification procedure](docs/STANDALONE.md#signing-and-verification)
+with trusted tools before installing a downloaded release.

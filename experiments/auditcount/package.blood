@@ -1,0 +1,5 @@
+Package {
+    name: "auditcount"
+    version: "0.1.0"
+    entry: "auditcount.main"
+}

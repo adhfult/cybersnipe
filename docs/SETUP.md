@@ -89,7 +89,7 @@ You need at least one authenticated provider on Hermes. Pick whichever you have:
   ```
   *(If you use `opencode-go`, also enable the local header shim in Step 7: `opencode-go-shim.service`.)*
 
-Check your login and pick the model for each profile (if you aren't using the default `opencode-go/deepseek-v4.1-flash`):
+Select a provider and model locally for each profile. The templates do not prescribe an account or model.
 ```bash
 hermes auth status
 for p in crew bounty bounty-scout bounty-researcher bounty-reviewer bounty-submitter; do

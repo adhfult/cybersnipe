@@ -1,0 +1,27 @@
+namespace auditcount
+
+// Count complete LF-terminated records. Leave interrupted final writes uncounted.
+fn count(data: [u8]) -> u64 {
+    let lines: u64 = 0
+    let pos: u64 = 0
+    while pos < data.len() {
+        if data[pos] == '\n' { lines += 1 }
+        pos += 1
+    }
+    lines
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.with_capacity(65536)
+    let total: u64 = 0
+    while std.sys.Stdio.read_in(mut input)? > 0 {
+        total += count(input)
+        input.clear()
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}
+
+test "ignore partial records" {
+    assert count(b"a\nb\npartial") == 2
+    assert count(b"") == 0
+}

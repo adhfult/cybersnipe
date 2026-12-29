@@ -123,7 +123,7 @@ def write_opinion(case: Path, runner=subprocess.run) -> Path:
         answer = _ask(model, provider, prompt, runner=runner)
         ok = bool(answer) and not answer.startswith('(')
         answered += 1 if ok else 0
-        chunks.append(f'\n## {model} ({provider}){'' if ok else ' — UNAVAILABLE'}\n\n{answer}\n')
+        chunks.append(f"\n## {model} ({provider}){'' if ok else ' — UNAVAILABLE'}\n\n{answer}\n")
         verdict = verdict_line(answer)
         chunks.append(f'\n**Parsed:** {verdict or "no SECOND OPINION line"}\n')
     out = case / OUT_NAME

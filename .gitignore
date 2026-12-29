@@ -38,3 +38,14 @@ __pycache__/
 Thumbs.db
 *.swp
 *.bak
+
+# Local development and build artifacts
+.venv/
+build/
+*.egg-info/
+!uv.lock
+
+# Generated property examples and local diagnostics
+.hypothesis/
+*.sqlite3
+*.sqlite3-*

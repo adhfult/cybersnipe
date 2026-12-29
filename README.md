@@ -1,10 +1,18 @@
 # Multi-Platform, Harness-Agnostic Bug Bounty Pipeline (v3)
 
+[Workspace Care](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+
+For a credential-free first check, follow [offline development](docs/OFFLINE.md).
+[Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,
+a backup recovery drill and a read-only dashboard. The separate Workspace Care wheel has no runtime dependencies beyond Python and SQLite.
+The source bundle includes the Python package and selected offline tests.
+The legacy installation instructions and system integrations require the full checkout.
+
 A fail-closed, multi-platform, yield-optimized bug-bounty research engine built in clean Python (`src/bounty_hunter/`), with Bubblewrap (`bwrap`) sandboxing, a `0600` Unix-socket scope proxy, SQLite WAL state orchestration, Lightpanda CDP dual-layer browser enforcement, and first-class Hermes Agent compatibility.
 
 > **Safety first:** This pipeline is strictly for **authorized, cash-paying bug bounty programs**. By default, it runs **source-only** with live dispatch **off**, all timers/cron jobs **paused**, and zero direct network access inside worker sandboxes. Report submission is **never autonomous** — every public report requires verified cash eligibility, `fix_guard` verification (when patched), independent review, `>= 2`-family second opinion, and fresh, unconsumed, `scope_hash`-bound per-report owner approval. CAPTCHA/login/2FA walls always fail closed with `submission_only_human_action` and are never bypassed.
 
-> **Hermes / Legacy Setup Guide:** [docs/SETUP.md](docs/SETUP.md) covers Ubuntu Linux, WSL2, and Windows installation with Hermes profiles (`profiles/`, `install.sh`, `sync_profiles.sh`).
+> **Hermes / Legacy Setup Guide:** `docs/SETUP.md` in the full checkout covers Ubuntu Linux, WSL2, and Windows installation with Hermes profiles (`profiles/`, `install.sh`, `sync_profiles.sh`).
 
 ---
 
@@ -79,13 +87,25 @@ cp config/harnesses.example.yaml config/harnesses.yaml
 cp config/sandboxes.example.yaml config/sandboxes.yaml
 ```
 
-### 3. Run the Full Offline Test Suite (Zero Hermes Venv Required)
+### 3. Development checks
+
+For the locked, credential-free maintenance suite, use Linux with Python 3.11+ and uv.
+
+```sh
+uv sync --locked --extra dev --no-install-project
+bash tools/check_offline.sh
+```
+
+The commands below cover legacy unittest discovery and syntax checks in a full checkout.
+The generated approval tests require pytest and Hypothesis from the development dependencies.
+The release bundle includes a selected offline suite. See [test coverage](docs/MAINTENANCE.md#test-coverage).
+
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'
 python3 -m py_compile *.py scripts/*.py sandbox_backend/*.py ops/bin/*.py adapters/hermes_plugin/*.py tests/*.py src/bounty_hunter/*.py src/bounty_hunter/*/*.py src/bounty_hunter/*/*/*.py
 ```
 
-### 4. Legacy Hermes Profile Sync (Optional)
+### 4. Legacy Hermes Profile Sync (Full checkout only)
 If running with Hermes Agent profiles (`install.sh --apply`), keep worker plugins and `crew` cron scripts synchronized after edits:
 ```bash
 chmod +x install.sh sync_profiles.sh export_bundle.sh
