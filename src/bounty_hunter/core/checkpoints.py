@@ -5,28 +5,25 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import sqlite3
 from contextlib import closing
 
+from .checkpoint_chain import LIMIT, NAME, _FIELDS, _HEX, _chain, _encode
+from .diagnostics import dispatch_marker, restricted, status
 from .plans import FILE, _read as read_plan
 from .recovery import checked_path, read_only
 from .routines import exclusive
 from .schema import SCHEMA_VERSION, inspect_schema
 
-NAME = "security-checkpoints.jsonl"
-LIMIT = 8 * 1024 * 1024
-_HEX = re.compile("[0-9a-f]{64}")
-_FIELDS = ("configuration", "decisions", "schedule")
-
-
-def _encode(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-
 
 def _configuration(root):
     digest = sha256(b"cybersnipe/config/1")
+    marker = dispatch_marker(root)
+    if marker == "Unknown":
+        raise ValueError("invalid dispatch marker")
+    if marker != "Absent":
+        digest.update(_encode(["scout_dispatch.enabled", marker]))
     folder = root / "config"
     if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
         raise ValueError("invalid config directory")
@@ -75,39 +72,6 @@ def _snapshot(root):
     data = json.dumps(plan.__dict__ if plan else None, sort_keys=True, default=str).encode()
     return {"configuration": _configuration(root), "decisions": _decisions(root),
             "schedule": sha256(data).hexdigest()}
-
-
-def _valid(entry, head, number):
-    if not isinstance(entry, dict) or set(entry) != {"v", "n", "at", "previous", *_FIELDS}:
-        return False
-    if any(type(entry[k]) is not int for k in ("v", "n", "at")):
-        return False
-    return (entry["v"] == 1 and entry["n"] == number and entry["previous"] == head
-            and 0 <= entry["at"] < 253402300800
-            and all(isinstance(entry[k], str) and _HEX.fullmatch(entry[k]) for k in _FIELDS))
-
-
-def _chain(path):
-    head, last = "empty", None
-    if not os.path.lexists(path):
-        return head, last
-    if os.name != "posix":
-        raise ValueError("POSIX permissions required")
-    with checked_path(path).open("rb") as handle:
-        info = os.fstat(handle.fileno())
-        if (info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077
-                or not 0 < info.st_size <= LIMIT or not stat.S_ISREG(info.st_mode)):
-            raise ValueError("invalid checkpoint file")
-        size = 0
-        for number, line in enumerate(iter(lambda: handle.readline(1025), b""), 1):
-            size += len(line)
-            if len(line) > 1024 or size > LIMIT:
-                raise ValueError("invalid checkpoint size")
-            entry = json.loads(line)
-            if not _valid(entry, head, number) or _encode(entry) != line:
-                raise ValueError("broken checkpoint chain")
-            head, last = sha256(line).hexdigest(), entry
-    return head, last
 
 
 def _append(path, line, first):
@@ -169,7 +133,6 @@ def record(root: Path, now, *, expect, accept):
 def reconcile(root, *, expect, accept):
     """Release a quarantined database only against a separately trusted recorded head."""
     from .recovery import on_hold, verify
-    from .diagnostics import status
     if not expect or not _HEX.fullmatch(expect) or not accept:
         raise ValueError("review a fresh checkpoint before reconciliation")
     path = checked_path(root / "state/pipeline.db")
@@ -182,9 +145,7 @@ def reconcile(root, *, expect, accept):
         if not report["healthy"] or report.get("snapshot") != accept:
             raise ValueError("checkpoint drift")
         config = status(root, include_controls=True)["configuration"]
-        if config["failures"] or config.get("controls") != {
-            "dispatch": "Disabled", "scheduled": "Paused", "testing": "Disabled",
-        }:
+        if not restricted(config):
             raise ValueError("verify restricted policy before recovery")
         if db.execute("SELECT 1 FROM approvals WHERE approved=1 AND consumed=0").fetchone():
             raise ValueError("outstanding approvals")

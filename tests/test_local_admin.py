@@ -110,7 +110,7 @@ def test_scheduled_backup_and_drill(tmp_path):
     destination.mkdir(mode=0o700)
     plan = Schedule(job="backup", backup_dir=destination)
     assert list(run_schedule(root, plan, clock=lambda: NOW))[0]["healthy"]
-    copy, = destination.iterdir()
+    copy, = destination.glob("*.db")
     before = copy.read_bytes()
     assert copy.stat().st_mode & 0o777 == 0o600
     assert not list(run_schedule(root, plan, clock=lambda: NOW))[0]["healthy"]

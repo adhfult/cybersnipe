@@ -16,6 +16,7 @@ import sys
 import tempfile
 from time import perf_counter
 import tracemalloc
+from unittest.mock import patch
 
 from bounty_hunter.core import history
 from bounty_hunter.core.diagnostics import checkup
@@ -88,7 +89,8 @@ def recovery_week(root):
 
     for day in range(7):
         backup = root / f"synthetic-{day}.db"
-        snapshot(live, backup)
+        with patch("bounty_hunter.core.provenance.time_ns", return_value=int(instant.timestamp() * 1e9)):
+            snapshot(live, backup)
         saved = backup.read_bytes()
         timestamp = instant.timestamp()
         os.utime(backup, (timestamp, timestamp))

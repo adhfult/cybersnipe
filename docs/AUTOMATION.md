@@ -182,6 +182,8 @@ read is timed by `elapsed_ms`. The combined check uses `total_elapsed_ms`.
 | Recovery state | Local follow-up |
 |---|---|
 | `verified` | Check overall health too. A configuration failure still fails the job. |
+| `workspace_mismatch` | Select the snapshot and manifest for this workspace. |
+| `unverified_origin` | Check the private identity and manifest. Review legacy backups separately. |
 | `source_not_current` | Inspect the workspace and migration status. |
 | `same_as_live` | Select a separate backup. |
 | `stale`, `future_timestamp` | Check backup creation time and clock accuracy. |
@@ -190,11 +192,13 @@ read is timed by `elapsed_ms`. The combined check uses `total_elapsed_ms`.
 | `timed_out` | Inspect storage latency and locks. No partial copy is published. |
 | `invalid_or_unavailable` | Check permissions, free space, age limit, standalone format and integrity. |
 
-Only use backups from a trusted source. The timestamp is based on filesystem
-modification time and can change during copying. The drill cannot authenticate
-the backup, prove its workspace of origin or guarantee that every recent
-write was included. Keep provenance separately. Never automatically switch
-to a restored database after an alert.
+The drill checks both filesystem modification time and authenticated creation
+time. Both must be within the requested age limit and neither can be in the
+future. Copying or touching an old snapshot cannot refresh its eligibility.
+Protect the [workspace identity](MAINTENANCE.md#backup-identity-and-storage)
+separately. A valid manifest cannot prove completeness or protect against a
+compromised signing account. Never automatically switch to a restored
+database after an alert.
 
 Use a standalone rollback-journal snapshot created by the backup command.
 The drill rejects symbolic links, multiple hard links, SQLite sidecars, WAL

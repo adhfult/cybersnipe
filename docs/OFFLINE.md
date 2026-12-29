@@ -38,7 +38,10 @@ legacy approvals that lack a reviewed material digest. A status check alone
 does not migrate data. Newer or incomplete schemas are refused. To revert, restore
 the backup with the old software. Avoid mixed versions writing concurrently.
 
-Each JSONL record is a delivery attempt. Group by event_id to count distinct
+JSONL logs and optional webhooks carry receipt metadata only. Event kind,
+fingerprint and payload remain in the private database. Existing receivers
+that expect those fields must handle the smaller format. Redirects fail and
+leave delivery pending. Each JSONL record is a delivery attempt. Group by event_id to count distinct
 events. The attempt number counts claims since migration, including claims
 interrupted before logging. The execution_id identifies a lease. Only a
 matching lease can acknowledge an event. A failed webhook can result in a

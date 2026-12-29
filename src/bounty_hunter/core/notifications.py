@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -144,12 +145,19 @@ def validate_webhook_url(url: str) -> str:
     if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
         raise ValueError("invalid webhook URL")
     parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("webhook URLs cannot contain user information or fragments")
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "https" and host:
         return raw
     if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
         return raw
     raise ValueError("webhook URL must be https:// (or loopback http://)")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _post_webhook_json(url: str, payload: Mapping[str, Any], *, token: str = "", timeout: float = 10.0) -> bool:
@@ -162,8 +170,11 @@ def _post_webhook_json(url: str, payload: Mapping[str, Any], *, token: str = "",
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(clean_url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
             return 200 <= int(resp.status) < 300
+    except urllib.error.HTTPError as error:
+        error.close()
+        return False
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
 
@@ -191,16 +202,21 @@ class NotificationDispatcher:
     def _append_log(self, record: Mapping[str, Any]) -> None:
         if self.alerts_log is None:
             return
-        if self.alerts_log.is_symlink():
+        if self.alerts_log.resolve() != self.alerts_log:
             raise ValueError(f"refusing symlink alerts log: {self.alerts_log}")
-        self.alerts_log.parent.mkdir(parents=True, exist_ok=True)
+        self.alerts_log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(
             str(self.alerts_log),
-            os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             0o600,
         )
         with os.fdopen(fd, "a", encoding="utf-8") as fh:
-            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (os.name == "posix" and info.st_uid != os.getuid())):
+                raise ValueError("unsafe alerts log")
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
             fh.write(json.dumps(record, sort_keys=True) + "\n")
 
     def flush(self, *, now=None) -> DeliverySummary:
@@ -217,9 +233,6 @@ class NotificationDispatcher:
                 continue
             record = {
                 "event_id": ev.event_id,
-                "kind": ev.kind,
-                "fingerprint": ev.fingerprint,
-                "payload": ev.payload,
                 "at": _iso(when),
                 "record_type": "delivery_attempt",
                 "attempt": attempt,

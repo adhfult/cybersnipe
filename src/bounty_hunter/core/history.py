@@ -60,7 +60,7 @@ _DETAILS = {
 _JOBS = {"status", "checkup", "backup"}
 _OUTCOMES = {"timed_out", "resource_limit", "ok", "failed", "unknown", "verified", "created", "stale", "upgrade_required",
              "invalid_or_unavailable", "source_not_current", "same_as_live", "future_timestamp",
-             "changed_during_check"}
+             "changed_during_check", "unverified_origin", "workspace_mismatch"}
 
 
 def _columns(db):

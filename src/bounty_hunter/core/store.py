@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Iterator, Optional
 
 from bounty_hunter.core.approvals import CEILING, permits_consumption
@@ -84,7 +86,12 @@ class Store:
         if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
             raise StoreBindingError("Store refuses in-memory SQLite databases; pass a concrete file path")
         self.db_path = Path(raw).expanduser().resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.db_path.exists():
+            try:
+                self.db_path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
         self._writer = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=30.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -103,6 +110,48 @@ class Store:
             with contextlib.suppress(Exception):
                 self.conn.close()
             raise
+
+    @classmethod
+    @contextlib.contextmanager
+    def preview(cls, path: Path):
+        """Read the queue without opening a writable store or touching SQLite sidecars."""
+        from .recovery import checked_path, database_generation, on_hold
+
+        if path.parent.is_symlink():
+            raise StoreBindingError("invalid state directory")
+        generation = database_generation(path)
+        main, wal, journal = generation
+        if journal or (wal and not main):
+            raise StoreBindingError("incomplete database")
+        if not main:
+            yield None
+            return
+        source = checked_path(path)
+        with contextlib.ExitStack() as stack:
+            # Immutable SQLite ignores WAL transactions. Read a private copy when
+            # there are outstanding frames, so SQLite can build its own WAL index.
+            options = "?mode=ro&immutable=1"
+            if wal and wal[-1]:
+                folder = stack.enter_context(TemporaryDirectory())
+                source = Path(folder).resolve() / "preview.db"
+                for suffix in ("", "-wal"):
+                    shutil.copyfile(checked_path(Path(str(path) + suffix)), str(source) + suffix)
+                options = "?mode=ro"
+            if database_generation(path) != generation:
+                raise StoreBindingError("unstable preview")
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(source.as_uri() + options, uri=True)))
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            if inspect_schema(db) != SCHEMA_VERSION or on_hold(db):
+                raise StoreBindingError("preview requires a current database")
+            db.row_factory = sqlite3.Row
+            view = cls.__new__(cls)
+            view.db_path, view.conn = source, db
+            view.verify_binding()
+            yield view
+            if database_generation(path) != generation:
+                raise StoreBindingError("unstable preview")
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

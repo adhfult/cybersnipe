@@ -49,3 +49,7 @@ build/
 .hypothesis/
 *.sqlite3
 *.sqlite3-*
+
+# Private backup metadata
+backup-identity
+*.manifest.json

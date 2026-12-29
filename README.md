@@ -1,6 +1,6 @@
 # CyberSnipe
 
-**0.4.1 candidate** · Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
+**0.4.2 candidate** · Keep new backups with their adjacent manifests and protect the workspace identity separately. Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
 
 CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
@@ -123,10 +123,10 @@ If running with Hermes Agent profiles (`install.sh --apply`), keep worker plugin
 chmod +x install.sh sync_profiles.sh export_bundle.sh
 ./sync_profiles.sh
 ```
-Live card dispatch stays disabled until explicitly opted in:
-```bash
-printf 'enabled\n' > "${BOUNTY_WORKSPACE:-$HOME/bounty-workspace}/state/scout_dispatch.enabled"
-```
+Keep live card dispatch disabled. The legacy Hermes scheduler has its own
+marker-based gate. The full Python CLI also checks the pipeline setting.
+A mismatch blocks the CLI and requires review in Safeguards. See the
+[preview and recovery rules](docs/ASSURANCE.md).
 
 ---
 

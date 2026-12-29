@@ -121,6 +121,8 @@ _OUTCOMES = {
     "source_not_current": "The workspace database was missing or not on the current schema.",
     "same_as_live": "The backup pointed to the live database. Select a separate snapshot.",
     "future_timestamp": "The backup timestamp was ahead of the system clock.",
+    "unverified_origin": "The backup lacks a verifiable workspace identity or manifest.",
+    "workspace_mismatch": "This backup belongs to a different workspace.",
     "changed_during_check": "The backup changed during verification.",
 }
 _JOBS = {"status": "Health check", "checkup": "Restore drill", "backup": "Backup"}
@@ -135,6 +137,8 @@ _FOLLOW_UP = {
     "source_not_current": "Check database",
     "same_as_live": "Select a snapshot",
     "future_timestamp": "Check clock",
+    "unverified_origin": "Check the manifest and identity",
+    "workspace_mismatch": "Choose the correct workspace",
     "changed_during_check": "Retry on a stable copy",
 }
 
@@ -194,6 +198,9 @@ def _privacy(report):
         ("History pruned", report["history"]["pruned"]),
         ("Database", report["database"]["state"].replace("_", " ").capitalize()),
     ])
+    if "integrity_age_seconds" in report["database"]:
+        age = report["database"]["integrity_age_seconds"]
+        counts += _pairs([("Integrity scan", f"{age} s ago")])
     return counts
 
 
@@ -212,8 +219,11 @@ def _safety(info, privacy=""):
     times = _pairs([(name.title() + " lifetime", f"{value:g} h")
                     for name, value in info.get("limits", {}).items()])
     changed = ", ".join(audit.get("changed", []))
+    dispatch = info.get("dispatch", {})
     flags = _pairs([
-        ("Dispatch", policy.get("dispatch", "Unknown")),
+        ("Dispatch setting", policy.get("dispatch", "Unknown")),
+        ("Dispatch marker", dispatch.get("marker", "Unknown")),
+        ("CLI dispatch gate", dispatch.get("effective", "Blocked")),
         ("Scheduled research", policy.get("scheduled", "Unknown")),
         ("Active testing default", policy.get("testing", "Unknown")),
         ("Public reports", "Owner decision required"),
@@ -222,16 +232,19 @@ def _safety(info, privacy=""):
         ("Checkpoint", check),
         ("External head", "Matched" if audit.get("anchored") else "Unverified"),
         ("Changed groups", changed or "—"),
+        ("Workspace mode bits", info.get("permissions", "Unknown")),
         ("Dashboard access", "Local only · Read-only"),
         ("Credential source", info["source"]),
     ])
     alert = '<p class="notice" role="alert">Review workspace safeguards before relying on this configuration.</p>' if warnings else ""
+    if dispatch.get("effective") == "Blocked":
+        alert = '<p class="notice" role="alert">Dispatch settings disagree or cannot be verified. Check the policy and marker.</p>'
     return f'''<button class="tool safety{' attention' if warnings else ''}" popovertarget="safety"
       aria-label="Safeguards" title="Safeguards">{_icon("lock")}<span>Safeguards</span></button>
       <section id="safety" popover aria-labelledby="policy-title">
       <button class="tool close" popovertarget="safety" popovertargetaction="hide" aria-label="Close safeguards">{_icon("bad")}</button>
       <h2 id="policy-title">{_icon("lock")}Bounty safeguards</h2>
-      <p>Local policy settings only. Confirm current authorization separately.</p>{alert}{flags}{times}
+      <p>Local policy settings only. Check external schedulers and authorization separately.</p>{alert}{flags}{times}
       <h2>Integrity &amp; privacy</h2>{integrity}
       <p>Keep the latest checkpoint outside this workspace. Rotate credentials or terminate dashboard access from the local CLI.</p>
       <h2>Privacy &amp; recovery</h2>{privacy}

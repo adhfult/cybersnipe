@@ -119,7 +119,7 @@ class ACPHarness(AgentHarness):
                     "params": {
                         "protocolVersion": 1,
                         "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-                        "clientInfo": {"name": "bounty-hunter", "version": "0.4.1"},
+                        "clientInfo": {"name": "bounty-hunter", "version": "0.4.2"},
                     },
                 },
             )

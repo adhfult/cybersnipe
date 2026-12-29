@@ -1,6 +1,6 @@
 # Reviewing a local build
 
-Use a trusted checkout on Linux. The candidate package version is 0.4.1.
+Use a trusted checkout on Linux. The candidate package version is 0.4.2.
 This procedure creates local evidence and publishes nothing.
 
 For the separate, dependency-free maintenance wheel, see
@@ -234,7 +234,7 @@ port. No remote runner was launched as part of the local verification.
 
 ## Candidate promotion gates
 
-The 0.4.1 artifacts are local review candidates. Use a new version for any
+The 0.4.2 artifacts are local review candidates. Use a new version for any
 published replacement. Production signing requires an independently
 provisioned key and the release namespace. Disposable keys sign only the
 test namespace. Verify the candidate source manifest and lock digests,

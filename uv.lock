@@ -252,7 +252,7 @@ wheels = [
 
 [[package]]
 name = "bounty-hunter"
-version = "0.4.1"
+version = "0.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
