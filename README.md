@@ -6,12 +6,17 @@ CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.
 
+**Testing the desktop beta?** [Open the case workspace](docs/STANDALONE.md#desktop-beta)
+to compare local observations, review differences and export a draft.
+The app includes three sample cases and runs without a Python installation.
+Live research automation and submissions are outside this beta.
+
 **Just want to check a workspace?** The standalone CyberSnipe dashboard shows
 local health, maintenance runs and backup checks. It runs without a model
 account, Hermes or a connection to a bounty platform. Existing installations
 keep the `workspace-care`, `bounty-maintenance` and `bounty-hunter` commands.
 
-[Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Desktop downloads and setup](docs/STANDALONE.md#desktop-beta) · [Portable Python beta](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 For a credential-free first check, follow [offline development](docs/OFFLINE.md).
 [Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,

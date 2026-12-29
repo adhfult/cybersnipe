@@ -1,6 +1,6 @@
-# CyberSnipe standalone maintenance
+# CyberSnipe desktop beta and standalone maintenance
 
-The standalone edition of CyberSnipe is a local maintenance tool for health reports, private backups,
+The standalone Python wheel is a local maintenance tool for health reports, private backups,
 restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
 The separate wheel contains no agents, platform adapters, model clients,
 writable operational store or operational schema upgrades. It has no runtime
@@ -10,6 +10,152 @@ The project uses the same reviewed source files for both CLIs. The separate
 wheel installs the `workspace_care` Python namespace and `workspace-care`
 command. In the [maintenance instructions](AUTOMATION.md) substitute
 `workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
+
+## Desktop beta
+
+The desktop app opens a temporary case workspace. It includes Python,
+SQLite, Tk, fonts and application assets. Your tester needs no terminal,
+Python installation, administrator access, Hermes profile or API key.
+The app shares CyberSnipe’s case store, checklist and review record types.
+The desktop comparison checks user-supplied values locally. It does not
+run research workers, access targets, use model accounts, submit reports
+or open an existing operational workspace.
+
+| Computer | Download | Start |
+| --- | --- | --- |
+| Windows 10/11, Intel or AMD | `CyberSnipe-Cases-Windows-x64.exe` | Double-click the file |
+| Windows on ARM | `CyberSnipe-Cases-Windows-ARM64.exe` | Double-click the file |
+| macOS 13+, Apple silicon | `CyberSnipe-Cases-Mac-Apple-Silicon.zip` | Extract in Finder and open CyberSnipe.app |
+| macOS 13+, Intel | `CyberSnipe-Cases-Mac-Intel.zip` | Extract in Finder and open CyberSnipe.app |
+| Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Cases-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
+
+Use a private computer with enough free temporary space for the runtime
+(allow 200 MB). Keep the original download separate from personal data.
+Use the checksum from the sender to check the download. These beta builds
+have no trusted publisher signature or Apple notarization. If the system
+blocks the download or launch, stop and report the warning. Leave security
+controls enabled. Some Linux hosts restrict running temporary files.
+
+### Try the case workflow
+
+1. Click **Compare pending**. Retention review shows a 30-day expectation
+   and a 45-day observation. Backup verification needs evidence. Access
+   review matches. The batch skips cases already reviewed.
+2. Select **Retention review** and check the evidence. Choose **Return**
+   to request changes, or **Accept draft**, enter a reason and choose
+   **Export draft** to save a local text report. The decision records
+   one tester’s opinion. It grants no independent or submission approval.
+3. Select **Backup verification**, click **Edit** and add `restore = verified`
+   on its own line under Observed controls. Apply the changes and click
+   **Run comparison**. Both expected controls should now match.
+4. Use **New case** with sanitized examples only. Enter one `name = value`
+   per line. Names ignore case. Values match exactly after trimming.
+   Extra observations are listed outside the baseline. Missing values
+   require evidence and differences require an impact statement.
+5. Use **Save case** to preserve inputs and the latest note in a new,
+   unencrypted JSON file. **Open case** starts a fresh comparison and
+   review cycle from those inputs. Editing also clears past conclusions.
+   Export the draft separately if you want to keep the original decision.
+
+Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
+sample. **Export JSON** saves up to 100 recent checks to a new file you
+choose. The report includes timestamps, measurements, warning counts and
+safeguard settings. No feedback is sent automatically.
+
+**Browser view** is optional. Only this action starts a loopback server
+and asks for a session password. Use the username `maintenance` in the
+browser. Never forward its port. Native Windows keeps the desktop run list
+in memory and does not write the POSIX browser history. Close the desktop
+window to stop the server and discard temporary files. Close the browser
+window too if used. A forced shutdown may leave a temporary directory.
+To remove the app, delete the download and extracted app. Keep or delete
+saved exports separately.
+
+### Rebuild the five downloads
+
+On a Linux x86-64 build machine use Python 3.12 with Pillow 13.0.0,
+fonttools 4.61.1 and Brotli 1.2.0, rsvg-convert 2.60, GNU tar and zstd.
+Install the version of Go pinned in `standalone/native/runtimes.json`
+and use `go install github.com/tc-hib/go-winres@v0.3.3` for Windows
+resource compilation. Put both tools on PATH. They are build tools only.
+
+```sh
+python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop
+(cd dist/desktop && sha256sum -c SHA256SUMS)
+```
+
+Choose a cache outside the checkout for shared builds. Omit `--fetch` for
+offline rebuilds from populated archives. A digest mismatch fails the build.
+Use a fresh output folder and optionally select targets with `--target`
+(`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
+sources from the release manifest and uses separate allowlists for maintenance
+and the local case data layer.
+The launcher checks the embedded payload digest before extracting it to a
+fresh temporary directory and starting the isolated GUI interpreter.
+Bundled licenses are available through **Licenses**.
+
+On each target desktop, exercise launch, case creation, review, reopening,
+repeat checks, both themes, export,
+browser login and normal shutdown. Running the executable with `--self-test`
+exercises batch comparison, review, draft generation, the health GUI and a
+temporary diagnostic export, then exits with a status code.
+Cross-compilation and checksums alone cannot verify native launch,
+platform permission prompts or publisher trust.
+
+## Share a private beta
+
+The portable demo runs the standalone dashboard in a fresh temporary workspace.
+It needs Python 3.11–3.14 with SQLite. It uses neither pip nor an existing
+installation. Keep the ZIP, test data and feedback private.
+
+### Prepare the download
+
+On Linux, use the [locked development environment](OFFLINE.md) and OpenSSH
+with SSH signing support. Choose a new output name for every build.
+
+```sh
+.venv/bin/python -m tools.prepare_review --beta dist/CyberSnipe-0.4.2-beta.1.zip
+```
+
+The command checks the release manifest, compares two builds, exercises a
+fresh install, checks the portable launcher and prints the ZIP SHA-256.
+The package version stays 0.4.2. The beta label identifies the distribution.
+Omit `--beta` to produce the original technical review kit without launchers.
+
+Share only this ZIP through a recipient-restricted download. Send the printed
+digest through a separate trusted channel. An expiring link limits future
+downloads. It cannot revoke an extracted copy. A disposable signer covers
+the wheel and the review manifest, including the launchers and guide.
+The bundled public key alone cannot establish who sent the ZIP. This build
+has no production authorization. See [review instructions](REVIEW.md).
+
+### Try the demo
+
+1. Compare the ZIP digest before extracting any files. On Windows use
+   `Get-FileHash .\CyberSnipe-0.4.2-beta.1.zip`, on macOS use
+   `shasum -a 256 CyberSnipe-0.4.2-beta.1.zip` and on Linux use
+   `sha256sum CyberSnipe-0.4.2-beta.1.zip`. Stop if the digest differs.
+2. Extract to a new private folder. Open `START HERE.html` for offline
+   instructions and feedback prompts. Use `Start Windows.cmd` on Windows,
+   `Start.command` on macOS or `sh Start.command` from the folder on Linux.
+   Respect system security warnings. Do not run as administrator.
+3. Choose a private session password at the hidden prompt. Use 20–256
+   visible ASCII characters without spaces. Visit the printed loopback
+   address in a private window on the same machine. Sign in as `maintenance`.
+   Leave the terminal open. Never forward the port.
+4. Check the theme switch, filtering and Safeguards. The operational
+   database will be absent. POSIX systems record one real status sample
+   on startup. Native Windows omits private history.
+5. Press Ctrl+C in the terminal to discard temporary data. Close the private
+   window. Forced shutdown can leave temporary files. To remove the demo,
+   delete its extracted folder, ZIP and any exports you saved. Use a fresh
+   folder for each update. The launcher never checks for updates online.
+
+For a local check without signing in, run `sh Start.command --check` or
+`py -3 -I -S -B launch.py --check` on Windows. A successful check prints
+the version, wheel digest prefix, platform, Python version and result.
+No diagnostic data is sent automatically. This check confirms that the
+packaged dashboard can bind locally. It does not test browser login.
 
 ## Build and install
 

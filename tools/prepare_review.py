@@ -1,10 +1,12 @@
 """Assemble a standalone test release for an offline reviewer. No real signing identities."""
 
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import tomllib
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -29,7 +31,21 @@ def _fixture_signature(folder, key):
     ssh("-Y", "sign", "-f", key, "-n", "cybersnipe-review-test", "REVIEW.sha256")
 
 
-def prepare(output):
+def beta_files(files, version, checksum):
+    """Pin the checked wheel and embed the existing artwork for fully offline setup."""
+    launcher = files["standalone/launch.py"].replace(b"@VERSION@", version.encode())
+    guide = files["standalone/welcome.html"].replace(b"@VERSION@", version.encode())
+    for marker, asset in ((b"@SCENE@", "dashboard.svg"), (b"@FONT@", "geist.woff2")):
+        guide = guide.replace(marker, base64.b64encode(files["src/bounty_hunter/" + asset]))
+    return {
+        "START HERE.html": guide.replace(b"@BUILD@", checksum[:12].encode()),
+        "Start Windows.cmd": files["standalone/start.cmd"].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"),
+        "Start.command": files["standalone/start.sh"].replace(b"\r\n", b"\n"),
+        "launch.py": launcher.replace(b"@WHEEL_SHA256@", checksum.encode()),
+    }
+
+
+def prepare(output, *, beta=False):
     files = dict(release_files(ROOT))
     version = tomllib.loads(files["standalone/pyproject.toml"].decode())["project"]["version"]
     with TemporaryDirectory() as temp:
@@ -50,10 +66,16 @@ def prepare(output):
         items["provenance.json"] = json.dumps(provenance, indent=2, sort_keys=True).encode()
         items[first.name] = data
         items["SHA256SUMS"] = f"{checksum}  {first.name}\n".encode()
+        if beta:
+            items.update(beta_files(files, version, checksum))
         items["REVIEW.sha256"] = "".join(
             f"{hashlib.sha256(body).hexdigest()}  {name}\n" for name, body in sorted(items.items())).encode()
         for name, body in items.items():
             (folder / name).write_bytes(body)
+        if beta:
+            (folder / "Start.command").chmod(0o755)
+            subprocess.run([sys.executable, "-I", "-S", "-B", "launch.py", "--check"], cwd=folder,
+                           check=True, timeout=30, stdout=subprocess.DEVNULL)
         _fixture_signature(folder, root / "disposable")
         verify_admin(folder, folder / "test-signers", TEST_ID, version, test_only=True)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -66,4 +88,6 @@ def prepare(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new ZIP file")
-    print("Test package SHA-256", prepare(parser.parse_args().output))
+    parser.add_argument("--beta", action="store_true", help="include portable demo launchers and offline guide")
+    args = parser.parse_args()
+    print("Test package SHA-256", prepare(args.output, beta=args.beta))

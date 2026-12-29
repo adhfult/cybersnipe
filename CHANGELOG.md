@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Build standalone desktop betas for Windows x64 and ARM64, macOS Intel
+  and Apple silicon, and Linux x64. Include the runtime and open directly
+  to an offline case workspace with batch comparison, review notes,
+  editable case files and text drafts. Keep health checks available
+  from the toolbar. Browser access remains optional.
+
+- Add an optional portable dashboard demo to the offline review ZIP. It
+  checks the bundled wheel and runs in a temporary workspace without pip.
+
 - Speed up standalone maintenance `status` by skipping unrelated command
   setup and deferring history and backup imports until needed.
 - Keep status, board, diff and dry runs read-only. Preserve local configuration

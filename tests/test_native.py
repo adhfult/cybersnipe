@@ -1,0 +1,212 @@
+"""Native packaging contracts. Final GUI binaries also have a desktop self-test."""
+
+import hashlib
+from importlib.util import find_spec
+import io
+import json
+import subprocess
+import sys
+from zipfile import ZipFile
+
+import pytest
+
+from tools.build_native import TARGETS, checked, member, runtime_file
+from tools.build_admin import sources
+from tools.export_bundle import ROOT, release_files
+
+
+def test_runtime_pins_and_corrupt_cache(tmp_path):
+    pins = json.loads((ROOT / "standalone/native/runtimes.json").read_bytes())
+    assert pins.keys() == set(TARGETS) | {"go"}
+    for key in TARGETS:
+        for item in (pins[key], pins[key]["licenses"]):
+            assert item["url"].startswith("https://github.com/astral-sh/python-build-standalone/releases/download/")
+            assert len(bytes.fromhex(item["sha256"])) == 32
+    blob = tmp_path / "archive"
+    blob.write_bytes(b"fixture")
+    item = {"sha256": hashlib.sha256(blob.read_bytes()).hexdigest()}
+    assert checked(tmp_path, blob.name, item, False) == blob
+    blob.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Invalid archive"):
+        checked(tmp_path, blob.name, item, False)
+
+
+@pytest.mark.parametrize("name", [
+    "python/../outside", "/python/file", "python/C:/file", "python/./file", "python/a\\b", "elsewhere/file",
+])
+def test_runtime_path_rejection(name):
+    with pytest.raises(ValueError):
+        runtime_file(name)
+
+
+def test_bundle_keeps_gui_and_omits_package_installers():
+    assert runtime_file("python/pythonw.exe")
+    assert runtime_file("python/bin/python3.13")
+    assert runtime_file("python/DLLs/_tkinter.pyd")
+    for name in ("python/Lib/site-packages/pip/main.py", "python/Lib/ensurepip/x", "python/python.exe"):
+        assert not runtime_file(name)
+    archive = io.BytesIO()
+    with ZipFile(archive, "w") as bundle:
+        member(bundle, "CyberSnipe.app/Contents/MacOS/CyberSnipe", b"program", 0o755)
+    with ZipFile(archive) as bundle:
+        entry, = bundle.infolist()
+        assert entry.external_attr >> 16 == 0o100755
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_desktop_demo_data_boundary(tmp_path):
+    files = dict(release_files(ROOT))
+    for name, data in sources(files).items():
+        if name.startswith("src/"):
+            dest = tmp_path / name[4:]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    (tmp_path / "desktop.py").write_bytes(files["standalone/native/desktop.py"])
+    script = """
+from pathlib import Path
+import json, sys
+sys.path.insert(0, str(Path.cwd()))
+import desktop
+root = Path('private-demo').resolve()
+root.mkdir()
+first = desktop.measure(root)
+assert first['healthy'] and first['controls']['dispatch'] == 'Disabled'
+out = Path('session.json')
+desktop.export(out, [first])
+assert json.loads(out.read_bytes())['runs'] == [first]
+assert 'private-demo' not in out.read_text()
+try:
+    desktop.export(out, [])
+except FileExistsError:
+    pass
+else:
+    raise AssertionError('overwrote an existing export')
+(root/'config').mkdir()
+(root/'config/pipeline.json').write_text('{"pipeline":{"dispatch_enabled":true}}')
+try:
+    desktop.measure(root)
+except ValueError:
+    pass
+else:
+    raise AssertionError('accepted a changed workspace')
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
+
+
+@pytest.fixture
+def casebook(tmp_path):
+    from standalone.native.casebook import Casebook, SAMPLES
+    book = Casebook(tmp_path / "session")
+    try:
+        for sample in SAMPLES:
+            book.save(sample)
+        yield book
+    finally:
+        book.db.close()
+
+
+def test_pending_comparison_preserves_completed_reviews(casebook):
+    book = casebook
+    retention, backup, access = book.ids
+    assert book.run_pending() == ["In review", "Needs evidence", "Matched"]
+    assert "observed 45" in book.evidence(retention)[0]
+    assert "Missing" in book.evidence(backup)[1]
+    assert "finding" not in book.db.get_case(access).metadata
+    for key in (backup, access):
+        with pytest.raises(ValueError):
+            book.review(key, True, "Cannot bypass evidence.")
+    with pytest.raises(ValueError):
+        book.review(retention, True, "   ")
+    book.review(retention, True, "Checked sample records.")
+    assert book.run_pending() == []
+    assert "Checked sample records." in book.report(retention)
+    assert book.db.get_case(retention).metadata["review"]["independent"] is False
+    with pytest.raises(ValueError):
+        book.run(retention)
+
+
+def test_edited_and_reopened_cases_require_fresh_review(casebook, tmp_path):
+    from standalone.native.casebook import SAMPLES, private_write, read_case
+    book = casebook
+    key = book.ids[0]
+    assert book.run(key) == "In review"
+    book.review(key, False, "Please clarify the impact.")
+    with pytest.raises(ValueError):
+        book.report(key)
+    book.save(dict(SAMPLES[0], impact=""), case_id=key)
+    assert book.db.get_case(key).metadata["notes"] == "Please clarify the impact."
+    assert book.run(key) == "Needs impact"
+    book.save(SAMPLES[0], case_id=key)
+    assert book.run(key) == "In review"
+    book.review(key, True, "Updated.")
+    path = tmp_path / "snapshot.json"
+    private_write(path, book.snapshot(key))
+    with pytest.raises(FileExistsError):
+        private_write(path, "replaced")
+    fields, notes = read_case(path)
+    assert (fields, notes) == (SAMPLES[0], "Updated.")
+    other = book.save(fields, notes=notes)
+    assert key != other
+    book.save(dict(fields, observed=fields["expected"]), case_id=key)
+    for item in (key, other):
+        assert book.evidence(item) == []
+        assert set(book.db.get_case(item).metadata) == {"fields", "notes"}
+        with pytest.raises(ValueError):
+            book.report(item)
+    assert book.run_pending() == ["Matched", "Needs evidence", "Matched", "In review"]
+
+
+def test_case_import_rejects_untrusted_state_and_invalid_controls(casebook, tmp_path):
+    from standalone.native.casebook import read_case
+    path = tmp_path / "case.json"
+    raw = casebook.snapshot(casebook.ids[0])
+    item = json.loads(raw)
+    for bad in (raw.replace('"notes":', '"notes":"old","notes":'),
+                json.dumps(dict(item, review={"verdict": "pass"})),
+                json.dumps(dict(item, case=dict(item["case"], observed="a = 1\nA = 2"))),
+                json.dumps(dict(item, case=dict(item["case"], title="one\ntwo"))),
+                json.dumps(dict(item, case=dict(item["case"], expected=""))),
+                " " * (128 * 1024) + raw):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            read_case(path)
+
+
+def test_case_and_checklist_update_is_atomic(casebook, monkeypatch):
+    key = casebook.ids[0]
+
+    def fail(*args):
+        raise OSError("write interrupted")
+
+    monkeypatch.setattr(casebook.db, "save_checklist", fail)
+    with pytest.raises(OSError):
+        casebook.run(key)
+    assert casebook.db.get_case(key).status == "Ready"
+    assert "finding" not in casebook.db.get_case(key).metadata
+    assert casebook.evidence(key) == []
+
+
+def test_packaged_case_layer_works_in_isolation(tmp_path):
+    from tools.build_native import case_sources
+    bundle = case_sources(dict(release_files(ROOT)))
+    for name, data in bundle.items():
+        dest = tmp_path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    script = """
+import sys
+from pathlib import Path
+from importlib.util import find_spec
+sys.path.insert(0, str(Path.cwd()))
+from casebook import Casebook, SAMPLES
+assert find_spec("bounty_hunter.cli") is None
+assert find_spec("bounty_hunter.adapters") is None
+book = Casebook(Path("private").resolve())
+key = book.save(SAMPLES[0])
+assert book.db.get_case(key).synthetic
+assert book.run(key) == "In review"
+book.review(key, True, "Sample decision")
+assert "Sample decision" in book.report(key)
+book.db.close()
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)

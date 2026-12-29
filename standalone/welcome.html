@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<title>CyberSnipe • Start here</title>
+<style>
+@font-face{font-family:Geist;src:url(data:font/woff2;base64,@FONT@) format("woff2");font-weight:100 900}
+*{box-sizing:border-box}
+body{margin:0;background:#0b0e14;color:#afbdd2;font:450 16px/1.55 Geist,system-ui,sans-serif}
+main{width:min(880px,92%);margin:32px auto 60px}
+header,footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header strong{font-size:21px;letter-spacing:-.04em}
+header span{color:#6fe1c3;font-size:14px}
+h1,h2,strong,summary{color:#f1f5ff}
+section{padding:24px 0;border-bottom:1px solid #272e3b}
+.hero{margin:20px 0 0;border:1px solid #32405d;border-radius:20px;padding:30px;
+background:linear-gradient(90deg,#0c162bee,65%,#10204018),url(data:image/svg+xml;base64,@SCENE@) center right/cover}
+.hero p{max-width:380px;color:#dde9ff;text-shadow:0 1px 4px #13274e}
+h1{margin:0;letter-spacing:-.05em;font:inherit;font-size:clamp(28px,5vw,42px);font-weight:650}
+h2{font-size:21px;letter-spacing:-.025em;margin:0}
+h2 span{font-size:15px;color:#7cafff;margin-right:12px;font-weight:550}
+p{margin:8px 0 0}
+details{background:#141821;margin-top:10px;padding:14px 18px;border:1px solid #272e3b;border-radius:12px}
+summary{cursor:pointer;font-weight:600}
+summary:hover,summary:focus-visible,summary::marker{color:#7cafff}
+code{color:#bddeff;overflow-wrap:anywhere;font-size:.95em;user-select:all}
+footer{padding-top:20px;font-size:14px}
+@media(max-width:540px){.hero{padding:20px;background-position:left}.hero p{background:#0b163499;padding:8px;border-radius:6px}}
+</style>
+<main>
+<header><strong>CyberSnipe</strong><span>Private beta &nbsp; / &nbsp; @VERSION@</span></header>
+<div class="hero">
+<h1>Your first health check</h1>
+<p>Explore the local dashboard in a temporary workspace. All you need is Python 3.11–3.14 with SQLite and a browser.</p>
+</div>
+<section>
+<h2><span>01</span>Choose your computer</h2>
+<p>Verify the original ZIP against the SHA-256 your sender shared separately. Extract everything into a new private folder. Keep the files together.</p>
+<details><summary>Windows</summary>
+<p>Double-click <strong>Start Windows.cmd</strong>. If you use PowerShell, open it in the extracted folder and run <code>py -3 -I -S -B launch.py</code>.</p></details>
+<details><summary>macOS</summary>
+<p>Double-click <strong>Start.command</strong>. If your Mac blocks a downloaded file, keep its security settings in place and ask the sender for help.</p></details>
+<details><summary>Linux</summary>
+<p>Open a terminal in this folder and run <code>sh Start.command</code>.</p></details>
+</section>
+<section>
+<h2><span>02</span>Open your dashboard</h2>
+<p>Enter a unique password for this session in the terminal. Use 20–256 visible ASCII characters without spaces. Your typing stays hidden.</p>
+<p>Open the printed <strong>http://127.0.0.1</strong> address, including the port, in a private browser window on this computer. Sign in as <code>maintenance</code> with the password you just chose. Keep the terminal open and the address private.</p>
+<p>Try the theme switch and inspect Safeguards. An absent operational database is expected. Linux and macOS show a real sample from startup. Windows has no private run history.</p>
+</section>
+<section>
+<h2><span>03</span>Finish and share feedback</h2>
+<p>Press <strong>Ctrl+C</strong> in the terminal and close the private browser window. Each launch starts fresh. Delete the extracted folder and ZIP to remove the beta. Downloads you saved separately remain on your computer.</p>
+<details><summary>Send a useful report</summary>
+<p>Copy these prompts into your message to the sender. Leave out passwords, private paths and personal information. Nothing is sent automatically.</p>
+<p>Build @VERSION@ · @BUILD@<br>Operating system and Python version<br>What I tried<br>What I expected<br>What happened instead<br>What was confusing</p></details>
+<details><summary>Having trouble starting?</summary>
+<p>Run the local check from the extracted folder. It checks the wheel, workspace health and local port access, then exits. Share the short result only if you choose.</p>
+<p>Windows &nbsp; <code>py -3 -I -S -B launch.py --check</code></p>
+<p>Linux or macOS &nbsp; <code>sh Start.command --check</code></p>
+<p>Missing Python? Use the official Python distribution with SQLite. With several versions installed, select a supported interpreter such as <code>python3.12 -I -S -B launch.py</code> or <code>py -3.12 -I -S -B launch.py</code>.</p>
+<p>If the checksum differs or security software blocks the app, stop and contact the sender. Never expose the dashboard through a tunnel or port forward.</p>
+</details>
+</section>
+<footer><span>Local maintenance only · Test signature</span><span>Wheel @BUILD@</span></footer>
+</main>
+</html>
