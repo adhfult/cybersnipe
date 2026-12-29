@@ -4,13 +4,13 @@ CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.
 
-## Try the desktop beta
+## Offline case review in the desktop beta
 
-**Compare expected and observed values, then decide what needs review.**
-Start with **Choose files** for two local text or flat JSON files, **New case**
-for manual entry or **Try examples** for a guided test. Save editable cases
-as JSON and export a reviewed draft as text. No account or live workspace
-is needed for this workflow.
+Choose **Open cases** on the home screen. Use **Guide → Try guided case** for a walkthrough or **Open** to resume
+a project. Compare sanitized text or flat JSON files, filter the queue by tag
+or status and inspect changes in **History**. **Save project** keeps all cases
+and their comparison history. This local workflow is independent of model
+providers, network access and the operational workspace.
 
 The same comparison works in a terminal. Replace `CyberSnipe` with the path
 to your launcher.

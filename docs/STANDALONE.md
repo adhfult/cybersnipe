@@ -2,18 +2,35 @@
 
 ## Desktop beta
 
-Compare what you expected with what you observed. Check a backup drill,
-a release checklist or any other small set of named values. Case review
-runs locally without accounts, network access or a configured workspace.
+### Offline case review
 
-- **Choose files** compares two UTF-8 files. Pick expected first, observed second.
-  Use **Files** to add another pair.
-- **New case** accepts manual input. **Open case** accepts one or more
-  previously saved case files. Reopening or editing requires a fresh review.
-- **Try examples** loads three optional cases. [Walk through them](#try-the-case-workflow).
-- **Save case** keeps inputs and the latest note. **Export draft** writes a
-  separate text report after local review. Files are unencrypted. Use sanitized
-  examples and new filenames. Closing discards unsaved changes.
+Choose **Open cases** on the desktop home screen. **Home** returns to the tool chooser without closing the project.
+This workspace compares values supplied by a tester. It runs locally and does
+not make model calls, contact targets or grant approval to submit anything.
+
+1. Choose **Guide → Try guided case**. On the first page, check the title
+   and scope and add comma-separated tags. On the second, compare expected
+   and observed values. **Back** keeps edits. **Compare** shows differences.
+2. **Open** adds saved cases or projects to the current queue. **Choose files**
+   compares a baseline and an observation file. In an existing queue the
+   same action is **Compare files**.
+3. Search titles, scope and tags or filter by status. **Compare pending**
+   handles visible ready cases only. **History** compares consecutive
+   snapshots, including missing and extra fields.
+4. Save as a new file before closing. All exports are plaintext. Use only
+   sanitized data. Reopening or editing a case always requires fresh review.
+
+| Save action | Contents |
+| --- | --- |
+| **Save project** | Entire queue, including hidden rows, tags, latest notes and up to 20 comparisons per case. Open it in a fresh session to resume. |
+| **Save case** | One editable set of inputs and the latest note. Tags and history belong to the project. |
+| **Save template** | Expected values only. Choose **New case → Next → Load template** to reuse it. |
+| **Export draft** | A local text report after manual review. |
+| **Guide → Feedback** | Only the selected area, steps, expected result and actual result. Saved locally for manual sharing. |
+
+Projects support up to 200 cases and 8 MiB per file. Tags are case-insensitive
+and limited to 12 per case, up to 32 characters each. **Try examples** loads
+three optional cases. [Walk through them](#try-the-case-workflow).
 
 ### Compare from the terminal
 
@@ -23,8 +40,17 @@ installation of this project, replace `CyberSnipe cases` with `cybersnipe-cases`
 ```sh
 CyberSnipe cases sample -o example.json
 CyberSnipe cases compare expected.txt observed.json --title "Backup drill" --impact "One copy missing" -o drill.json
-CyberSnipe cases check example.json drill.json --json --strict
+CyberSnipe cases project example.json drill.json --add-tag demo -o desk.json
+CyberSnipe cases check desk.json --tag demo --record checked.json --json --strict
+CyberSnipe cases history checked.json --search drill
+CyberSnipe cases template drill.json -o baseline.json
 ```
+
+Use `--search`, `--tag` or `--state` with project, check or history. A project
+stores inputs. Use `check --record` to write the selected entries and a new
+comparison to another project. Invalid inputs prevent partial saves. Use
+`feedback --help` for manual feedback export. Never enter secrets on the
+command line or include sensitive values in shared reports.
 
 For example, use `copies = 3` in expected.txt and `{"copies": 2}` in observed.json.
 The result shows a difference and goes to **In review**. Open drill.json on
@@ -188,21 +214,20 @@ for an interactive terminal, or redirect output to a file or pipe.
    **Export draft** to save a local text report. The decision records
    one tester’s opinion. It grants no independent or submission approval.
 3. Select **Backup verification**, click **Edit** and add `restore = verified`
-   on its own line under Observed. Apply the changes and click
-   **Run comparison**. Both expected controls should now match.
+   on its own line under Observed. Choose **Compare**. Both expected controls should now match.
 4. Use **New case** with sanitized examples only. Enter one `name = value`
    per line. Names ignore case. Values match exactly after trimming.
    Extra observations are listed outside the baseline. Missing values
    require evidence and differences require an impact statement.
 5. Use **Save case** to preserve inputs and the latest note in a new,
-   unencrypted JSON file. **Open case** starts a fresh comparison and
+   unencrypted JSON file. **Open** starts a fresh comparison and
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.
 
-Use **Guide** for local case help or **Health → Setup guide** for pointers to the workspace config files,
+Use **Guide** for local case help or **Home → Check session → Setup guide** for pointers to the workspace config files,
 provider and model setup, harnesses and safety defaults.
 
-Opening **Health** starts a temporary session check. Use **Run check** to add another
+Choosing **Check session** starts a temporary session check. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
 choose. The report includes timestamps, measurements, warning counts and
 safeguard settings. No feedback is sent automatically.

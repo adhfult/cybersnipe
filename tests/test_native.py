@@ -107,17 +107,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 app = desktop.Desktop.__new__(desktop.Desktop)
 app.workspace = root
-app.cases = SimpleNamespace(visible=True, unsaved={'draft'})
+app.view = "cases"
+app.cases = SimpleNamespace(unsaved={'draft'})
 app.runs = []
 app.draw = Mock()
 server = app.server = Mock()
 app.refresh()
 server.shutdown.assert_not_called()
-app.cases.visible = False
+app.view = "health"
 app.refresh()
 server.shutdown.assert_called_once()
 server.server_close.assert_called_once()
-assert app.health_failed and app.cases.visible and app.cases.unsaved == {'draft'}
+assert app.health_failed and app.view == "cases" and app.cases.unsaved == {'draft'}
 app.draw.assert_called_once()
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
@@ -181,7 +182,7 @@ def test_edited_and_reopened_cases_require_fresh_review(casebook, tmp_path):
     book.save(dict(fields, observed=fields["expected"]), case_id=key)
     for item in (key, other):
         assert book.evidence(item) == []
-        assert set(book.db.get_case(item).metadata) == {"fields", "notes"}
+        assert set(book.db.get_case(item).metadata) == {"fields", "notes", "tags", "history"}
         with pytest.raises(ValueError):
             book.report(item)
     assert book.run_pending() == ["Matched", "Needs evidence", "Matched", "In review"]

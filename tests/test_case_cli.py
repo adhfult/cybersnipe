@@ -22,7 +22,7 @@ def test_desktop_route_without_gui_or_workspace(tmp_path):
             path = app / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-    for module in ("__init__", "local_cases", "case_cli"):
+    for module in ("__init__", "local_cases", "case_projects", "case_cli"):
         path = f"src/bounty_hunter/{module}.py"
         (app / path).parent.mkdir(parents=True, exist_ok=True)
         (app / path).write_bytes(files[path])
@@ -116,3 +116,113 @@ def test_no_clobber_and_regular_input_only(tmp_path, capsys):
     assert path.read_text() == "keep"
     assert main(["compare", str(tmp_path), str(path)]) == 2
     assert "regular file" in capsys.readouterr().err
+
+
+def test_project_round_trip_tags_history_and_fresh_review(tmp_path, capsys):
+    from bounty_hunter.case_projects import load_entries, project_text, timeline
+
+    saved = tmp_path / "drill.json"
+    saved.write_text(snapshot(SAMPLES[0]), encoding="utf-8")
+    project = tmp_path / "project.json"
+    assert main(["project", str(saved), "--add-tag", "Audit", "--add-tag", "audit", "-o", str(project)]) == 0
+    first = tmp_path / "first.json"
+    assert main(["check", str(project), "--record", str(first), "--tag", "AUDIT"]) == 0
+    capsys.readouterr()
+    book = Casebook(tmp_path / "session")
+    try:
+        key = book.import_entries(load_entries(first))
+        assert book.db.get_case(key).status == "Ready"
+        assert book.entry(key)["tags"] == ["audit"]
+        assert book.run(key) == "In review"
+        book.review(key, True, "Local review")
+        clone = book.import_entries(load_entries(first))
+        assert clone != key
+        approved = tmp_path / "approved.json"
+        approved.write_text(project_text([book.entry(key)]), encoding="utf-8")
+        other = book.import_entries(load_entries(approved))
+        with pytest.raises(ValueError):
+            book.report(other)
+        assert book.entry(other)["notes"] == "Local review"
+        fields = book.entry(key)["fields"]
+        book.save(dict(fields, observed=fields["expected"]), case_id=key)
+        assert book.run(key) == "Matched"
+        project2 = tmp_path / "project2.json"
+        project2.write_text(project_text([book.entry(key), book.entry(clone)]), encoding="utf-8")
+    finally:
+        book.db.close()
+    assert main(["history", str(project2), "--search", "retent", "--state", "Matched", "--json"]) == 0
+    result, = json.loads(capsys.readouterr().out)["results"]
+    assert result["history"] == timeline(load_entries(project2)[0])
+    change, = result["history"][-1]["changes"]
+    assert (change["before"]["observed"], change["after"]["observed"]) == ("45", "30")
+    assert main(["check", str(project2), "--tag", "missing", "--strict"]) == 2
+
+
+def test_template_and_feedback_data_boundaries(tmp_path):
+    case = tmp_path / "case.json"
+    case.write_text(snapshot(SAMPLES[0], "private note"), encoding="utf-8")
+    template = tmp_path / "template.json"
+    assert main(["template", str(case), "-o", str(template)]) == 0
+    assert json.loads(template.read_bytes()) == {"retention_days": "30", "review": "current", "owner": "assigned"}
+    assert main(["compare", str(template), str(template), "--strict"]) == 0
+    feedback = tmp_path / "feedback.json"
+    args = ["feedback", "--steps", "Open guide", "--expected", "Visible", "--actual", "Clipped", "-o", str(feedback)]
+    assert main(args) == 0
+    assert main(args) == 2
+    assert json.loads(feedback.read_bytes()) == dict(format="cybersnipe-feedback-1", area="Terminal",
+                                                     steps="Open guide", expected="Visible", actual="Clipped")
+
+
+def test_invalid_batch_cannot_write_partial_project(tmp_path):
+    valid = tmp_path / "valid.json"
+    valid.write_text(snapshot(SAMPLES[0]), encoding="utf-8")
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text('{"format":"cybersnipe-project-1","cases":[]}')
+    target = tmp_path / "output.json"
+    for cmd, flag in (("project", "-o"), ("check", "--record")):
+        assert main([cmd, str(valid), str(invalid), flag, str(target)]) == 2
+        assert not target.exists()
+
+
+def test_history_bound_and_forged_project_metadata(tmp_path):
+    from bounty_hunter.case_projects import MAX_HISTORY, load_entries, project_text, record
+
+    entry = dict(fields=SAMPLES[1], tags=[], history=[], notes="")
+    for _ in range(MAX_HISTORY + 3):
+        record(entry)
+    assert len(entry["history"]) == MAX_HISTORY
+    project = json.loads(project_text([entry]))
+    path = tmp_path / "project.json"
+    item = project["cases"][0]
+    for target in [item, item["history"][0]]:
+        target["review"] = {"verdict": "pass"}
+        path.write_text(json.dumps(project))
+        with pytest.raises(ValueError):
+            load_entries(path)
+        del target["review"]
+
+
+def test_multi_import_rolls_back_failed_writes(tmp_path, monkeypatch):
+    from bounty_hunter.case_projects import load_entries
+
+    path = tmp_path / "case.json"
+    path.write_text(snapshot(SAMPLES[1]), encoding="utf-8")
+    batch = load_entries(path) * 2
+    book = Casebook(tmp_path / "session")
+    try:
+        saved = []
+        original = book.db.save_checklist
+
+        def fail_on_second(key, data):
+            saved.append(key)
+            if len(saved) == 2:
+                raise OSError("no space")
+            original(key, data)
+
+        monkeypatch.setattr(book.db, "save_checklist", fail_on_second)
+        with pytest.raises(OSError):
+            book.import_entries(batch)
+        assert len(saved) == 2 and not book.ids
+        assert all(book.db.get_case(key) is None for key in saved)
+    finally:
+        book.db.close()

@@ -106,20 +106,20 @@ def _unique(pairs):
     return result
 
 
-def read_text(path: Path):
+def read_text(path: Path, *, limit=128 * 1024):
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError("Choose a regular file.")
     with path.open("rb") as source:
-        raw = source.read(128 * 1024 + 1)
-    if len(raw) > 128 * 1024:
-        raise ValueError("File exceeds 128 KiB.")
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"File exceeds {limit // 1024} KiB.")
     try:
         return raw.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeDecodeError:
         raise ValueError("Choose a UTF-8 text file.") from None
 
 
-def _column(path):
+def read_column(path):
     text = read_text(path)
     if path.suffix.casefold() != ".json":
         return text.strip()
@@ -144,16 +144,23 @@ def _column(path):
 def from_files(expected, observed, *, title=None, scope="Local files", impact=""):
     """Build a portable case without storing absolute source paths."""
     return validate(dict(title=title if title is not None else observed.stem[:100], scope=scope,
-                         expected=_column(expected), observed=_column(observed), impact=impact))
+                         expected=read_column(expected), observed=read_column(observed), impact=impact))
 
 
-def read_case(path):
-    text = read_text(path)
+def decode_case(text):
     try:
         item = json.loads(text, object_pairs_hook=_unique)
     except (ValueError, RecursionError):
         raise ValueError("Invalid case JSON.") from None
+    return item
+
+
+def case_fields(item):
     if (not isinstance(item, dict) or set(item) != {"format", "case", "notes"}
             or item["format"] != "cybersnipe-local-1"):
         raise ValueError("Choose a CyberSnipe case file.")
     return validate(item["case"]), clean(item["notes"], 1000)
+
+
+def read_case(path):
+    return case_fields(decode_case(read_text(path)))

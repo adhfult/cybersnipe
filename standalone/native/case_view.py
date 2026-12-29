@@ -1,22 +1,39 @@
 """Interactive case desk for local, user-supplied evidence."""
 
 from collections import Counter
+from functools import cached_property
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from casebook import Casebook
-from bounty_hunter.local_cases import FIELDS, SAMPLES, from_files, private_write, read_case
+from case_dialogs import editor
+from bounty_hunter.case_projects import (MAX_CASES, history_text, load_entries, matches, project_text,
+                                         template_text, timeline)
+from bounty_hunter.local_cases import SAMPLES, from_files, private_write
 
 
 class Cases:
     def __init__(self, app):
         self.ui = app
-        self.book = Casebook(app.workspace.parent / "local-cases")
+        self.project_dirty = False
+        self.query = tk.StringVar(app.root)
+        self.filter = tk.StringVar(app.root, "All states")
         self.active = None
-        self.visible = True
         self.unsaved = set()
-        self.notice = "Local session   /   Save a case to keep your inputs after closing."
+        self.notice = "First visit? Choose Guide for a walkthrough. Open loads a saved case or project."
+
+    @cached_property
+    def book(self):
+        from casebook import Casebook
+        return Casebook(self.ui.workspace.parent / "local-cases")
+
+    def close(self):
+        if "book" in self.__dict__:
+            self.book.db.close()
+
+    def reset_filter(self):
+        self.query.set("")
+        self.filter.set("All states")
 
     def examples(self):
         for sample in SAMPLES:
@@ -25,20 +42,10 @@ class Cases:
         self.notice = "Choose Compare pending to review all three examples."
         self.ui.draw()
 
-    def toggle(self):
-        self.visible = not self.visible
-        if self.visible:
-            self.ui.draw()
-        else:
-            self.ui.refresh()
-
-    def select(self, case_id):
-        self.active = case_id
-        self.notice = "Case files contain plain text. Use sanitized data only."
-        self.ui.draw()
-
     def run(self):
+        self.reset_filter()
         state = self.book.run(self.active)
+        self.project_dirty = True
         self.notice = {
             "In review": "A difference needs your review. Check the evidence before drafting.",
             "Matched": "All fields match. No draft is needed.",
@@ -49,7 +56,9 @@ class Cases:
         self.ui.draw()
 
     def run_pending(self):
-        counts = Counter(self.book.run_pending())
+        counts = Counter(self.book.run(key) for key in self.pending)
+        self.project_dirty = True
+        self.reset_filter()
         self.notice = "   /   ".join(f"{state}   {count}" for state, count in counts.items())
         self.ui.draw()
 
@@ -64,68 +73,54 @@ class Cases:
         except ValueError as error:
             messagebox.showerror("Review incomplete", str(error))
             return
+        self.reset_filter()
         self.unsaved.add(self.active)
         self.notice = "Export the draft for review." if accept else "Edit the observations and rerun the comparison."
         self.ui.draw()
 
-    def edit(self, new=False):
-        ui = self.ui
-        data = {} if new else self.book.db.get_case(self.active).metadata["fields"]
-        dialog = tk.Toplevel(ui.root, bg=ui.card, padx=20, pady=16)
-        dialog.title("New case" if new else "Edit case")
-        dialog.transient(ui.root)
-        ui.label(dialog, "Add sanitized, local observations only. No addresses or credentials.", 13, ui.blue).pack(anchor="w")
-        def next_field(event):
-            event.widget.tk_focusNext().focus_set()
-            return "break"
-
-        widgets = {}
-        for name, caption, height in zip(FIELDS, (
-            "Case title", "Scope or record label", "Expected   ·   One name = value per line",
-            "Observed   ·   Use the same names", "Impact if different"), (1, 1, 4, 4, 3)):
-            ui.label(dialog, caption, 13, ui.muted).pack(anchor="w", pady=(9, 3))
-            widget = tk.Text(dialog, height=height, width=60, font=(ui.family, -14), wrap="word",
-                             bg=ui.soft, fg=ui.fg, insertbackground=ui.fg, borderwidth=0, padx=8, pady=5)
-            widget.insert("1.0", data.get(name, ""))
-            widget.pack(fill="x")
-            widget.bind("<Tab>", next_field)
-            widgets[name] = widget
-
-        def apply():
-            try:
-                fields = {key: w.get("1.0", "end-1c") for key, w in widgets.items()}
-                self.active = self.book.save(fields, case_id=None if new else self.active)
-            except ValueError as error:
-                messagebox.showerror("Check your inputs", str(error), parent=dialog)
-                return
-            dialog.destroy()
-            self.unsaved.add(self.active)
-            self.notice = "Changes held in this session. Run comparison to refresh the evidence."
-            ui.draw()
-
-        buttons = tk.Frame(dialog, bg=ui.card)
-        buttons.pack(fill="x", pady=(12, 0))
-        ui.button(buttons, "Apply changes" if not new else "Create case", apply, True)
-        ui.button(buttons, "Cancel", dialog.destroy)
-        dialog.bind("<Escape>", lambda _: dialog.destroy())
-        widgets["title"].focus_set()
-        dialog.grab_set()
-
     def load(self):
-        paths = filedialog.askopenfilenames(title="Open saved cases", filetypes=[("CyberSnipe case", "*.json")])
+        paths = filedialog.askopenfilenames(title="Add cases or projects to this session",
+                                            filetypes=[("CyberSnipe files", "*.json")])
         if not paths:
             return
         entries = []
-        for path in paths:
-            try:
-                entries.append(read_case(Path(path)))
-            except (OSError, ValueError) as error:
-                messagebox.showerror("No cases opened", f"{Path(path).name}\n{error}")
-                return
-        loaded = [self.book.save(data, notes=notes) for data, notes in entries]
-        self.active = loaded[0]
-        self.notice = "Opened as unreviewed. Compare the inputs to check them again."
+        try:
+            for path in paths:
+                entries.extend(load_entries(Path(path)))
+                if len(self.book.ids) + len(entries) > MAX_CASES:
+                    raise ValueError(f"Open up to {MAX_CASES} cases in a session.")
+        except (OSError, ValueError) as error:
+            messagebox.showerror("No cases opened", f"{Path(path).name}\n{error}")
+            return
+        self.active = self.book.import_entries(entries)
+        self.reset_filter()
+        self.notice = f"Added {len(entries)} cases. Compare the inputs to review them again."
         self.ui.draw()
+
+    def save_collection(self, template=False):
+        name = "template" if template else "project"
+        path = filedialog.asksaveasfilename(title=f"Save {name} as a new file",
+                                           initialfile=f"CyberSnipe-{name}.json", defaultextension=".json")
+        if not path:
+            return
+        try:
+            if template:
+                text = template_text(self.book.entry(self.active)["fields"])
+            else:
+                text = project_text([self.book.entry(key) for key in self.book.ids])
+            private_write(Path(path), text)
+        except (ValueError, OSError) as error:
+            messagebox.showerror(f"Cannot save {name}", str(error))
+            return
+        if not template:
+            self.project_dirty = False
+            self.unsaved.clear()
+        self.notice = "Template saved with expected values only." if template else "Saved all cases, tags, notes and history."
+        self.ui.draw()
+
+    def history(self):
+        content = history_text(timeline(self.book.entry(self.active)))
+        self.ui._plain_window("Comparison history   ·   Last 20 runs", content)
 
     def write(self, draft=False):
         ext = ".txt" if draft else ".json"
@@ -191,17 +186,17 @@ class Cases:
 
     def draw(self, top):
         ui = self.ui
-        ui.button(top, "New case", lambda: self.edit(True), True)
-        ui.button(top, "Open case", self.load)
+        ui.button(top, "New case", lambda: editor(self), True)
+        ui.button(top, "Open", self.load)
         if self.active is not None:
-            ui.button(top, "Files", self.compare_files)
+            ui.button(top, "Save project", self.save_collection)
         hero = tk.Canvas(ui.panel, height=103, bg="#101935", highlightthickness=0)
         hero.pack(fill="x")
         hero.create_image(0, -12, anchor="nw", image=ui.scene)
-        hero.create_text(24, 34, text="Compare evidence", anchor="w", fill="#f3f7ff", font=(ui.family, -26, "bold"))
-        hero.create_text(25, 72, text="Find differences, fill gaps and review a draft locally.",
+        hero.create_text(24, 34, text="Compare evidence" if self.active is None else "Case project", anchor="w", fill="#f3f7ff", font=(ui.family, -26, "bold"))
+        hero.create_text(25, 72, text="Find differences, fill gaps and review a draft locally." if self.active is None else "Save a project to keep your queue, tags and the last 20 comparisons per case.",
                          anchor="w", fill="#c9d8ef", font=(ui.family, -14))
-        ui.label(ui.panel, self.notice, 13, ui.muted).pack(side="bottom", anchor="w", padx=24, pady=(0, 15))
+        ui.label(ui.panel, self.notice, 13, ui.muted, wraplength=810, justify="left").pack(side="bottom", anchor="w", padx=24, pady=(0, 15))
         body = tk.Frame(ui.panel, bg=ui.page)
         body.pack(fill="both", expand=True, padx=22, pady=16)
         if self.active is None:
@@ -210,41 +205,80 @@ class Cases:
         left = tk.Frame(body, bg=ui.card, width=278, padx=12, pady=14)
         left.pack_propagate(False)
         left.pack(side="left", fill="y", padx=(0, 14))
-        ui.label(left, f"Cases   /   {len(self.book.ids)}", 14, ui.muted, "bold").pack(anchor="w", padx=5, pady=(0, 10))
-        queue = tk.Listbox(left, width=1, height=1, selectbackground=ui.soft, selectforeground=ui.blue,
-                           exportselection=False, fg=ui.fg, bg=ui.card, activestyle="none",
-                           font=(ui.family, -14), borderwidth=0, highlightthickness=0)
-        pending = 0
+        ui.label(left, "Search title, scope or tags", 13, ui.muted).pack(anchor="w", pady=(0, 4))
+        search = tk.Entry(left, textvariable=self.query, bg=ui.soft, fg=ui.fg, insertbackground=ui.fg,
+                          font=(ui.family, -14), relief="flat")
+        search.pack(fill="x", ipady=4)
         labels = {"Ready": "Ready", "In review": "Review", "Needs evidence": "Missing",
                   "Matched": "Match", "Needs impact": "Impact", "Changes requested": "Revise",
                   "Draft ready": "Draft", "Extra observations": "Extra"}
-        for key in self.book.ids:
-            case = self.book.db.get_case(key)
-            pending += case.status == "Ready"
-            title = case.metadata["fields"]["title"]
-            marker = "*" if key in self.unsaved else ""
-            queue.insert("end", f" {labels[case.status]}   /   {marker}{title[:18]}")
-            if case.status != "Ready":
-                queue.itemconfig("end", fg=self.status_color(case.status))
+        states = ttk.Combobox(left, textvariable=self.filter, values=["All states", *labels], state="readonly")
+        states.pack(fill="x", pady=7)
+        summary = ui.label(left, "", 12, ui.muted)
+        summary.pack(side="bottom", anchor="w", pady=(6, 0))
+        compare = ui.button(left, "Compare pending", self.run_pending)
+        listing = tk.Frame(left, bg=ui.card)
+        listing.pack(fill="both", expand=True)
+        queue = tk.Listbox(listing, width=1, height=1, selectbackground=ui.soft, selectforeground=ui.blue,
+                           exportselection=False, fg=ui.fg, bg=ui.card, activestyle="none",
+                           font=(ui.family, -14), borderwidth=0, highlightthickness=0)
+        scroll = ttk.Scrollbar(listing, command=queue.yview)
+        scroll.pack(side="right", fill="y")
+        queue.configure(yscrollcommand=scroll.set)
         queue.pack(fill="both", expand=True)
-        current = self.book.ids.index(self.active)
-        queue.selection_set(current)
-        queue.activate(current)
-        queue.see(current)
+        view = tk.Frame(body, bg=ui.card)
+        view.pack(fill="both", expand=True)
+        records = [self.book.db.get_case(key) for key in self.book.ids]
+        visible = []
+
+        def display():
+            for child in view.winfo_children():
+                child.destroy()
+            if visible:
+                self.details(view)
+            else:
+                ui.label(view, "No matches. Clear the search or change the filter.", 14, ui.muted).pack(pady=30)
+
+        def refresh(_=None):
+            visible.clear()
+            queue.delete(0, "end")
+            self.pending = []
+            for case in records:
+                if self.filter.get() not in ("All states", case.status) or not matches(case.metadata, self.query.get()):
+                    continue
+                key = case.case_id
+                visible.append(key)
+                if case.status == "Ready":
+                    self.pending.append(key)
+                marker = "*" if key in self.unsaved else ""
+                title = case.metadata["fields"]["title"]
+                queue.insert("end", f" {labels[case.status]}   /   {marker}{title[:18]}")
+                queue.itemconfig("end", fg=self.status_color(case.status))
+            compare.pack_forget()
+            if self.pending:
+                compare.configure(text=f"Compare pending ({len(self.pending)})")
+                compare.pack(side="bottom", before=listing, fill="x", padx=0)
+            summary.configure(text=f"{len(visible)} of {len(records)} cases" +
+                              ("   /   Unsaved project" if self.unsaved or self.project_dirty else ""))
+            if visible:
+                if self.active not in visible:
+                    self.active = visible[0]
+                current = visible.index(self.active)
+                queue.selection_set(current)
+                queue.activate(current)
+                queue.see(current)
+            display()
 
         def choose(_):
-            if queue.curselection():
-                key = self.book.ids[queue.curselection()[0]]
-                if key != self.active:
-                    self.select(key)
+            selected = queue.curselection()
+            if selected and visible[selected[0]] != self.active:
+                self.active = visible[selected[0]]
+                display()
 
+        search.bind("<KeyRelease>", refresh)
+        states.bind("<<ComboboxSelected>>", refresh)
         queue.bind("<<ListboxSelect>>", choose)
-        if pending:
-            buttons = tk.Frame(left, bg=ui.card)
-            buttons.pack(fill="x", pady=10)
-            ui.button(buttons, f"Compare pending ({pending})", self.run_pending).pack(side="top", fill="x", padx=0)
-        ui.label(left, f"{len(self.unsaved)} unsaved", 12, ui.muted).pack(anchor="w", padx=4)
-        self.details(body)
+        refresh()
 
     def status_color(self, state):
         if state in ("Matched", "Draft ready"):
@@ -263,7 +297,12 @@ class Cases:
         title.pack(fill="x")
         ui.label(title, case.status, 13, self.status_color(case.status), "bold").pack(side="right")
         ui.label(title, fields["title"], 18, weight="bold").pack(side="left", padx=(0, 8))
-        ui.label(card, fields["scope"], 13, ui.muted).pack(anchor="w", pady=(4, 12))
+        ui.label(card, fields["scope"], 13, ui.muted).pack(anchor="w", pady=(4, 6))
+        tools = tk.Frame(card, bg=ui.card)
+        tools.pack(fill="x", pady=(0, 8))
+        for name, action in (("History", self.history), ("Save template", lambda: self.save_collection(True)),
+                             ("Compare files", self.compare_files)):
+            ui.button(tools, name, action).pack(side="left", padx=(0, 6))
         actions = tk.Frame(card, bg=ui.card)
         actions.pack(fill="x", side="bottom", pady=(12, 0))
         if case.status == "In review":
@@ -273,7 +312,7 @@ class Cases:
             ui.button(actions, "Export draft", lambda: self.write(True), True)
         elif case.status == "Ready":
             ui.button(actions, "Run comparison", self.run, True)
-        ui.button(actions, "Edit", self.edit)
+        ui.button(actions, "Edit", lambda: editor(self, fields, editing=True))
         ui.button(actions, "Save case", self.write)
         text = tk.Text(card, bg=ui.card, fg=ui.fg, font=(ui.family, -14), wrap="word", width=1, height=1,
                        borderwidth=0, highlightthickness=0, spacing3=3)
@@ -282,6 +321,8 @@ class Cases:
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
         text.tag_configure("section", foreground=ui.blue, font=(ui.family, -13, "bold"))
+        if case.metadata["tags"]:
+            text.insert("end", "Tags   /   " + ", ".join(case.metadata["tags"]) + "\n\n", "section")
         if case.status == "Draft ready":
             text.insert("end", self.book.report(self.active))
         else:

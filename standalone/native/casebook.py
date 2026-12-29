@@ -9,6 +9,7 @@ from bounty_hunter.core.checklist import HypothesisChecklist
 from bounty_hunter.core.models import (CaseRecord, FindingRecord, Hypothesis, ProgramDetail,
                                       ProgramSummary, ReviewRecord, utc_now)
 from bounty_hunter.core.store import Store
+from bounty_hunter.case_projects import record, tags
 from bounty_hunter.local_cases import assess, clean, snapshot, validate
 
 
@@ -40,7 +41,23 @@ class Casebook:
         self.program = program.program_key
         self.ids = []
 
-    def save(self, fields, *, case_id=None, notes=None):
+    def entry(self, key):
+        data = self.db.get_case(key).metadata
+        return {k: data[k] for k in ("fields", "notes", "tags", "history")}
+
+    def import_entries(self, entries):
+        start = len(self.ids)
+        try:
+            with self.db.write_txn():
+                for entry in entries:
+                    self.save(entry["fields"], notes=entry["notes"], labels=entry["tags"],
+                              history=entry["history"])
+        except Exception:
+            del self.ids[start:]
+            raise
+        return self.ids[start]
+
+    def save(self, fields, *, case_id=None, notes=None, labels=None, history=None):
         fields = validate(fields)
         scope_hash = hashlib.sha256(fields["scope"].encode()).hexdigest()
         if case_id is None:
@@ -52,7 +69,9 @@ class Casebook:
             case.scope_hash = scope_hash
         if notes is None:
             notes = case.metadata.get("notes", "")
-        case.metadata = {"fields": fields, "notes": clean(notes, 1000)}
+        case.metadata = dict(fields=fields, notes=clean(notes, 1000),
+                             tags=tags(labels) if labels is not None else case.metadata.get("tags", []),
+                             history=case.metadata.get("history", []) if history is None else history)
         case.status = "Ready"
         case.updated_at = utc_now()
         with self.db.write_txn():
@@ -77,6 +96,7 @@ class Casebook:
                                     evidence=[ref for h in checklist.hypotheses if h.status == "falsified"
                                               for ref in h.evidence_refs])
             case.metadata["finding"] = asdict(finding) | {"created_at": finding.created_at.isoformat()}
+        record(case.metadata)
         case.status = state
         case.updated_at = utc_now()
         with self.db.write_txn():
