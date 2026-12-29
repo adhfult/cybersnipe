@@ -938,7 +938,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="bounty-hunter",
         description="CyberSnipe for authorized bug bounty research and review",
     )
-    parser.add_argument("--version", action="version", version="bounty-hunter 0.4.0")
+    parser.add_argument("--version", action="version", version="bounty-hunter 0.4.1")
     sub = parser.add_subparsers(dest="command")
 
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")

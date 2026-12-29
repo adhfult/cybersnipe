@@ -27,7 +27,7 @@ from bounty_hunter.security import contracts, fix_guard, scope_guard
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "bounty-hunter-scoped-mcp"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.4.1"
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# A private install in the Git directory works without editing the user's PATH.
+PATH="$(git rev-parse --absolute-git-dir)/cybersnipe-bin:$PATH"
+export PATH
+exec bash tools/scan_git.sh staged

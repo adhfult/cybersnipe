@@ -132,7 +132,7 @@ authenticates the signed checksums and checks the single named wheel
 without installing or executing it.
 
 ```sh
-python3 -I tools/verify_review.py "$REVIEW_DIR" --admin-version 0.4.0 \
+python3 -I tools/verify_review.py "$REVIEW_DIR" --admin-version 0.4.1 \
   --signers "$TRUSTED_SIGNERS" --identity "$RELEASE_SIGNER"
 ```
 

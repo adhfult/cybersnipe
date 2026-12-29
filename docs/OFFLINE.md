@@ -32,9 +32,10 @@ separately if removing historical material from another machine.
 
 Keep local configuration, audit files and databases in a private workspace
 outside the checkout. Before upgrading, stop writers and back up the database
-with the verified snapshot command. The first writable open upgrades unversioned
-and version 1 core databases to schema 2 in a single transaction. A newer
-schema is refused. To revert, restore
+with the verified snapshot command. The first writable open upgrades recognized core databases at versions 0,
+1 or 2 to schema 3 in one transaction. The migration retires outstanding
+legacy approvals that lack a reviewed material digest. A status check alone
+does not migrate data. Newer or incomplete schemas are refused. To revert, restore
 the backup with the old software. Avoid mixed versions writing concurrently.
 
 Each JSONL record is a delivery attempt. Group by event_id to count distinct

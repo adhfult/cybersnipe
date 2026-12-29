@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1 candidate
+
+- Check staged changes and full Git history for credentials. Recheck reviewed
+  privacy fixtures when their contents change.
+- Exercise migration, recovery and dashboard access across the desktop
+  Python matrix. Document the existing schema 3 upgrade.
+- Show the selected run count and specific recovery suggestions. Improve
+  keyboard navigation, touch targets and forced-color support.
+- Add an accelerated week of restore drills with controlled backup ages and
+  diagnostic retention. Production approval remains separate.
+
 ## 0.4.0 candidate
 
 - Preview the exact disclosure manifest before accepting an owner decision.

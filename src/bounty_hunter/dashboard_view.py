@@ -126,6 +126,19 @@ _OUTCOMES = {
 _JOBS = {"status": "Health check", "checkup": "Restore drill", "backup": "Backup"}
 
 
+_FOLLOW_UP = {
+    "resource_limit": "Check free space",
+    "timed_out": "Check storage speed",
+    "stale": "Refresh backup",
+    "upgrade_required": "Review migration",
+    "invalid_or_unavailable": "Check file access",
+    "source_not_current": "Check database",
+    "same_as_live": "Select a snapshot",
+    "future_timestamp": "Check clock",
+    "changed_during_check": "Retry on a stable copy",
+}
+
+
 def _duration(ms):
     return f"{ms / 1000:,.2f} s" if ms >= 1000 else f"{ms:,.1f} ms"
 
@@ -142,14 +155,14 @@ def _run(row):
               "ok": "Health sample recorded"}.get(row["outcome"], "Review outcome")
     metrics = _pairs([
         ("Result", change),
-        ("Next step", "None" if row["healthy"] else "Review details"),
+        ("Next step", "None" if row["healthy"] else _FOLLOW_UP.get(row["outcome"], "Review health")),
         ("Check CPU", _duration(cpu) if cpu is not None else "—"),
         ("Peak memory", f"{rss / 1024:,.2f} MiB" if rss is not None else "—"),
         ("Database", f"{row['db_bytes'] / 1048576:,.2f} MiB" if row["db_bytes"] else "—"),
     ])
     return f'''<details class="run {style}">
       <summary><span class="job">{_icon("down")}{_JOBS[row["job"]]}</span>
-      <time datetime="{when.isoformat()}">{when:%d %b · %H:%M:%S}</time>
+      <time datetime="{when.isoformat()}" aria-label="{when:%d %B %Y, %H:%M:%S UTC}">{when:%d %b · %H:%M:%S}</time>
       <span class="result">{result}</span><span class="elapsed">{_duration(row["duration_ms"])}</span></summary>
       <div class="record"><p>{outcome}</p><small>{when:%d %b %Y, %H:%M:%S UTC}</small>{metrics}</div></details>'''
 
@@ -161,11 +174,13 @@ def _runs(samples):
     failed = len(samples) - passed
     typical = _duration(median(row["duration_ms"] for row in samples))
     empty = '' if failed else '<p class="none">No failures in this selection.</p>'
-    return f'''<div class="pick" role="group" aria-label="Filter maintenance runs">
-      <label><input type="radio" name="result" checked>All</label>
-      <label><input type="radio" name="result" id="failed">Failed {failed}</label></div>
-      <p class="stats">{passed} of {len(samples)} passed <span>·</span> {typical} median <span>·</span> UTC</p>
-      <div class="scroll" tabindex="0" role="region" aria-label="Maintenance runs, newest first">
+    return f'''<div class="pick" role="radiogroup" aria-label="Filter maintenance runs">
+      <label><input type="radio" name="result" aria-controls="run-list" checked>All</label>
+      <label><input type="radio" name="result" id="failed" aria-controls="run-list">Failed {failed}</label></div>
+      <p class="stats" role="status" aria-atomic="true">
+      <span class="all-stats">{passed} of {len(samples)} passed · {typical} median · UTC</span>
+      <span class="failed-stats">Showing {failed} of {len(samples)} runs · Failed only · UTC</span></p>
+      <div class="scroll" id="run-list" tabindex="0" role="region" aria-label="Maintenance runs, newest first">
       {''.join(_run(row) for row in samples)}{empty}</div>'''
 
 
@@ -237,9 +252,9 @@ def _toolbar(report, theme):
       <a class="tool theme" aria-label="{switch.capitalize()} mode" title="{switch.capitalize()} mode"
         href="/?{query}&amp;theme={switch}">{_icon(switch)}</a>
       <a class="tool refresh" href="" aria-label="Refresh" title="Refresh">{_icon("refresh")}</a>
-      <button class="tool dates{" filtered" if span["start"] or span["end"] else ""}" popovertarget="dates" aria-label="Date range">
+      <button class="tool dates{" filtered" if span["start"] or span["end"] else ""}" popovertarget="dates" aria-label="Filter runs by date · {dates}">
       {_icon("schedule")}<span>{dates}</span>{_icon("down")}</button>
-      <form id="dates" popover action="/" method="get">
+      <form id="dates" aria-label="Filter by UTC date" popover action="/" method="get">
       <input type="hidden" name="theme" value="{theme}">
       <label>From UTC<input type="date" min="1970-01-01" name="start" value="{span['start']}"></label>
       <label>Through UTC<input type="date" min="1970-01-01" name="end" value="{span['end']}"></label>
@@ -282,7 +297,7 @@ def _hero(report):
 
 
 def _panel(key, title, content):
-    return f'<section id="{key}"><h2>{_icon(key)}{title}</h2>{content}</section>'
+    return f'<section id="{key}" tabindex="-1" aria-labelledby="{key}-title"><h2 id="{key}-title">{_icon(key)}{title}</h2>{content}</section>'
 
 
 def _storage(report):
@@ -340,7 +355,7 @@ def render(report, records, available=None, *, theme="dark"):
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>CyberSnipe · Overview</title><link rel="stylesheet" href="/dashboard.css"></head>
     <body class="{theme}"><a class="skip" href="#overview">Skip to overview</a>{_nav()}
-    <main id="overview">{_toolbar(report, theme)}{_hero(report)}{warning}
+    <main id="overview" tabindex="-1">{_toolbar(report, theme)}{_hero(report)}{warning}
     <div class="grid">{_metrics(report, samples)}</div>
     <p class="caption">Values show the current check. Charts show recorded runs, oldest first.</p>
     <div class="monitor">{_panel("history", "Maintenance runs", _runs(samples))}

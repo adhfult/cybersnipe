@@ -1,6 +1,8 @@
 """Count potential privacy issues without printing file contents, names or identities."""
 
+import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -29,12 +31,39 @@ def _scan(data, python=False):
     return None
 
 
+# Exact file and finding pairs from the checkout review. Keep the raw finding
+# counts visible. Any byte change, rename or new category reopens the review.
+# This table does not apply to history, source exports or Gitleaks.
+_REVIEWED = {
+    # A sandbox cache path and an example API route resemble home directories.
+    "profiles/bounty-reviewer/skills/security/bounty-case-review-triage/SKILL.md":
+        ("09c4307abbee0276c82e17a19bc32ecad1b9ee4c3e12468c479c42ef6a448ca3", "home directory"),
+    "profiles/bounty-submitter/skills/report-writing/SKILL.md":
+        ("0cc2e499cec26d3bd821dea9b8e7362194d96647a60d56ebd3386dc6dfb577d5", "home directory"),
+    # Two URL rejection cases and synthetic email strings in mocked responses.
+    "tests/test_browser_cdp_scope_e2e.py":
+        ("87ae222e8f842555d0ffd163a410a5f9158ffa625fef184d9dbee4a53843b0a7", "embedded URL credentials"),
+    "tests/test_registry_guard.py":
+        ("a124b586f31ebf8e284a0b76081e8df916887096442206d1211715e81fd79ced", "embedded URL credentials"),
+    "tests/test_discovery_and_sdks.py":
+        ("92d568bb75e838a8edd7d80cb46375331a2fca1e843492f9369f0614d6028b82", "personal email"),
+}
+
+
+def _reviewed(name, data, finding):
+    if name not in _REVIEWED:
+        return False
+    digest, category = _REVIEWED[name]
+    return (finding == f"possible {category} in release content"
+            and hashlib.sha256(data).hexdigest() == digest)
+
+
 def checkout():
-    flags = Counter()
+    flags, reviewed = Counter(), Counter()
     count = 0
     for raw in _git("ls-files", "-co", "--exclude-standard", "-z").split(b"\0"):
         path = ROOT / raw.decode("utf-8", errors="surrogateescape")
-        if not raw or not path.exists():
+        if not raw:
             continue
         count += 1
         if path.is_symlink() or not path.is_file() or path.resolve() != path:
@@ -45,7 +74,9 @@ def checkout():
                         path.suffix == ".py")
         if finding:
             flags[finding] += 1
-    return {"files": count, "flags": flags}
+            if _reviewed(raw.decode("utf-8", "surrogateescape"), content, finding):
+                reviewed[finding] += 1
+    return {"files": count, "flags": flags, "reviewed": reviewed, "unreviewed": flags - reviewed}
 
 
 def history():
@@ -76,4 +107,14 @@ def history():
 
 
 if __name__ == "__main__":
-    print(json.dumps({"current": checkout(), "reachable_history": history()}, indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-current", action="store_true",
+                        help="Check the checkout only and fail on any unreviewed finding")
+    args = parser.parse_args()
+    current = checkout()
+    report = {"current": current}
+    if not args.check_current:
+        report["reachable_history"] = history()
+    print(json.dumps(report, indent=2))
+    if args.check_current and current["unreviewed"]:
+        raise SystemExit(1)
