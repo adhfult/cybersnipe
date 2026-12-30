@@ -21,6 +21,24 @@ The window uses CyberSnipe’s name and icon. On Windows it registers a dedicate
 taskbar identity before opening the first window. The bundled Python runtime
 can still appear in Task Manager.
 
+### Saving and reporting desktop problems
+
+Unsaved Setup edits survive a refresh, a theme change or a trip to another
+tab in the same session. Save each section separately. **Discard edits**
+clears all pending Setup edits after confirmation. Switching workspaces or
+closing the app prompts before discarding unsaved work. A crash or forced
+exit can still lose edits held in memory.
+
+**About & Feedback** shows the version, a fingerprint of the desktop UI
+files, and the operating system and runtime. **Diagnostics** previews the
+exact report before you save it. It contains those details, the theme and
+configuration failure and warning counts. A null count is unavailable.
+It omits logs, paths, credentials, case data and free-form feedback.
+
+**Feedback** saves only the area and your three answers. Remove private
+information from your text. Both exports are local, unencrypted JSON files.
+Choose a new filename each time. Nothing is sent automatically.
+
 ### Product workflow
 
 1. Download the beta for your platform from the table below and open it.
@@ -73,8 +91,7 @@ not make model calls, contact targets or grant approval to submit anything.
   confirmation; Stop ends the active loop and never submits reports.
 - **Findings**: review finding packets. Public submission still requires
   independent review and explicit per-report owner approval.
-- **Health**: run and export local health checks (same checks as the
-  maintenance dashboard below).
+- **Health** shows local status and offers a preview of the diagnostic export.
 - **Cases**: compare cases, review evidence and export drafts, including the
   three sample cases.
 - **Maintenance**: local maintenance status and runs. The **Maintenance page**

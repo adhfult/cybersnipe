@@ -78,6 +78,10 @@ class Cases:
         self.notice = "Export the draft for review." if accept else "Edit the observations and rerun the comparison."
         self.ui.draw()
 
+    def _file_problem(self, title, error):
+        detail = self.ui.file_error(error) if isinstance(error, OSError) else str(error)
+        messagebox.showerror(title, detail, parent=self.ui.root)
+
     def load(self):
         paths = filedialog.askopenfilenames(title="Add cases or projects to this session",
                                             filetypes=[("CyberSnipe files", "*.json")])
@@ -90,7 +94,7 @@ class Cases:
                 if len(self.book.ids) + len(entries) > MAX_CASES:
                     raise ValueError(f"Open up to {MAX_CASES} cases in a session.")
         except (OSError, ValueError) as error:
-            messagebox.showerror("No cases opened", f"{Path(path).name}\n{error}")
+            self._file_problem("No cases opened", error)
             return
         self.active = self.book.import_entries(entries)
         self.reset_filter()
@@ -110,7 +114,7 @@ class Cases:
                 text = project_text([self.book.entry(key) for key in self.book.ids])
             private_write(Path(path), text)
         except (ValueError, OSError) as error:
-            messagebox.showerror(f"Cannot save {name}", str(error))
+            self._file_problem(f"Cannot save {name}", error)
             return
         if not template:
             self.project_dirty = False
@@ -131,8 +135,8 @@ class Cases:
             return
         try:
             private_write(Path(path), self.book.report(self.active) if draft else self.book.snapshot(self.active))
-        except (OSError, ValueError):
-            messagebox.showerror("Unable to save", "Choose a new file in a writable directory.")
+        except (OSError, ValueError) as error:
+            self._file_problem("Unable to save", error)
             return
         if not draft:
             self.unsaved.discard(self.active)
@@ -149,7 +153,7 @@ class Cases:
         try:
             self.active = self.book.save(from_files(*paths))
         except (OSError, ValueError) as error:
-            messagebox.showerror("Cannot compare files", str(error))
+            self._file_problem("Cannot compare files", error)
             return
         self.unsaved.add(self.active)
         self.run()

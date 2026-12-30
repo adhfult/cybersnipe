@@ -1,5 +1,6 @@
 """Resizable dialogs for the offline case desk."""
 
+import json
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -246,6 +247,61 @@ def guide(cases):
     show(0)
 
 
+def about(ui, report, *, show_diagnostics=False):
+    sheet = Sheet(ui, "About & Feedback")
+
+    def nav(selected):
+        sheet.clear()
+        for name, callback in (("About", overview), ("Diagnostics", diagnostics), ("Feedback", form)):
+            ui.button(sheet.nav, name, callback, primary=name == selected, side="left", padx=(0, 4))
+
+    def overview():
+        nav("About")
+        brand = tk.Frame(sheet.body, bg=ui.card)
+        brand.pack(fill="x", pady=(4, 10))
+        ui.surface.brand(ui, brand)
+        sheet.text(f"Version {report['version']}   ·   Desktop build {report['desktop_build']}", accent=True)
+        sheet.text(f"{report['os']} ({report['runtime_bits']}-bit)   ·   Python {report['python']}   ·   Tk {report['tk']}")
+        sheet.text("Beta limitations", accent=True)
+        sheet.text("Setup edits stay in memory until you save them. A crash or forced exit can lose unsaved work.")
+        sheet.text("Local exports are plain text. Check each file before sharing it.")
+        sheet.text("Reporting a problem", accent=True)
+        sheet.text("Write a report in Feedback. You can also save a separate diagnostic summary. Nothing is sent automatically.")
+        sheet.action("Done", sheet.win.destroy, True)
+
+    def diagnostics():
+        nav("Diagnostics")
+        sheet.text("Diagnostic summary", title=True)
+        sheet.text("This is the entire export. It excludes paths, credentials, logs and case contents. "
+                   "A null count means no reading is available.")
+        text = json.dumps(report, indent=2)
+        sheet.text(text)
+        sheet.action("Save diagnostics", lambda: _save_report(sheet, "diagnostics", text), True)
+        sheet.action("Close", sheet.win.destroy)
+
+    def form():
+        feedback(ui, sheet)
+
+    if show_diagnostics:
+        diagnostics()
+    else:
+        overview()
+
+
+def _save_report(sheet, name, text):
+    try:
+        path = filedialog.asksaveasfilename(parent=sheet.win, title="Save a new local file",
+                                            initialfile=name + ".json", defaultextension=".json")
+        if not path:
+            return
+        private_write(Path(path), text)
+    except OSError as error:
+        messagebox.showerror("Unable to save " + name, sheet.ui.file_error(error), parent=sheet.win)
+        return
+    messagebox.showinfo("Saved locally", "Review the file before sharing. Nothing was sent.", parent=sheet.win)
+    sheet.win.destroy()
+
+
 def feedback(ui, sheet):
     sheet.clear()
     ui.label(sheet.nav, "BETA FEEDBACK", 12, ui.blue, "bold").pack(anchor="w")
@@ -259,12 +315,18 @@ def feedback(ui, sheet):
     def export():
         try:
             text = feedback_text(area.get(), *(w.get("1.0", "end-1c") for w in entries))
-            path = filedialog.asksaveasfilename(parent=sheet.win, initialfile="feedback.json", defaultextension=".json")
-            if path:
-                private_write(Path(path), text)
-                sheet.win.destroy()
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Check feedback or choose a new filename", str(error), parent=sheet.win)
+        except ValueError as error:
+            messagebox.showerror("Check feedback", str(error), parent=sheet.win)
+            return
+        _save_report(sheet, "feedback", text)
 
+    def cancel(*_):
+        if any(w.get("1.0", "end-1c").strip() for w in entries) and not messagebox.askyesno(
+                "Discard feedback?", "Close without saving your feedback?", default="no", parent=sheet.win):
+            return
+        sheet.win.destroy()
+
+    sheet.win.protocol("WM_DELETE_WINDOW", cancel)
+    sheet.win.bind("<Escape>", cancel)
     sheet.action("Save feedback", export, True)
-    sheet.action("Cancel", sheet.win.destroy)
+    sheet.action("Cancel", cancel)

@@ -10,7 +10,7 @@ FORMAT = "cybersnipe-project-1"
 MAX_CASES = 200
 MAX_BYTES = 8 * 1024 * 1024
 MAX_HISTORY = 20
-AREAS = ("Getting started", "Case editor", "Projects", "Comparisons", "Terminal", "Other")
+AREAS = ("Getting started", "Desktop", "Setup", "Health", "Case editor", "Projects", "Comparisons", "Terminal", "Other")
 STATES = ("Matched", "Needs evidence", "Needs impact", "In review", "Extra observations")
 
 

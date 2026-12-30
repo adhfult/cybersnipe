@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import tempfile
 
 
 FIELDS = ("title", "scope", "expected", "observed", "impact")
@@ -95,8 +96,23 @@ def snapshot(fields, notes=""):
 
 
 def private_write(path, text):
-    with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
-        out.write(text)
+    """Publish a complete private file without replacing an existing destination."""
+    path = Path(path)
+    if os.path.lexists(path):
+        raise FileExistsError("Choose a new file name.")
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".cybersnipe-", delete=False)
+    try:
+        with temp:
+            temp.write(text.encode("utf-8"))
+            temp.flush()
+            os.fsync(temp.fileno())
+        if os.name == "nt":
+            # Windows rename refuses an existing destination. POSIX rename replaces it.
+            os.rename(temp.name, path)
+        else:
+            os.link(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 def _unique(pairs):

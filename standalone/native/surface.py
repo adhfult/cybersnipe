@@ -210,6 +210,44 @@ class Pill(tk.Label):
         self.paint()
 
 
+class FormDraft:
+    """Keep only unsaved edits while a settings form is rebuilt in this window."""
+
+    def __init__(self):
+        self.edits = {}
+        self.bindings = {}
+
+    def attach(self, key, field, changed):
+        if isinstance(field, tk.Variable):
+            variable = field
+        else:
+            variable = tk.StringVar(master=field, value=field.get())
+            field.configure(textvariable=variable)
+        initial = variable.get()
+        if key in self.edits:
+            variable.set(self.edits[key])
+
+        def track(*_):
+            value = variable.get()
+            if value == initial:
+                self.edits.pop(key, None)
+            else:
+                self.edits[key] = value
+            changed()
+
+        self.bindings[key] = (variable, variable.trace_add("write", track))
+
+    def detach(self):
+        for variable, token in self.bindings.values():
+            variable.trace_remove("write", token)
+        self.bindings.clear()
+
+    def saved(self, section):
+        for key in self.bindings:
+            if key[0] == section:
+                self.edits.pop(key, None)
+
+
 class Scroll:
     """Accumulate wheel distance on this window only, leaving nested editors alone."""
 
@@ -367,6 +405,7 @@ def onboarding(ui):
     top = tk.Frame(ui.panel, bg=ui.page)
     top.pack(fill="x", padx=30, pady=(22, 0))
     brand(ui, top)
+    ui.button(top, "About & Feedback", ui.about)
     ui.button(top, "Setup guide", ui.guide)
     ui.button(top, "Dark mode" if ui.light else "Light mode", ui.switch)
     center = tk.Frame(ui.panel, bg=ui.page)

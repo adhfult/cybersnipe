@@ -146,11 +146,81 @@ def _version():
         return "beta"
 
 
-def _error_text(error, fallback="unexpected error", limit=300):
-    if isinstance(error, BaseException):
-        text = str(error).strip() or error.__class__.__name__
+def _build_id():
+    """Fingerprint the desktop source, independent of Git and the user's workspace."""
+    import hashlib
+    digest = hashlib.sha256()
+    try:
+        for file in ("desktop.py", "surface.py", "case_dialogs.py", "case_view.py", "casebook.py"):
+            digest.update((ROOT / file).read_bytes())
+    except OSError:
+        return "unavailable"
+    return digest.hexdigest()[:12]
+
+
+def support_report(status, light):
+    """Only fixed metadata and bounded counts may cross the diagnostic export boundary."""
+    from tkinter import TkVersion
+
+    status = status if isinstance(status, dict) else {}
+    config = status.get("config")
+    diagnostics = status.get("diagnostics")
+    fallback = diagnostics.get("configuration") if isinstance(diagnostics, dict) else None
+
+    def count(key):
+        value = config.get(key) if isinstance(config, dict) else None
+        if value is None and isinstance(fallback, dict):
+            value = fallback.get(key)
+        return value if type(value) is int and 0 <= value < 1_000_000 else None
+
+    return {
+        "format": "cybersnipe-diagnostics-1",
+        "version": _version(),
+        "desktop_build": _build_id(),
+        "os": {"win32": "Windows", "darwin": "macOS", "linux": "Linux"}.get(sys.platform, "Other"),
+        "runtime_bits": 64 if sys.maxsize > 2**32 else 32,
+        "python": ".".join(map(str, sys.version_info[:3])),
+        "tk": str(TkVersion),
+        "theme": "light" if light else "dark",
+        "configuration_failures": count("failures"),
+        "configuration_warnings": count("warnings"),
+    }
+
+
+def file_error(error):
+    """Explain recovery without exposing a path, file contents or a raw exception."""
+    import errno
+    if isinstance(error, FileExistsError):
+        return "That name is already in use. Choose a new file name to keep the original."
+    if isinstance(error, PermissionError):
+        return "Access denied. Check folder permissions or choose another location."
+    if isinstance(error, FileNotFoundError):
+        return "The file or folder is no longer available. Check its location and try again."
+    if isinstance(error, OSError):
+        if error.errno == errno.ENOSPC:
+            return "There is not enough free space. Free some space or choose another drive."
+        if error.errno == errno.EROFS:
+            return "This location is read-only. Choose a writable folder."
+    return "The file operation failed. Check the folder and available space, then try again."
+
+
+def desktop_error(root, error):
+    import sqlite3
+    if isinstance(error, sqlite3.DatabaseError):
+        detail = "The local database could not be read or updated. Keep your files and check a backup before retrying."
+    elif isinstance(error, OSError):
+        detail = file_error(error)
     else:
-        text = str(error or "").strip()
+        detail = "Check your last change before retrying. If this happens again, use About & Feedback."
+    messagebox.showerror("CyberSnipe could not finish this action", detail, parent=root)
+
+
+def _error_text(error, fallback="unexpected error", limit=300):
+    if isinstance(error, OSError):
+        return file_error(error)
+    if isinstance(error, BaseException):
+        return fallback or "Unexpected error"
+    text = str(error or "").strip()
     text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
     if not text:
         text = fallback
@@ -179,14 +249,15 @@ def measure(workspace):
 
 
 def export(path, runs):
+    from bounty_hunter.local_cases import private_write
     from workspace_care import __version__
     content = dict(product="CyberSnipe", version=__version__, mode="local session", runs=runs)
-    # Never replace a file, including a link selected in the save dialog.
-    with open(path, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-        json.dump(content, stream, indent=2)
+    private_write(path, json.dumps(content, indent=2))
 
 
 class Desktop:
+    file_error = staticmethod(file_error)
+
     def __init__(self, root, workspace, mode=None):
         _load_tk()
         from case_view import Cases
@@ -194,6 +265,7 @@ class Desktop:
         self.surface = surface
         self.motion = surface.motion_enabled()
         self.scroll = surface.Scroll(root, self.motion)
+        self._draft = surface.FormDraft()
         self.style = ttk.Style(root)
         if "clam" in self.style.theme_names():
             self.style.theme_use("clam")
@@ -299,6 +371,8 @@ class Desktop:
         if event is not None and getattr(event, "widget", None) is not self.root:
             return
         self.destroyed = True
+        self._draft.detach()
+        self._draft.edits.clear()
         if self._auto_refresh_id is not None:
             try:
                 self.root.after_cancel(self._auto_refresh_id)
@@ -307,8 +381,7 @@ class Desktop:
             self._auto_refresh_id = None
 
     def close(self):
-        if (self.cases.unsaved or self.cases.project_dirty) and not messagebox.askyesno(
-                "Discard changes?", "Closing will discard unsaved cases or comparison history. Close anyway?", default="no"):
+        if not self._can_leave_workspace():
             return
         self._on_destroy()
         if self.campaign_thread is not None and self.campaign_thread.is_alive():
@@ -379,8 +452,8 @@ class Desktop:
             return
         try:
             export(Path(dest), self.runs)
-        except OSError:
-            messagebox.showerror("Unable to export", "Choose a new file name in a writable folder.")
+        except OSError as error:
+            messagebox.showerror("Unable to export", file_error(error), parent=self.root)
             return
         self._set_note("Report saved on this computer.")
 
@@ -436,6 +509,10 @@ class Desktop:
     def quick_start(self):
         from case_dialogs import guide
         guide(self.cases)
+
+    def about(self, *, diagnostics=False):
+        from case_dialogs import about
+        about(self, support_report(self.status, self.light), show_diagnostics=diagnostics)
 
     def guide(self):
         self.surface.help_window(self, GUIDE)
@@ -514,6 +591,7 @@ class Desktop:
         top = tk.Frame(self.panel, bg=self.page)
         top.pack(fill="x", padx=22, pady=12)
         self.surface.brand(self, top)
+        self.button(top, "About & Feedback", self.about)
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
         if self.view == "home":
             self.button(top, "Licenses", self.notices)
@@ -521,8 +599,10 @@ class Desktop:
             return
         self.button(top, "Home", lambda: self.navigate("home"))
         if self.view == "cases":
-            self.button(top, "Guide", self.quick_start)
-            self.cases.draw(top)
+            actions = tk.Frame(self.panel, bg=self.page)
+            actions.pack(fill="x", padx=22, pady=(0, 8))
+            self.button(actions, "Guide", self.quick_start)
+            self.cases.draw(actions)
             return
         self.button(top, "Setup guide", self.guide)
         self.button(top, "Run check", self.refresh, True)
@@ -612,7 +692,7 @@ class Desktop:
         except Exception as error:
             status = {"workspace": str(self.workspace), "ready": False,
                       "error": "workspace status unavailable: " + _error_text(error, "unknown error")}
-        if not isinstance(status, dict):
+        if not isinstance(status, dict) or not status:
             status = {"workspace": str(self.workspace), "ready": False,
                       "error": "workspace status unavailable: no status returned"}
         else:
@@ -742,6 +822,7 @@ class Desktop:
         self.entering_page = page != self._drawn_page
         self._scroll_offset = canvas.canvasy(0) if canvas and not self.entering_page else 0
         self._drawn_page = page
+        self._draft.detach()
         for child in self.panel.winfo_children():
             child.destroy()
         self.note = None
@@ -768,6 +849,9 @@ class Desktop:
         for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
                            ("health", "Health"), ("cases", "Cases")):
             self._nav_item(nav, key, title)
+        self.button(nav, "About & Feedback", self.about)
+        if self._draft.edits and self.page_name != "setup":
+            self.label(nav, "Unsaved Setup edits", 13, self.amber).pack(side="right", padx=8)
         if self.page_name == "cases":
             self.cases.visible = True
             actions = tk.Frame(self.panel, bg=self.page)
@@ -844,6 +928,10 @@ class Desktop:
                                  parent=self.root)
             return
         if target != self.workspace:
+            if not self._can_leave_workspace():
+                return
+            self._draft.detach()
+            self._draft.edits.clear()
             try:
                 book = self.cases.__dict__.get("book")
                 if book is not None:
@@ -1387,7 +1475,7 @@ class Desktop:
         # 1. Workspace
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
-        self.surface.heading(self, card, "Workspace", "folder")
+        workspace_header = self.surface.heading(self, card, "Workspace", "folder")
         self.label(card, str(self.workspace), 14, self.fg, wraplength=840, justify="left").pack(anchor="w", pady=(0, 10))
         row = tk.Frame(card, bg=self.card)
         row.pack(fill="x")
@@ -1400,12 +1488,16 @@ class Desktop:
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
         header = self.surface.heading(self, card, "Providers & API keys", "key")
-        self.button(header, "Add provider", self._add_provider_dialog)
+        self.button(header, "Add provider", self._add_provider_dialog, enabled=not editor.get("error"))
         self.label(card, "Keys stay in this workspace’s private .env file (mode 0600). "
                    "They never appear in YAML or on screen again.", 13, self.muted,
                    justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_provider_widgets = {}
-        if not providers:
+        if editor.get("error"):
+            providers, roles = [], {}
+            self.label(card, "Settings could not be read. Check file permissions and format before editing.",
+                       13, self.amber).pack(anchor="w")
+        elif not providers:
             self.label(card, "No providers configured.",
                        13, self.muted).pack(anchor="w")
         for provider in providers:
@@ -1431,12 +1523,12 @@ class Desktop:
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(6, 0))
             local_var = tk.BooleanVar(value=bool(provider.get("local")))
-            env_var = tk.StringVar(value=str(provider.get("api_key_env") or ""))
             base_entry = self._entry(grid, provider.get("base_url") or "", width=24)
             type_entry = self._entry(grid, provider.get("type") or "", width=11)
             family_entry = self._entry(grid, provider.get("family") or "", width=11)
-            env_entry = ttk.Combobox(grid, textvariable=env_var, values=env_suggestions,
+            env_entry = ttk.Combobox(grid, values=env_suggestions,
                                      state="normal", width=16, font=(self.family, -12))
+            env_entry.set(str(provider.get("api_key_env") or ""))
             key_entry = self._entry(grid, "", width=16, show="*")
             self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
             self._field_label(grid, "Type").grid(row=0, column=1, sticky="w", padx=(0, 8))
@@ -1468,7 +1560,8 @@ class Desktop:
         ordered = [name for name in standard_roles if name in roles]
         ordered += [name for name in roles if name not in ordered]
         if not ordered:
-            self.label(card, "No roles configured.", 13, self.muted).pack(anchor="w")
+            caption = "Role settings unavailable." if editor.get("error") else "No roles configured."
+            self.label(card, caption, 13, self.muted).pack(anchor="w")
         for role_name in ordered:
             role = roles.get(role_name) if isinstance(roles.get(role_name), dict) else {}
             box = tk.Frame(card, bg=self.chip, padx=10, pady=8)
@@ -1505,21 +1598,20 @@ class Desktop:
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
         self.surface.heading(self, card, "Rules & platforms", "shield")
-        pipeline_doc = {}
-        platforms_doc = {}
-        if workspace_ui is not None:
-            try:
-                pipeline_doc = workspace_ui.read_pipeline(self.workspace)
-            except Exception:
-                pipeline_doc = {}
-            try:
-                platforms_doc = workspace_ui.read_platforms(self.workspace)
-            except Exception:
-                platforms_doc = {}
-        if not isinstance(pipeline_doc, dict):
-            pipeline_doc = {}
-        if not isinstance(platforms_doc, dict):
-            platforms_doc = {}
+        try:
+            pipeline_doc = workspace_ui.read_pipeline(self.workspace)
+            platforms_doc = workspace_ui.read_platforms(self.workspace)
+            if not isinstance(pipeline_doc, dict) or not isinstance(platforms_doc, dict):
+                raise ValueError("Invalid settings format")
+        except Exception:
+            self.label(card, "Some settings could not be read. Saving this section is disabled to protect "
+                       "your files. Check permissions or restore a known-good copy, then refresh.",
+                       14, self.amber, wraplength=800, justify="left").pack(anchor="w")
+            self._setup_rule_widgets = {}
+            self._setup_lane_vars = {}
+            self._setup_platform_vars = {}
+            self._watch_setup(workspace_header)
+            return
         pipe = pipeline_doc.get("pipeline") if isinstance(pipeline_doc.get("pipeline"), dict) else {}
         discovery = pipeline_doc.get("discovery") if isinstance(pipeline_doc.get("discovery"), dict) else {}
         concurrency = pipeline_doc.get("concurrency") if isinstance(pipeline_doc.get("concurrency"), dict) else {}
@@ -1613,6 +1705,48 @@ class Desktop:
             self.label(card, "All referenced environment variable names are set or not required.",
                        12, self.muted).pack(anchor="w", pady=(8, 0))
 
+        self._watch_setup(workspace_header)
+
+    def _watch_setup(self, header):
+        draft = self._draft
+        indicator = self.label(header, "Unsaved changes", 13, self.amber, "bold")
+        reset = self.button(header, "Discard edits", self._discard_setup, side=None)
+
+        def update():
+            if draft.edits:
+                if not reset.winfo_manager():
+                    reset.pack(side="right")
+                    indicator.pack(side="right", padx=12)
+            else:
+                reset.pack_forget()
+                indicator.pack_forget()
+
+        for section, groups in (("providers", self._setup_provider_widgets),
+                                ("roles", self._setup_role_widgets),
+                                ("rules", {"fields": self._setup_rule_widgets,
+                                           "lanes": self._setup_lane_vars, "platforms": self._setup_platform_vars})):
+            for name, fields in groups.items():
+                for field, widget in fields.items():
+                    draft.attach((section, name, field), widget, update)
+        update()
+
+    def _discard_setup(self):
+        if self._draft.edits and messagebox.askyesno(
+                "Discard Setup edits?", "Discard unsaved changes in all Setup sections?",
+                default="no", parent=self.root):
+            self._draft.edits.clear()
+            self.draw()
+
+    def _can_leave_workspace(self):
+        pending = []
+        if self._draft.edits:
+            pending.append("Setup edits")
+        if self.cases.unsaved or self.cases.project_dirty:
+            pending.append("cases or comparison history")
+        return not pending or messagebox.askyesno(
+            "Discard changes?", "You have unsaved " + " and ".join(pending) +
+            ". Discard these changes and continue?", default="no", parent=self.root)
+
     def _save_providers(self):
         try:
             import workspace_ui
@@ -1667,6 +1801,7 @@ class Desktop:
                                  _error_text(error, "Unable to save providers."),
                                  parent=self.root)
             return
+        self._draft.saved("providers")
         self._set_note("Provider settings saved. API keys are stored only in the private workspace .env.")
         self._fetch_status()
         self.draw()
@@ -1712,6 +1847,7 @@ class Desktop:
                                  _error_text(error, "Unable to save roles."),
                                  parent=self.root)
             return
+        self._draft.saved("roles")
         self._set_note("Role assignments saved.")
         self._fetch_status()
         self.draw()
@@ -1978,6 +2114,7 @@ class Desktop:
                                  _error_text(error, "Unable to save rules."),
                                  parent=self.root)
             return
+        self._draft.saved("rules")
         self._set_note("Rules saved. Safe defaults stay off unless you explicitly enable them.")
         self._fetch_status()
         self.draw()
@@ -2004,7 +2141,9 @@ class Desktop:
         if healthy is None and report is not None:
             healthy = report.get("healthy")
         if healthy is None:
-            healthy = not bool(failures) and status.get("ready") is not False
+            healthy = bool(status) and not failures and status.get("ready") is not False
+        if status.get("error"):
+            healthy = False
         controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
         providers = status.get("providers") if isinstance(status.get("providers"), list) else []
         if any(isinstance(p, dict) and "referenced" in p for p in providers):
@@ -2051,7 +2190,7 @@ class Desktop:
         row = tk.Frame(actions, bg=self.card)
         row.pack(fill="x")
         self.button(row, "Maintenance page", self.browser, True, side="left", padx=(0, 8))
-        self.button(row, "Export session JSON", self.save, side="left", padx=(0, 8))
+        self.button(row, "View diagnostics", lambda: self.about(diagnostics=True), side="left", padx=(0, 8))
         self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
         diag_card = self._card(panels)
         diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
@@ -2075,8 +2214,9 @@ class Desktop:
                     diagnostics_rows = editor["diagnostics"]
             except Exception:
                 diagnostics_rows = []
-        if not diagnostics_rows:
-            self.label(diag_card, "No diagnostics reported.", 14, self.muted).pack(anchor="w")
+        if not diagnostics_rows and not status.get("error"):
+            caption = "No diagnostic details available." if failures or warnings else "No diagnostics reported."
+            self.label(diag_card, caption, 14, self.muted).pack(anchor="w")
         for item in diagnostics_rows:
             if not isinstance(item, dict):
                 continue
@@ -2089,7 +2229,7 @@ class Desktop:
             self.label(diag_card, "Missing environment variable names: " + ", ".join(str(x) for x in missing_env),
                        12, self.amber, justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
         if status.get("error"):
-            self.label(diag_card, "Status: " + str(status.get("error")), 12, self.amber,
+            self.label(diag_card, "Status unavailable. Check workspace access and refresh.", 13, self.amber,
                        justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
 
 
@@ -2125,6 +2265,8 @@ def main():
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk(baseName="cybersnipe", className="CyberSnipe")
+    if args != ["--self-test"]:
+        root.report_callback_exception = lambda _kind, error, _trace: desktop_error(root, error)
     if args == ["--self-test"]:
         workspace = ROOT / "demo"
         workspace.mkdir(mode=0o700, exist_ok=True)

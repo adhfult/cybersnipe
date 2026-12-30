@@ -227,6 +227,7 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
             if written <= 0:
                 raise OSError("short write")
             view = view[written:]
+        os.fsync(fd)
         os.close(fd)
         fd = None
         # Re-check the destination immediately before replacing it.
