@@ -74,7 +74,7 @@ def readiness(status) -> dict:
                 if env_name not in missing_keys:
                     missing_keys.append(env_name)
         if missing_keys:
-            blockers.append("Configure API keys in Setup for: " + ", ".join(missing_keys) + ".")
+            blockers.append("Assigned cloud roles require credentials for " + ", ".join(missing_keys) + ".")
     roles = _mapping(status.get("roles"))
     has_roles = any(
         (isinstance(role, dict) and (role.get("provider") or role.get("model") or role.get("candidates")))
@@ -83,10 +83,8 @@ def readiness(status) -> dict:
     )
     if not has_roles:
         blockers.append("Assign model roles in Setup.")
-    missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
-    missing_names = sorted({_text(name, 80) for name in missing_env if _text(name, 80)})
-    if missing_names:
-        notes.append("Missing environment values: " + ", ".join(missing_names) + ".")
+    if isinstance(status.get("missing_env"), list) and status["missing_env"]:
+        notes.append("Some integration settings are unset. Health lists the variable names.")
     error = status.get("error")
     if error:
         notes.append("Status: " + _text(error, 200))

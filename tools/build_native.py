@@ -224,6 +224,10 @@ def app_files(files):
 
 def build_target(folder, target, files, runtime, notices, app, logo, version, output, go_root):
     system, arch, suffix = TARGETS[target]
+    if system == "windows":
+        winres = shutil.which("go-winres")
+        if not winres:
+            raise RuntimeError("Windows builds require go-winres for the CyberSnipe icon and product metadata.")
     folder.mkdir()
     if system == "linux":
         app = {**app, **linux_fonts(files["src/bounty_hunter/geist.woff2"])}
@@ -240,13 +244,9 @@ def build_target(folder, target, files, runtime, notices, app, logo, version, ou
     env["PATH"] = str(go_root / "bin") + os.pathsep + env.get("PATH", "")
     if system == "windows":
         logo.save(folder / "app.png")
-        winres = shutil.which("go-winres")
-        if winres:
-            subprocess.run([winres, "simply", "--arch", arch, "--manifest", "gui", "--icon", "app.png",
-                            "--product-name", "CyberSnipe", "--file-description", "CyberSnipe beta",
-                            "--product-version", version, "--file-version", version], cwd=folder, check=True)
-        else:
-            print(f"warning: go-winres not found; building {target} without Windows resources", flush=True)
+        subprocess.run([winres, "simply", "--arch", arch, "--manifest", "gui", "--icon", "app.png",
+                        "--product-name", "CyberSnipe", "--file-description", "CyberSnipe beta",
+                        "--product-version", version, "--file-version", version], cwd=folder, check=True)
         flags += " -H=windowsgui"
     binary = folder / "CyberSnipe"
     subprocess.run([str(go_bin), "build", "-trimpath", "-buildvcs=false", "-ldflags", flags,

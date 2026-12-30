@@ -12,6 +12,23 @@ ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
 
 
+PLATFORM_HELP = {
+    "HackerOne": "https://docs.hackerone.com/",
+    "Bugcrowd": "https://docs.bugcrowd.com/",
+    "Intigriti": "https://kb.intigriti.com/",
+    "YesWeHack": "https://helpcenter.yeswehack.io/",
+}
+
+
+def model_label(provider, model):
+    """Format a display name without altering the stored model identifier."""
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if not provider or not model or model.casefold().startswith(provider.casefold() + "/"):
+        return model
+    return f"{provider}/{model}"
+
+
 GUIDE = (
     ("Basics", "Your workspace", (
         ("Choose a private folder", "Keep your workspace on this computer, away from shared or synced folders."),
@@ -311,8 +328,8 @@ class Desktop:
             self.logo = self.icon
         self.scene = self._image("scene.png")
         try:
-            root.iconphoto(True, self.icon)
-        except Exception:
+            surface.window_icon(root, self.icon)
+        except tk.TclError:
             pass
         self.panel = tk.Frame(root)
         self.panel.pack(fill="both", expand=True)
@@ -321,6 +338,8 @@ class Desktop:
         self.cases = Cases(self)
         self.page_name = "autonomy"
         self._drawn_page = None
+        self._header = self._header_key = None
+        self._theme_light = None
         self._scroll_offset = 0
         self.status = {}
         self.selected_finding = None
@@ -346,7 +365,8 @@ class Desktop:
         if self.mode == "live":
             self.cases.visible = False
         root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<Destroy>", self._on_destroy, add="+")
+        # A toplevel binding also receives every child destruction during navigation.
+        self.panel.bind("<Destroy>", lambda _: self._on_destroy(), add="+")
         if self.mode == "demo":
             self.draw()
         else:
@@ -400,7 +420,9 @@ class Desktop:
             pass
 
     def _apply_theme(self):
-        self.surface.theme(self)
+        if self._theme_light != self.light:
+            self.surface.theme(self)
+            self._theme_light = self.light
 
     def card_frame(self, parent, **kw):
         return self.surface.card(parent, self.card, **kw)
@@ -802,15 +824,11 @@ class Desktop:
             return
         try:
             self._sync_threads()
+            if self.page_name in ("setup", "cases") or self._modal_open():
+                return
             self._fetch_status()
-            signature = self._status_signature()
-            if self.page_name in ("autonomy", "findings", "health") and not self._modal_open():
-                if signature != self._last_status_sig:
-                    self.draw()
-            elif self.page_name == "setup":
-                pass
-            elif self.page_name == "cases":
-                pass
+            if self._status_signature() != self._last_status_sig:
+                self.draw()
         except Exception:
             pass
         finally:
@@ -819,12 +837,17 @@ class Desktop:
     def _draw_live(self):
         canvas = self.scroll.canvas
         page = self.page_name if self._initialized() else "welcome"
-        self.entering_page = page != self._drawn_page
+        previous_page = self._drawn_page
+        self.entering_page = page != previous_page
         self._scroll_offset = canvas.canvasy(0) if canvas and not self.entering_page else 0
         self._drawn_page = page
         self._draft.detach()
+        header_key = (self.workspace, self.light, bool(self._draft.edits) and page != "setup")
+        if header_key != self._header_key or page == "welcome":
+            self._header = None
         for child in self.panel.winfo_children():
-            child.destroy()
+            if child is not self._header:
+                child.destroy()
         self.note = None
         self._apply_theme()
         self.panel.configure(bg=self.page)
@@ -835,23 +858,12 @@ class Desktop:
             except Exception:
                 pass
             return
-        top = tk.Frame(self.panel, bg=self.page)
-        top.pack(fill="x", padx=22, pady=(12, 4))
-        self.surface.brand(self, top)
-        self.button(top, "Setup guide", self.guide)
-        self.button(top, "Refresh", self.refresh)
-        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
-        name = self.workspace.name or str(self.workspace)
-        self.label(top, "  /   " + (name if len(name) <= 26 else name[:24] + "…"), 13,
-                   self.muted).pack(side="left", padx=10)
-        nav = tk.Frame(self.panel, bg=self.page)
-        nav.pack(fill="x", padx=22, pady=(6, 12))
-        for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
-                           ("health", "Health"), ("cases", "Cases")):
-            self._nav_item(nav, key, title)
-        self.button(nav, "About & Feedback", self.about)
-        if self._draft.edits and self.page_name != "setup":
-            self.label(nav, "Unsaved Setup edits", 13, self.amber).pack(side="right", padx=8)
+        if self._header is None:
+            self._header = self._live_header()
+            self._header_key = header_key
+        elif self.entering_page:
+            self._tabs[previous_page].select(self, False)
+            self._tabs[page].select(self, True)
         if self.page_name == "cases":
             self.cases.visible = True
             actions = tk.Frame(self.panel, bg=self.page)
@@ -874,6 +886,29 @@ class Desktop:
             self._last_status_sig = self._status_signature()
         except Exception:
             self._last_status_sig = None
+
+    def _live_header(self):
+        header = tk.Frame(self.panel, bg=self.page)
+        header.pack(fill="x")
+        top = tk.Frame(header, bg=self.page)
+        top.pack(fill="x", padx=22, pady=(12, 4))
+        self.surface.brand(self, top)
+        self.button(top, "Setup guide", self.guide)
+        self.button(top, "Refresh", self.refresh)
+        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+        name = self.workspace.name or str(self.workspace)
+        self.label(top, "  /   " + (name if len(name) <= 26 else name[:24] + "…"), 13,
+                   self.muted).pack(side="left", padx=10)
+        nav = tk.Frame(header, bg=self.page)
+        nav.pack(fill="x", padx=22, pady=(6, 12))
+        self._tabs = {}
+        for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
+                           ("health", "Health"), ("cases", "Cases")):
+            self._tabs[key] = self._nav_item(nav, key, title)
+        self.button(nav, "About & Feedback", self.about)
+        if self._draft.edits and self.page_name != "setup":
+            self.label(nav, "Unsaved Setup edits", 13, self.amber).pack(side="right", padx=8)
+        return header
 
     def _nav_item(self, parent, key, title):
         item = self.surface.Pill(self, parent, title, lambda: self._show_page(key),
@@ -1172,10 +1207,12 @@ class Desktop:
             self.label(message, "Providers, roles and configuration checks passed. Safe defaults remain off until you press Start.",
                        12, self.muted).pack(anchor="w", pady=(3, 0))
         else:
-            self.label(message, "Setup required before starting", 16, self.amber, "bold").pack(anchor="w")
+            self.label(message, "Campaign requirements", 16, self.amber, "bold").pack(anchor="w")
             for line in readiness.get("blockers", []):
                 self.label(message, "• " + line, 13, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
             self.button(banner, "Open Setup", lambda: self._show_page("setup"), True)
+            self.label(message, "You can use Cases offline without any API keys.", 12,
+                       self.muted).pack(anchor="w", pady=(5, 0))
         for line in readiness.get("notes", []):
             self.label(message, line, 11, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
 
@@ -1489,8 +1526,8 @@ class Desktop:
         card.pack(fill="x", pady=(0, 14))
         header = self.surface.heading(self, card, "Providers & API keys", "key")
         self.button(header, "Add provider", self._add_provider_dialog, enabled=not editor.get("error"))
-        self.label(card, "Keys stay in this workspace’s private .env file (mode 0600). "
-                   "They never appear in YAML or on screen again.", 13, self.muted,
+        self.label(card, "Offline work needs no keys. Cloud providers may require a key for assigned roles. "
+                   "Saved keys stay in the workspace’s private .env file.", 13, self.muted,
                    justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_provider_widgets = {}
         if editor.get("error"):
@@ -1518,7 +1555,7 @@ class Desktop:
             elif "referenced" in provider and not provider.get("referenced"):
                 status_text, status_color = "Optional · unused by roles", self.muted
             else:
-                status_text, status_color = "Missing key", self.amber
+                status_text, status_color = "Key needed for assigned roles", self.amber
             self.label(top, status_text, 11, status_color, "bold").pack(side="right")
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(6, 0))
@@ -1557,6 +1594,7 @@ class Desktop:
             self.label(card, "Existing second-opinion models are kept unless you replace them here.",
                        13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
+        self._model_labels = {}
         ordered = [name for name in standard_roles if name in roles]
         ordered += [name for name in roles if name not in ordered]
         if not ordered:
@@ -1569,13 +1607,16 @@ class Desktop:
             row = tk.Frame(box, bg=self.chip)
             row.pack(fill="x")
             self.label(row, role_name, 13, weight="bold").pack(side="left")
+            self._model_labels[role_name] = self.label(row, "", 12, self.blue, wraplength=510, justify="right")
+            self._model_labels[role_name].pack(side="right")
             if role_name == "second_opinion":
                 candidates = role.get("candidates") if isinstance(role.get("candidates"), list) else []
                 summary = ", ".join(
-                    f"{c.get('provider', '?')}/{c.get('model', '?')}" for c in candidates if isinstance(c, dict)
+                    model_label(c.get("provider"), c.get("model")) for c in candidates if isinstance(c, dict)
                 )
                 if summary:
-                    self.label(box, "Candidates: " + summary, 11, self.muted).pack(anchor="w", pady=(2, 0))
+                    self.label(box, "Candidates: " + summary, 11, self.muted,
+                               wraplength=740, justify="left").pack(anchor="w", pady=(2, 0))
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(4, 0))
             current_provider = str(role.get("provider") or "")
@@ -1656,6 +1697,14 @@ class Desktop:
             self._setup_lane_vars[lane_name] = lane_var
             self._checkbox(lane_wrap, lane_name, lane_var, wraplength=220).pack(side="left", padx=(0, 10))
         self.label(card, "Platforms", 12, self.muted, "bold").pack(anchor="w", pady=(8, 2))
+        self.label(card, "Platform credentials are separate from model keys. For account help, "
+                   "open a platform’s support site in your browser.", 12, self.muted,
+                   wraplength=760, justify="left").pack(anchor="w")
+        help_row = tk.Frame(card, bg=self.card)
+        help_row.pack(fill="x", pady=(4, 6))
+        for name in PLATFORM_HELP:
+            self.button(help_row, name, lambda name=name: self._platform_help(name),
+                        side="left", padx=(0, 6))
         platform_wrap = tk.Frame(card, bg=self.card)
         platform_wrap.pack(fill="x")
         self._setup_platform_vars = {}
@@ -1699,7 +1748,7 @@ class Desktop:
             self.label(card, message, 12, color, justify="left", wraplength=900).pack(anchor="w", pady=1)
         missing_env = editor.get("missing_env") if isinstance(editor.get("missing_env"), list) else []
         if missing_env:
-            self.label(card, "Missing environment variable names (values are never shown): " + ", ".join(str(x) for x in missing_env),
+            self.label(card, "Unset variables for integrations · " + ", ".join(str(x) for x in missing_env),
                        12, self.amber, justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
         else:
             self.label(card, "All referenced environment variable names are set or not required.",
@@ -1707,12 +1756,29 @@ class Desktop:
 
         self._watch_setup(workspace_header)
 
+    def _platform_help(self, name):
+        import webbrowser
+        url = PLATFORM_HELP[name]
+        try:
+            if webbrowser.open_new_tab(url):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        messagebox.showinfo(name + " support", "Open this address in your browser.\n\n" + url, parent=self.root)
+
     def _watch_setup(self, header):
         draft = self._draft
         indicator = self.label(header, "Unsaved changes", 13, self.amber, "bold")
         reset = self.button(header, "Discard edits", self._discard_setup, side=None)
 
-        def update():
+        def preview(name):
+            provider, model = (draft.bindings[("roles", name, field)][0].get()
+                               for field in ("provider", "model"))
+            self._model_labels[name].configure(text=model_label(provider, model))
+
+        def update(role=None):
+            if role is not None:
+                preview(role)
             if draft.edits:
                 if not reset.winfo_manager():
                     reset.pack(side="right")
@@ -1726,8 +1792,11 @@ class Desktop:
                                 ("rules", {"fields": self._setup_rule_widgets,
                                            "lanes": self._setup_lane_vars, "platforms": self._setup_platform_vars})):
             for name, fields in groups.items():
+                changed = (lambda role=name: update(role)) if section == "roles" else update
                 for field, widget in fields.items():
-                    draft.attach((section, name, field), widget, update)
+                    draft.attach((section, name, field), widget, changed)
+                if section == "roles":
+                    preview(name)
         update()
 
     def _discard_setup(self):
@@ -2226,7 +2295,7 @@ class Desktop:
             self.label(diag_card, message, 12, color, justify="left", wraplength=385).pack(anchor="w", pady=1)
         missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
         if missing_env:
-            self.label(diag_card, "Missing environment variable names: " + ", ".join(str(x) for x in missing_env),
+            self.label(diag_card, "Unset variables for integrations · " + ", ".join(str(x) for x in missing_env),
                        12, self.amber, justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
         if status.get("error"):
             self.label(diag_card, "Status unavailable. Check workspace access and refresh.", 13, self.amber,
