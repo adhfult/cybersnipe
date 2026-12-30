@@ -21,6 +21,11 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
+> [!NOTE]
+> **CyberSnipe is in beta.** The source code is public. The desktop testing group
+> is invite-only. Features and file formats may change, so use sample data
+> and back up existing workspaces before upgrading.
+
 <p align="center">
   <img src=".github/assets/welcome.png" width="900" alt="CyberSnipe welcome screen with a private workspace folder selector and Create workspace button">
 </p>
@@ -135,7 +140,8 @@ and select the expected file first. Review the difference before drafting a note
 | Verify a build | [Release checks](docs/RELEASE.md) · [Changelog](CHANGELOG.md) |
 | Work on the project | [Contributing](CONTRIBUTING.md) · [Offline development](docs/OFFLINE.md) |
 
-Found a usability problem? [Open an issue](https://github.com/adhfult/cybersnipe/issues/new/choose)
+Invited testers can use the private feedback tracker shared with their invitation.
+For public feedback, [open an issue](https://github.com/adhfult/cybersnipe/issues/new/choose)
 with a fictional example. For a suspected vulnerability or a leak, follow the
 [security policy](SECURITY.md) before sharing details.
 
