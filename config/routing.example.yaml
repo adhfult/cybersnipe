@@ -1,23 +1,21 @@
-# Model routing configuration (provider-agnostic: local llama.cpp or cloud APIs).
+# Model routing configuration (provider-agnostic cloud APIs by default).
 # Copy to workspace config/routing.yaml (bounty-hunter setup does this).
 # `providers` defines endpoints and `roles` maps each pipeline role to a provider/model.
-# `api_key_env` names an environment variable (for example DEEPSEEK_API_KEY or
-# ANTHROPIC_API_KEY); the key itself is read from the environment and never stored in YAML.
-# Local llama.cpp uses an empty api_key_env and needs no key.
+# Cloud providers are configured via API keys; no local server or local model is
+# required. `api_key_env` names an environment variable (for example
+# DEEPSEEK_API_KEY or ANTHROPIC_API_KEY); the key itself is read from the
+# environment and never stored in YAML.
+# A local llama.cpp server is optional and only needed if you choose to run one;
+# it uses an empty api_key_env and needs no key.
+# Additional options include OpenAI (OPENAI_API_KEY), OpenCode and OpenCode Go
+# (OPENCODE_API_KEY), RouterPlus (ROUTERPLUS_API_KEY), and any custom
+# OpenAI-compatible endpoint (OPENAI_COMPAT_API_KEY). Commented examples are
+# included below; the desktop Setup page has presets for these providers.
 # `second_opinion` requires at least two distinct non-reviewer model families.
 # Per-role `prompt_files`/`prompt_append` and job overlays compose prompts; preview
 # them with `bounty-hunter prompt show`. Cost caps and circuit breakers are set below.
 
 providers:
-  local_llama_server:
-    type: openai_compat
-    base_url: http://127.0.0.1:8080/v1
-    health_url: http://127.0.0.1:8080/health
-    api_key_env: ""
-    family: llama_cpp
-    local: true
-    timeout_seconds: 120
-
   openrouter:
     type: openai_compat
     base_url: https://openrouter.ai/api/v1
@@ -50,18 +48,78 @@ providers:
     local: false
     timeout_seconds: 120
 
+  # Optional local llama.cpp (not required; use only if you run a local server):
+  # local_llama_server:
+  #   type: openai_compat
+  #   base_url: http://127.0.0.1:8080/v1
+  #   health_url: http://127.0.0.1:8080/health
+  #   api_key_env: ""
+  #   family: llama_cpp
+  #   local: true
+  #   timeout_seconds: 120
+  #
+  # Optional cloud and custom providers (commented out by default so the active
+  # provider set and readiness checks are unchanged). The desktop Setup page
+  # offers presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and custom
+  # OpenAI-compatible endpoints; uncomment and assign roles to use them.
+  #
+  # OpenAI:
+  # openai:
+  #   type: openai_compat
+  #   base_url: https://api.openai.com/v1
+  #   api_key_env: OPENAI_API_KEY
+  #   family: openai
+  #   local: false
+  #   timeout_seconds: 120
+  #
+  # OpenCode:
+  # opencode:
+  #   type: openai_compat
+  #   base_url: https://opencode.ai/zen/v1
+  #   api_key_env: OPENCODE_API_KEY
+  #   family: opencode
+  #   local: false
+  #   timeout_seconds: 120
+  #
+  # OpenCode Go (the provider adds the x-opencode-session header automatically):
+  # opencode_go:
+  #   type: openai_compat
+  #   base_url: https://opencode.ai/zen/go/v1
+  #   api_key_env: OPENCODE_API_KEY
+  #   family: opencode
+  #   local: false
+  #   timeout_seconds: 120
+  #
+  # RouterPlus:
+  # routerplus:
+  #   type: openai_compat
+  #   base_url: https://api.routerplus.com/v1
+  #   api_key_env: ROUTERPLUS_API_KEY
+  #   family: routerplus
+  #   local: false
+  #   timeout_seconds: 120
+  #
+  # Custom OpenAI-compatible endpoint (replace base_url with your endpoint):
+  # custom_openai_compat:
+  #   type: openai_compat
+  #   base_url: https://your-endpoint.example.com/v1
+  #   api_key_env: OPENAI_COMPAT_API_KEY
+  #   family: custom
+  #   local: false
+  #   timeout_seconds: 120
+
 roles:
   scout:
-    provider: local_llama_server
-    model: default
+    provider: openrouter
+    model: qwen/qwen3-coder
     temperature: 0.1
   browser_worker:
-    provider: local_llama_server
-    model: default
+    provider: openrouter
+    model: qwen/qwen3-coder
     temperature: 0.1
   lead_analyst:
-    provider: local_llama_server
-    model: default
+    provider: openrouter
+    model: qwen/qwen3-coder
     escalate_to: planner
     temperature: 0.1
     # Optional extra prompt overlays (relative to config/prompts/ or $BOUNTY_WORKSPACE/prompts/):
@@ -73,8 +131,8 @@ roles:
     model: deepseek-reasoner
     temperature: 0.2
   researcher:
-    provider: local_llama_server
-    model: default
+    provider: openrouter
+    model: qwen/qwen3-coder
     escalate_to: researcher_escalate
     temperature: 0.1
   researcher_escalate:

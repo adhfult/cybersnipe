@@ -78,14 +78,24 @@ class PreDeployHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             cfg = load_workspace_config(ws, allow_example_fallback=True)
-            self.assertIn("local_llama_server", cfg.routing.get("providers", {}))
+            example_providers = cfg.routing.get("providers", {})
+            self.assertNotIn("local_llama_server", example_providers)
+            for name in ("deepseek", "openrouter", "anthropic", "gemini"):
+                self.assertIn(name, example_providers)
             self.assertEqual(cfg.routing["roles"]["lead_analyst"]["escalate_to"], "planner")
             self.assertEqual(cfg.max_concurrent_workers, 4)
 
             # Verify stdlib YAML fallback parses our example routing YAML cleanly
             repo_routing = Path(__file__).resolve().parents[1] / "config" / "routing.example.yaml"
-            parsed = _stdlib_yaml_load(repo_routing.read_text(encoding="utf-8"))
+            routing_text = repo_routing.read_text(encoding="utf-8")
+            parsed = _stdlib_yaml_load(routing_text)
+            self.assertNotIn("local_llama_server", parsed["providers"])
             self.assertIn("deepseek", parsed["providers"])
+            self.assertIn("openrouter", parsed["providers"])
+            # The local server remains available only as a commented optional example.
+            local_lines = [line for line in routing_text.splitlines() if "local_llama_server" in line]
+            self.assertTrue(local_lines)
+            self.assertTrue(all(line.lstrip().startswith("#") for line in local_lines), local_lines)
             self.assertEqual(parsed["roles"]["lead_analyst"]["escalate_to"], "planner")
             self.assertEqual(len(parsed["roles"]["second_opinion"]["candidates"]), 2)
 

@@ -38,7 +38,7 @@
 
 ### 4. Multi-Platform Adapters, LLM Router, Discovery & Browser
 - `platforms/`: `PlatformAdapter` ABC, 8 concrete adapters (`hackerone`, `bugcrowd`, `intigriti`, `yeswehack`, `huntr`, `immunefi`, `hackenproof`, `direct_vendor`), community mirror parsers + Day-0 `compute_scope_diffs`, async `DuplicateSearchService` (platform + GHSA + GitHub + OSV.dev), and `ProgramRegistry`.
-- `llm/`: `LLMRouter` (`llama.cpp` `llama-server` first-class, generic OpenAI-compat, Anthropic, Gemini, optional LiteLLM), `CostTracker`, per-`(provider, model)` `CircuitBreaker`, `exclude_families`, and fail-closed `parallel_second_opinion`.
+- `llm/`: `LLMRouter` (generic OpenAI-compat, Anthropic, Gemini, optional LiteLLM, and optional local `llama.cpp` `llama-server`), `CostTracker`, per-`(provider, model)` `CircuitBreaker`, `exclude_families`, and fail-closed `parallel_second_opinion`. No local server or local AI/model is required; the default example routing uses cloud providers, `local_llama_server` is used only if configured and run, and unused or optional providers do not block readiness.
 - `intel/`, `tools/sdk/`, `discovery/`: Passive intel feeds, optional typed CLI SDKs (`AstGrepSDK` explicitly checking `ast-grep --version` and rejecting `/usr/bin/sg` `newgrp`, `FoundrySDK` local-fork-only, proxy-gated active SDKs with `NucleiSDK` safe allowlist), Day-0 sniper, diff-enriched fix-bypass miner, AST/secret sweeper, JS/Wayback miner, exposure scanner, and `LeadQueue`.
 - `browser/`: Pure-stdlib RFC 6455 AF_UNIX/TCP `CDPClient`, `CDPScopeInterceptor` (`Fetch.requestPaused`), `LightpandaEngine` (`1.0.3` primary), `LightHttpEngine`, RAM-capped `ChromiumEngine`, and `BrowserWorker` / `LightpandaPageObserver`.
 - `roles/` & `cli.py`: All 9 pipeline roles (`ScoutRole` -> `SubmitterRole`) + `PipelineRunner` + `bounty-hunter` CLI (`doctor`, `sync`, `diff`, `tick`, `run`, `status`, `board`, `approve`, `verify`).
@@ -50,7 +50,7 @@
 Run these offline checks before enabling live dispatch (`state/scout_dispatch.enabled`) or starting systemd timers:
 1. Confirm `bwrap --ro-bind / / --unshare-net true` exits `0`.
 2. Run `PYTHONPATH=src python3 -m bounty_hunter.cli doctor` and resolve any missing core tools or directory permissions (`0700` on proxy runtime dirs).
-3. Copy `config/*.example.yaml` to `config/*.yaml` and configure your local `llama.cpp` server or API provider key env vars (never commit keys).
+3. Copy `config/*.example.yaml` to `config/*.yaml` and configure your API provider key env vars (never commit keys). No local server or local AI/model is required: the default example routing uses cloud providers, and local `llama.cpp` (`local_llama_server`) is optional and used only if you configure and run it.
 4. Run `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'` and verify 0 failures / 0 errors.
 5. Run `python3 -m py_compile *.py scripts/*.py sandbox_backend/*.py ops/bin/*.py adapters/hermes_plugin/*.py tests/*.py src/bounty_hunter/*.py src/bounty_hunter/*/*.py src/bounty_hunter/*/*/*.py`.
 6. If using Hermes profiles, run `./install.sh --apply` and `./sync_profiles.sh`, then verify with `scripts/verify_sandbox_isolation.py` and `scripts/verify_scope_proxy_e2e.py`.

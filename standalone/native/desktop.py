@@ -46,7 +46,8 @@ Never put secrets in YAML. Credentials are environment variables named by config
 
 3. PROVIDERS AND MODELS
 Edit config/routing.yaml, or use Setup -> Providers & API keys and Roles & models in the desktop app. Under providers, each provider sets type, base_url, api_key_env, family and local. Under roles, assign a provider and model to each role, including escalation and second_opinion roles (second_opinion requires at least two provider families). API keys entered in Setup go only to the private .env file.
-Local llama.cpp (local_llama_server) needs no API key. Cloud providers read the environment variable named by api_key_env. Preview composed prompts with:
+Add provider includes presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and a custom OpenAI-compatible endpoint. Selecting a preset fills the provider name, type, base URL, family and API key env var; every field stays editable. API key env var fields suggest known variable names, and keys are stored only in the private workspace .env file, never in YAML.
+Local llama.cpp (local_llama_server) is optional and needs no API key; no local server or local model is required. Cloud providers read the environment variable named by api_key_env. Preview composed prompts with:
   ./CyberSnipe prompt show
 
 4. EXTERNAL CLIs AND HARNESSES
@@ -92,6 +93,91 @@ def _load_tk():
         simpledialog = simpledialog_module
         ttk = ttk_module
     return tk
+
+
+_FALLBACK_PROVIDER_PRESETS = (
+    {
+        "id": "openai", "label": "OpenAI", "name": "openai", "type": "openai_compat",
+        "base_url": "https://api.openai.com/v1", "family": "openai",
+        "api_key_env": "OPENAI_API_KEY", "local": False,
+        "description": "OpenAI API at api.openai.com.",
+    },
+    {
+        "id": "opencode", "label": "OpenCode", "name": "opencode", "type": "openai_compat",
+        "base_url": "https://opencode.ai/zen/v1", "family": "opencode",
+        "api_key_env": "OPENCODE_API_KEY", "local": False,
+        "description": "OpenCode Zen API; use OpenCode Go for the /zen/go/v1 endpoint.",
+    },
+    {
+        "id": "opencode_go", "label": "OpenCode Go", "name": "opencode_go", "type": "openai_compat",
+        "base_url": "https://opencode.ai/zen/go/v1", "family": "opencode",
+        "api_key_env": "OPENCODE_API_KEY", "local": False,
+        "description": "OpenCode Go API; the x-opencode-session header is added automatically.",
+    },
+    {
+        "id": "routerplus", "label": "RouterPlus", "name": "routerplus", "type": "openai_compat",
+        "base_url": "https://api.routerplus.com/v1", "family": "routerplus",
+        "api_key_env": "ROUTERPLUS_API_KEY", "local": False,
+        "description": "Personal RouterPlus OpenAI-compatible gateway.",
+    },
+    {
+        "id": "openai_compat", "label": "OpenAI-compatible (custom endpoint)", "name": "custom_openai",
+        "type": "openai_compat", "base_url": "", "family": "custom",
+        "api_key_env": "OPENAI_COMPAT_API_KEY", "local": False,
+        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL, name and key env var.",
+    },
+)
+
+_FALLBACK_API_KEY_ENVS = (
+    "OPENAI_API_KEY", "OPENCODE_API_KEY", "ROUTERPLUS_API_KEY", "OPENAI_COMPAT_API_KEY",
+    "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+)
+
+_PROVIDER_TYPES = ("openai_compat", "anthropic", "gemini", "litellm")
+
+
+def _provider_presets(workspace_ui=None):
+    getter = getattr(workspace_ui, "provider_presets", None)
+    presets = []
+    if callable(getter):
+        try:
+            raw = getter()
+        except Exception:
+            raw = []
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, dict) and item.get("label"):
+                    presets.append(dict(item))
+    if presets:
+        return presets
+    return [dict(item) for item in _FALLBACK_PROVIDER_PRESETS]
+
+
+def _known_api_key_envs(workspace_ui=None, providers=()):
+    names = []
+
+    def add(value):
+        text = str(value or "").strip()
+        if text and text not in names:
+            names.append(text)
+
+    getter = getattr(workspace_ui, "known_api_key_envs", None)
+    known = []
+    if callable(getter):
+        try:
+            raw = getter()
+        except Exception:
+            raw = []
+        if isinstance(raw, (list, tuple)):
+            known = list(raw)
+    if not known:
+        known = list(_FALLBACK_API_KEY_ENVS)
+    for item in known:
+        add(item)
+    for provider in providers or ():
+        if isinstance(provider, dict):
+            add(provider.get("api_key_env"))
+    return names
 
 
 def _version():
@@ -1384,6 +1470,7 @@ class Desktop:
         standard_roles = tuple(getattr(workspace_ui, "STANDARD_ROLES", ())) if workspace_ui is not None else ()
         known_lanes = tuple(getattr(workspace_ui, "KNOWN_LANES", ())) if workspace_ui is not None else ()
         known_platforms = tuple(getattr(workspace_ui, "KNOWN_PLATFORMS", ())) if workspace_ui is not None else ()
+        env_suggestions = _known_api_key_envs(workspace_ui, providers)
 
         # 1. Workspace
         card = self._card(inner)
@@ -1427,6 +1514,8 @@ class Desktop:
                 status_text, status_color = "Local · no key needed", self.muted
             elif provider.get("configured"):
                 status_text, status_color = "Configured ✓", self.green
+            elif "referenced" in provider and not provider.get("referenced"):
+                status_text, status_color = "Optional · unused by roles", self.muted
             else:
                 status_text, status_color = "Missing key", self.amber
             self.label(top, status_text, 11, status_color, "bold").pack(side="right")
@@ -1437,7 +1526,8 @@ class Desktop:
             base_entry = self._entry(grid, provider.get("base_url") or "", width=24)
             type_entry = self._entry(grid, provider.get("type") or "", width=11)
             family_entry = self._entry(grid, provider.get("family") or "", width=11)
-            env_entry = self._entry(grid, provider.get("api_key_env") or "", width=16)
+            env_entry = ttk.Combobox(grid, textvariable=env_var, values=env_suggestions,
+                                     state="normal", width=16, font=(self.family, -12))
             key_entry = self._entry(grid, "", width=16, show="*")
             self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
             self._field_label(grid, "Type").grid(row=0, column=1, sticky="w", padx=(0, 8))
@@ -1725,28 +1815,89 @@ class Desktop:
                                  _error_text(error, "workspace configuration helper unavailable"),
                                  parent=self.root)
             return
+        existing_providers = []
+        try:
+            editor = workspace_ui.build_provider_editor_state(self.workspace)
+            if isinstance(editor, dict) and isinstance(editor.get("providers"), list):
+                existing_providers = editor.get("providers")
+        except Exception:
+            existing_providers = []
+        presets = _provider_presets(workspace_ui)
+        preset_labels = [str(item.get("label") or "") for item in presets]
+        preset_labels = [label for label in preset_labels if label]
+        env_suggestions = _known_api_key_envs(workspace_ui, existing_providers)
+
         dialog = tk.Toplevel(self.root, bg=self.card, padx=20, pady=16)
         dialog.title("Add provider")
         dialog.transient(self.root)
         self.label(dialog, "Add a model provider", 16, weight="bold").pack(anchor="w")
         self.label(dialog, "API keys entered here are saved only to the private workspace .env, never to YAML.",
                    11, self.muted).pack(anchor="w", pady=(2, 8))
+
+        self._field_label(dialog, "Provider preset").pack(anchor="w", pady=(0, 1))
+        preset_var = tk.StringVar(value=preset_labels[0] if preset_labels else "")
+        preset_combo = ttk.Combobox(dialog, textvariable=preset_var, values=preset_labels,
+                                    state="readonly", width=44, font=(self.family, -12))
+        preset_combo.pack(fill="x")
+        desc_label = self.label(dialog, "", 11, self.muted, justify="left", wraplength=520)
+        desc_label.pack(anchor="w", pady=(2, 4))
+
         fields = {}
-        for key, caption, default in (
-                ("name", "Provider name", ""),
-                ("type", "Type", "openai_compat"),
-                ("base_url", "Base URL", ""),
-                ("family", "Family", ""),
-                ("api_key_env", "API key env var", "")):
-            self._field_label(dialog, caption).pack(anchor="w", pady=(6, 1))
-            entry = self._entry(dialog, default, width=46)
-            entry.pack(fill="x")
-            fields[key] = entry
+        self._field_label(dialog, "Provider name").pack(anchor="w", pady=(6, 1))
+        name_entry = self._entry(dialog, "", width=46)
+        name_entry.pack(fill="x")
+        fields["name"] = name_entry
+
+        self._field_label(dialog, "Type").pack(anchor="w", pady=(6, 1))
+        type_var = tk.StringVar(value="openai_compat")
+        type_combo = ttk.Combobox(dialog, textvariable=type_var, values=list(_PROVIDER_TYPES),
+                                  state="normal", width=44, font=(self.family, -12))
+        type_combo.pack(fill="x")
+        fields["type"] = type_combo
+
+        self._field_label(dialog, "Base URL").pack(anchor="w", pady=(6, 1))
+        base_entry = self._entry(dialog, "", width=46)
+        base_entry.pack(fill="x")
+        fields["base_url"] = base_entry
+
+        self._field_label(dialog, "Family").pack(anchor="w", pady=(6, 1))
+        family_entry = self._entry(dialog, "", width=46)
+        family_entry.pack(fill="x")
+        fields["family"] = family_entry
+
+        self._field_label(dialog, "API key env var").pack(anchor="w", pady=(6, 1))
+        env_var = tk.StringVar(value="")
+        env_combo = ttk.Combobox(dialog, textvariable=env_var, values=env_suggestions,
+                                 state="normal", width=44, font=(self.family, -12))
+        env_combo.pack(fill="x")
+        fields["api_key_env"] = env_combo
+
         local_var = tk.BooleanVar(value=False)
         self._checkbox(dialog, "Local provider (no API key required)", local_var).pack(anchor="w", pady=(8, 0))
         self._field_label(dialog, "API key (optional; stored only in private .env)").pack(anchor="w", pady=(6, 1))
         key_entry = self._entry(dialog, "", width=46, show="*")
         key_entry.pack(fill="x")
+
+        def set_entry(entry, value):
+            entry.delete(0, "end")
+            entry.insert(0, str(value or ""))
+
+        def apply_preset(_event=None):
+            label = preset_var.get()
+            preset = next((item for item in presets if str(item.get("label") or "") == label),
+                          presets[0] if presets else {})
+            if not preset:
+                return
+            set_entry(fields["name"], preset.get("name") or "")
+            type_var.set(str(preset.get("type") or "openai_compat"))
+            set_entry(fields["base_url"], preset.get("base_url") or "")
+            set_entry(fields["family"], preset.get("family") or "")
+            env_var.set(str(preset.get("api_key_env") or ""))
+            local_var.set(bool(preset.get("local", False)))
+            desc_label.configure(text=str(preset.get("description") or ""))
+
+        preset_combo.bind("<<ComboboxSelected>>", apply_preset)
+        apply_preset()
 
         def apply():
             name = fields["name"].get().strip()
@@ -1755,9 +1906,15 @@ class Desktop:
                                      "Use letters, digits, underscore, dot or hyphen; start with a letter or underscore.",
                                      parent=dialog)
                 return
+            base_url = fields["base_url"].get().strip()
+            if not base_url:
+                messagebox.showerror("Base URL required",
+                                     "Enter the provider Base URL (for example https://api.openai.com/v1).",
+                                     parent=dialog)
+                return
             patch = {
                 "type": fields["type"].get().strip(),
-                "base_url": fields["base_url"].get().strip(),
+                "base_url": base_url,
                 "family": fields["family"].get().strip(),
                 "api_key_env": fields["api_key_env"].get().strip(),
                 "local": bool(local_var.get()),
@@ -1940,6 +2097,8 @@ class Desktop:
             healthy = not bool(failures) and status.get("ready") is not False
         controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
         providers = status.get("providers") if isinstance(status.get("providers"), list) else []
+        if any(isinstance(p, dict) and "referenced" in p for p in providers):
+            providers = [p for p in providers if isinstance(p, dict) and p.get("referenced")]
         try:
             spend = float(status.get("daily_spend_usd", 0) or 0)
         except (TypeError, ValueError):

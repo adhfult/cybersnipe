@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Make local `llama.cpp` (`local_llama_server`) optional: no local server or
+  local AI/model is required, default example routing uses cloud providers, and
+  unused or optional providers do not block readiness for cloud-only
+  workspaces.
+- Add provider presets and API-key options for OpenAI, OpenCode, OpenCode Go,
+  RouterPlus and custom OpenAI-compatible endpoints in desktop Setup and
+  commented `config/routing.example.yaml` examples, with optional
+  `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY` and
+  `OPENAI_COMPAT_API_KEY` entries in `.env.example`.
 - Add the desktop product workflow: workspace onboarding with a persisted
   preference (`~/.cybersnipe/workspace.json`), Setup for providers, API keys
   (stored only in the workspace `.env`, mode `0600`), roles, pipeline rules and

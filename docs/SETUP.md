@@ -17,8 +17,14 @@ profiles, start with [Desktop beta](STANDALONE.md#desktop-beta). Open the app to
 create or select a workspace (default `~/bounty-workspace`; the preference is
 persisted in `~/.cybersnipe/workspace.json`). Use the GUI **Setup** page to
 configure providers, models and roles, platforms and rules, discovery lanes and
-API keys; keys are stored only in the workspace `.env` (mode `0600`), never in
-YAML. Use the **Autonomy** page to **Start** or **Stop** an autonomous campaign
+API keys; **Add provider** has presets for OpenAI, OpenCode, OpenCode Go,
+RouterPlus and custom OpenAI-compatible endpoints. Keys are stored only in the
+workspace `.env` (mode `0600`), never in YAML. No local server or local
+AI/model is required: the default example routing uses cloud providers, local
+`llama.cpp` (`local_llama_server`) is optional and used only if the operator
+configures and runs it, and unused or optional providers do not block
+readiness. Use the **Autonomy** page to
+**Start** or **Stop** an autonomous campaign
 and watch the live activity log, task/finding metrics and **Findings** page.
 Public report submission is never autonomous and always requires explicit
 per-report owner approval.
@@ -51,9 +57,17 @@ Where settings live in the workspace:
 
 - `config/routing.yaml`: model providers and per-role models. Credentials are
   environment variables named by `api_key_env` (for example
-  `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key.
-  The GUI **Setup** page writes keys only to the workspace `.env` (mode
-  `0600`). Never put secrets in YAML.
+  `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+  `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional
+  local `llama.cpp` needs no key. No local server or local AI/model is required.
+  The default example routing uses cloud providers; `local_llama_server` is
+  commented and used only if the operator configures and runs it, and unused
+  or optional providers do not block readiness. `config/routing.example.yaml`
+  includes commented examples for OpenAI, OpenCode, OpenCode Go, RouterPlus and
+  custom OpenAI-compatible endpoints, and the GUI **Setup** page provides
+  presets for them (OpenCode Go adds `x-opencode-session` automatically). The
+  GUI writes keys only to the workspace `.env` (mode `0600`). Never put
+  secrets in YAML.
 - `config/harnesses.yaml`: execution harnesses (`native` default, `hermes`,
   `opencode`, `acp_t3`, `generic_cli`) and `mcp_server` tools including
   `browser_job`. External CLIs and accounts are installed separately and stay
@@ -177,7 +191,8 @@ chmod +x install.sh sync_profiles.sh export_bundle.sh
 ```
 
 ### Step 6 — Connect an AI model provider
-You need at least one authenticated provider on Hermes. Pick whichever you have:
+You need at least one authenticated provider on Hermes; no local server or local
+AI/model is required. Pick whichever you have:
 
 - **Google AI Ultra (OAuth):**
   ```bash
@@ -192,6 +207,11 @@ You need at least one authenticated provider on Hermes. Pick whichever you have:
   hermes auth add <provider>
   ```
   *(If you use `opencode-go`, also enable the local header shim in Step 7: `opencode-go-shim.service`.)*
+- **OpenAI / OpenCode / RouterPlus / custom OpenAI-compatible endpoints (desktop beta and full CLI):**
+  Use the desktop **Setup** page **Add provider** presets or add a provider to
+  `config/routing.yaml` and set `OPENAI_API_KEY`, `OPENCODE_API_KEY`,
+  `ROUTERPLUS_API_KEY` or `OPENAI_COMPAT_API_KEY` in the workspace `.env`.
+  OpenCode Go adds `x-opencode-session` automatically.
 
 Select a provider and model locally for each profile. The templates do not prescribe an account or model.
 ```bash

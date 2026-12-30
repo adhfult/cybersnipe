@@ -964,30 +964,54 @@ def campaign_status(ws) -> dict[str, Any]:
                 failures = max(1, failures)
                 errors.append("configuration diagnostics unavailable")
 
+    roles_cfg = routing.get("roles") if isinstance(routing.get("roles"), Mapping) else {}
+    referenced_providers: set[str] = set()
+    for role in roles_cfg.values():
+        if not isinstance(role, Mapping):
+            continue
+        direct_provider = role.get("provider")
+        if direct_provider:
+            referenced_providers.add(str(direct_provider))
+        for key in ("candidates", "fallbacks"):
+            entries = role.get(key)
+            if isinstance(entries, Mapping):
+                entries = list(entries.values())
+            if not isinstance(entries, (list, tuple)):
+                continue
+            for entry in entries:
+                if isinstance(entry, Mapping):
+                    entry_provider = entry.get("provider")
+                    if entry_provider:
+                        referenced_providers.add(str(entry_provider))
+
     providers: list[dict[str, Any]] = []
+    provider_state: dict[str, tuple[bool, bool]] = {}
     missing: set[str] = set()
     providers_cfg = routing.get("providers") if isinstance(routing.get("providers"), Mapping) else {}
     for name, pcfg in providers_cfg.items():
         if not isinstance(pcfg, Mapping):
             continue
+        provider_name = str(name)
+        referenced = provider_name in referenced_providers
         env_name = str(pcfg.get("api_key_env") or "").strip()
         local = bool(pcfg.get("local", False))
         configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
-        if not local and env_name and not configured:
+        if referenced and not local and env_name and not configured:
             missing.add(env_name)
+        provider_state[provider_name] = (local, configured)
         providers.append(
             {
-                "name": str(name),
+                "name": provider_name,
                 "type": str(pcfg.get("type") or ""),
                 "family": str(pcfg.get("family") or ""),
                 "local": local,
                 "api_key_env": env_name,
                 "configured": configured,
+                "referenced": referenced,
             }
         )
 
     roles: dict[str, dict[str, str]] = {}
-    roles_cfg = routing.get("roles") if isinstance(routing.get("roles"), Mapping) else {}
     for name, role in roles_cfg.items():
         if not isinstance(role, Mapping):
             continue
@@ -1148,8 +1172,9 @@ def campaign_status(ws) -> dict[str, Any]:
         "stop_marker": stop_marker,
     }
 
-    providers_ready = bool(providers) and all(
-        bool(item.get("local")) or bool(item.get("configured")) for item in providers
+    providers_ready = bool(referenced_providers) and all(
+        name in provider_state and (provider_state[name][0] or provider_state[name][1])
+        for name in referenced_providers
     )
     ready = bool(
         initialized

@@ -41,7 +41,9 @@ and model calls need network access and your own credentials, browser binaries,
 sandboxes and external tools; public submission is never autonomous.
 
 **Beta setup at a glance:** The GUI workflow is download, open, create or
-select a workspace, configure providers/keys/roles/rules in **Setup**, then
+select a workspace, configure providers/keys/roles/rules in **Setup** (**Add
+provider** presets cover OpenAI, OpenCode, OpenCode Go, RouterPlus and custom
+OpenAI-compatible endpoints), then
 **Start** an autonomous campaign in **Autonomy**; owner approval is still
 required for any public submission. The same launcher runs the CLI, for example
 `./CyberSnipe setup --workspace ~/bounty-workspace`,
@@ -52,9 +54,14 @@ copies the safe examples into workspace
 `config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`, creates
 `.env.example` (variable names only) and `prompts/`, never creates `.env`, and
 never overwrites existing files. Configure model providers and per-role models
-in `config/routing.yaml` (API keys are stored only in the workspace `.env`,
-mode `0600`, or environment variables named by `api_key_env`; never put
-secrets in YAML), harnesses and external CLIs in `config/harnesses.yaml`,
+in `config/routing.yaml` (API keys such as `OPENAI_API_KEY`,
+`OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY` and `OPENAI_COMPAT_API_KEY` are
+stored only in the workspace `.env`, mode `0600`, or environment variables
+named by `api_key_env`; never put secrets in YAML). No local server or local
+AI/model is required: the default example routing uses cloud providers, local
+`llama.cpp` (`local_llama_server`) is optional and used only if you configure
+and run it, and unused or optional providers do not block readiness.
+Configure harnesses and external CLIs in `config/harnesses.yaml`,
 sandboxes and the browser engine in `config/sandboxes.yaml`, platforms and
 token env var names in `config/platforms.yaml`, and autonomy/safety flags plus
 optional `discovery` lanes/caps in `config/pipeline.yaml`. The workspace
@@ -116,7 +123,7 @@ isolation options include Bubblewrap and a scope proxy on a Unix socket.
   - Canonical `platform:handle` program keys and cross-platform deduplication routing shared repos/origins to the highest-paying verified cash program.
 - **Provider-Agnostic Model Routing (`src/bounty_hunter/llm/`):**
   - Configured via `config/routing.yaml` (`config/routing.example.yaml`).
-  - **Zero Ollama lock-in:** treats local `llama.cpp` (`llama-server` `/v1` + `/health`, `$0.00` cost tracking) as the primary local example, alongside OpenAI-compatible APIs (OpenRouter, DeepSeek, Qwen, OpenCode Go native `x-opencode-session`, vLLM, LM Studio), direct `AnthropicProvider`, `GeminiProvider`, and optional `LiteLLMProvider` (`[litellm]` extra).
+  - **Zero Ollama lock-in:** no local server or local AI/model is required. Local `llama.cpp` (`llama-server` `/v1` + `/health`, `$0.00` cost tracking) is optional and used only if the operator configures and runs it; the default example routing uses cloud providers. OpenAI-compatible APIs (OpenAI, OpenRouter, DeepSeek, Qwen, OpenCode, OpenCode Go with automatic `x-opencode-session`, RouterPlus, custom endpoints, vLLM, LM Studio), direct `AnthropicProvider`, `GeminiProvider`, and optional `LiteLLMProvider` (`[litellm]` extra) are supported, and unused or optional providers do not block readiness. Desktop **Setup** provides presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints.
   - Flexible per-role model assignment, per-`(provider, model)` circuit breakers, hard stage/case/daily USD & token caps, and strict cross-family exclusion (`reviewer.family != researcher.family`; `second_opinion` requires `>= 2` distinct non-reviewer families).
 - **Open & Hermes-Compatible Harnesses (`src/bounty_hunter/harnesses/`):**
   - `NativeHarness` (default standalone async tool loop over `LLMRouter` + `bwrap` + live 3-Layer Watchdog + context-pruned branch pivoting), `HermesHarness` + `adapters/hermes_plugin/`, `OpenCodeHarness`, `ACPHarness` (T3 Code & ACP), and `GenericCLIHarness` (Goose/Aider/custom CLIs) confined inside our pure-stdlib `MCPServer`.
