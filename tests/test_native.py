@@ -820,3 +820,39 @@ def test_desktop_shell_identity_and_reduced_motion(monkeypatch):
     assert not surface.identify()
     monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
     assert not surface.motion_enabled()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_landscape_resizes_and_cancels_motion_on_navigation():
+    from types import SimpleNamespace
+    import tkinter as tk
+    from standalone.native import surface
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    try:
+        ui = SimpleNamespace(scene=tk.PhotoImage(width=900, height=150), family="TkDefaultFont",
+                             motion=False, entering_page=True)
+        root.configure(bg="#10121e")
+        banner = surface.landscape(ui, root, "Title", "Caption")
+        banner.pack(fill="x")
+        for width in (748, 1200, 960):
+            root.geometry(f"{width}x200")
+            root.update()
+            image = next(item for item in banner.find_all() if banner.type(item) == "image")
+            assert banner.coords(image)[0] == banner.winfo_width()
+            assert banner.itemcget(image, "anchor") == "se"
+        banner.destroy()
+        jobs = root.tk.call("after", "info")
+        ui.motion = True
+        animated = surface.landscape(ui, root, "Title", "Caption")
+        assert root.tk.call("after", "info") != jobs
+        animated.destroy()
+        assert root.tk.call("after", "info") == jobs
+        ui.entering_page = False
+        surface.landscape(ui, root, "Title", "Caption")
+        assert root.tk.call("after", "info") == jobs
+    finally:
+        root.destroy()

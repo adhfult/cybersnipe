@@ -189,13 +189,9 @@ class Cases:
         ui.button(top, "New case", lambda: editor(self), True)
         ui.button(top, "Open", self.load)
         if self.active is None:
-            hero = tk.Canvas(ui.panel, height=103, bg="#101935", highlightthickness=0)
-            hero.pack(fill="x")
-            hero.create_image(0, -12, anchor="nw", image=ui.scene)
-            hero.create_text(24, 34, text="Compare two sets of values", anchor="w", fill="#f3f7ff",
-                             font=(ui.family, -26, "bold"))
-            hero.create_text(25, 72, text="A case records what you expected, what you saw and why it matters.",
-                             anchor="w", fill="#c9d8ef", font=(ui.family, -14))
+            ui.surface.landscape(ui, ui.panel, "Compare two sets of values",
+                                 "A case records what you expected, what you saw and why it matters.",
+                                 height=104).pack(fill="x", padx=22)
         else:
             single = len(self.book.ids) == 1
             ui.button(top, "Save with history" if single else "Save all cases", self.save_collection)

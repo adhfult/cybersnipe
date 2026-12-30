@@ -248,6 +248,8 @@ class Desktop:
         root.bind("<Control-r>", lambda _: self.refresh())
         self.cases = Cases(self)
         self.page_name = "autonomy"
+        self._drawn_page = None
+        self._scroll_offset = 0
         self.status = {}
         self.selected_finding = None
         self.campaign_thread = None
@@ -735,12 +737,17 @@ class Desktop:
             self._schedule_refresh()
 
     def _draw_live(self):
+        canvas = self.scroll.canvas
+        page = self.page_name if self._initialized() else "welcome"
+        self.entering_page = page != self._drawn_page
+        self._scroll_offset = canvas.canvasy(0) if canvas and not self.entering_page else 0
+        self._drawn_page = page
         for child in self.panel.winfo_children():
             child.destroy()
         self.note = None
         self._apply_theme()
         self.panel.configure(bg=self.page)
-        if not self._initialized():
+        if page == "welcome":
             self._draw_onboarding()
             try:
                 self._last_status_sig = self._status_signature()
@@ -801,8 +808,9 @@ class Desktop:
     def _live_footer(self):
         footer = tk.Frame(self.panel, bg=self.page)
         footer.pack(side="bottom", fill="x", padx=22, pady=(6, 10))
-        self.button(footer, "Licenses", self.notices)
-        self.button(footer, "Maintenance page", self.browser)
+        if self.page_name != "health":
+            self.button(footer, "Licenses", self.notices)
+            self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, self._note_text or "Public submission always requires your approval.", 12, self.muted)
         self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
         self.note.configure(wraplength=560, justify="left")
@@ -1062,26 +1070,29 @@ class Desktop:
         running = self._campaign_running()
         cycling = self._cycle_thread is not None and self._cycle_thread.is_alive()
 
-        banner = self._card(self.panel)
-        banner.pack(fill="x", padx=22, pady=(0, 8))
+        inner = self._scrollable_page()
+        self.surface.landscape(self, inner, "CyberSnipe Campaign Creator",
+                               "Public submission always requires your approval.").pack(fill="x", pady=(0, 14))
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 14))
+        banner = tk.Frame(card, bg=self.card)
+        banner.pack(fill="x")
+        message = tk.Frame(banner, bg=self.card)
+        message.pack(side="left", fill="x", expand=True)
         if ready:
-            self.label(banner, "Ready to start a campaign", 14, self.green, "bold").pack(anchor="w")
-            self.label(banner, "Providers, roles and configuration checks passed. Safe defaults remain off until you press Start.",
+            self.label(message, "Ready to start a campaign", 16, self.green, "bold").pack(anchor="w")
+            self.label(message, "Providers, roles and configuration checks passed. Safe defaults remain off until you press Start.",
                        12, self.muted).pack(anchor="w", pady=(3, 0))
         else:
-            self.label(banner, "Setup required before starting", 14, self.amber, "bold").pack(anchor="w")
+            self.label(message, "Setup required before starting", 16, self.amber, "bold").pack(anchor="w")
             for line in readiness.get("blockers", []):
-                self.label(banner, "• " + line, 12, self.fg, justify="left", wraplength=850).pack(anchor="w", pady=(2, 0))
+                self.label(message, "• " + line, 13, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
             self.button(banner, "Open Setup", lambda: self._show_page("setup"), True)
         for line in readiness.get("notes", []):
-            self.label(banner, line, 11, self.muted, justify="left", wraplength=850).pack(anchor="w", pady=(2, 0))
+            self.label(message, line, 11, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
 
-        hero = self._card(self.panel)
-        hero.pack(fill="x", padx=22, pady=(0, 8))
-        self.label(hero, "CyberSnipe Campaign Creator", 24, weight="bold").pack(anchor="w")
-        self.label(hero, "Discover → qualify → research → fix → report. Public submission always requires your approval.",
-                   13, self.muted).pack(anchor="w", pady=(4, 10))
-        buttons = tk.Frame(hero, bg=self.card)
+        tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
+        buttons = tk.Frame(card, bg=self.card)
         buttons.pack(fill="x")
         self.button(buttons, "Start autonomous campaign", self._confirm_start_campaign, True,
                     side="left", padx=(0, 8), enabled=ready and not running)
@@ -1095,14 +1106,12 @@ class Desktop:
         state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.muted
         self.label(buttons, state, 13, state_color, "bold").pack(side="right")
 
-        self._autonomy_metrics(status, ready)
-        self._autonomy_activity(status)
+        self._autonomy_metrics(inner, status)
+        self._autonomy_activity(inner, status)
 
-    def _autonomy_metrics(self, status, ready):
-        import autonomy_view
+    def _autonomy_metrics(self, parent, status):
         status = status if isinstance(status, dict) else {}
         campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
-        counts = autonomy_view.task_counts(status)
         findings = status.get("findings") if isinstance(status.get("findings"), list) else []
         programs_total = status.get("programs_total", 0)
         cash_paying = status.get("programs_cash_paying", 0)
@@ -1116,46 +1125,32 @@ class Desktop:
             spend = float(status.get("daily_spend_usd", 0) or 0)
         except (TypeError, ValueError):
             spend = 0.0
-        state = self._campaign_state(status, ready)
-        state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.fg
-        cards = [
-            ("Campaign state", state, state_color, ""),
-            ("Cycle", str(campaign.get("cycle", 0) or 0), self.fg, ""),
-            ("Programs tracked", str(programs_total), self.fg, f"{cash_paying} cash-paying"),
-            ("Cases / leads", cases_value, self.fg, ""),
-            ("Tasks", f"{counts['queued']}q · {counts['running']}r · {counts['done']}d · {counts['blocked']}b",
-             self.fg, f"{autonomy_view.tasks_total(status)} total"),
-            ("Findings", str(len(findings)), self.fg, ""),
-            ("Daily spend USD", f"${spend:.2f}", self.fg, ""),
-        ]
-        grid = tk.Frame(self.panel, bg=self.page)
-        grid.pack(fill="x", padx=22, pady=(0, 8))
-        for index, (name, value, color, detail) in enumerate(cards):
-            row, col = divmod(index, 4)
-            grid.columnconfigure(col, weight=1, uniform="metric")
-            cell = self.card_frame(grid, padx=14, pady=10)
-            cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
-            self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
-            self.label(cell, value, 15, color, "bold").pack(anchor="w", pady=(3, 0))
-            if detail:
-                self.label(cell, detail, 10, self.muted).pack(anchor="w")
+        self.surface.stats(self, parent, [
+            ("Cycle", str(campaign.get("cycle", 0) or 0), self.fg),
+            ("Programs tracked", str(programs_total), self.fg),
+            ("Cash-paying", str(cash_paying), self.fg),
+            ("Cases / leads" if leads is not None else "Cases", cases_value, self.fg),
+            ("Findings", str(len(findings)), self.fg),
+            ("Daily spend (USD)", f"${spend:.2f}", self.fg),
+        ])
 
-    def _autonomy_activity(self, status):
+    def _autonomy_activity(self, parent, status):
         import autonomy_view
-        status = status if isinstance(status, dict) else {}
-        bottom = tk.Frame(self.panel, bg=self.page)
-        bottom.pack(fill="both", expand=True, padx=22, pady=(0, 6))
+        bottom = tk.Frame(parent, bg=self.page)
+        bottom.pack(fill="x", pady=(0, 8))
+        bottom.columnconfigure(0, weight=3, uniform="activity")
+        bottom.columnconfigure(1, weight=2, uniform="activity")
         side = tk.Frame(bottom, bg=self.page)
-        side.pack(side="right", fill="y", padx=(8, 0))
+        side.grid(row=0, column=1, sticky="nsew", padx=(14, 0))
         log_card = self._card(bottom)
-        log_card.pack(side="left", fill="both", expand=True)
-        self.label(log_card, "Live activity", 15, weight="bold").pack(anchor="w")
-        self.label(log_card, "Campaign log tail (read-only, auto-scroll)", 11, self.muted).pack(anchor="w", pady=(1, 6))
+        log_card.grid(row=0, column=0, sticky="nsew")
+        head = self.surface.heading(self, log_card, "Live activity", "pulse")
+        self.label(head, "Read-only", 12, self.muted).pack(side="right")
         log_wrap = tk.Frame(log_card, bg=self.card)
         log_wrap.pack(fill="both", expand=True)
-        log = tk.Text(log_wrap, height=10, bg=self.soft, fg=self.fg, insertbackground=self.fg,
-                      borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -11),
-                      padx=8, pady=6)
+        log = tk.Text(log_wrap, height=9, width=1, bg=self.soft, fg=self.fg, insertbackground=self.fg,
+                      borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -13),
+                      padx=14, pady=12)
         bar = ttk.Scrollbar(log_wrap, command=log.yview)
         log.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
@@ -1163,18 +1158,20 @@ class Desktop:
         tail = status.get("log_tail") if isinstance(status.get("log_tail"), list) else []
         lines = [str(line) for line in tail[-200:]]
         if not lines:
-            lines = ["No activity yet. Start the autonomous campaign or run one cycle."]
+            lines = ["No activity yet."]
         log.insert("1.0", "\n".join(lines))
         log.configure(state="disabled")
         log.see("end")
 
         tasks_card = self._card(side)
-        tasks_card.pack(fill="x", pady=(0, 8))
-        self.label(tasks_card, "Recent tasks", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        tasks_card.pack(fill="x", pady=(0, 14))
+        head = self.surface.heading(self, tasks_card, "Recent tasks", "list")
+        self.label(head, f"{autonomy_view.tasks_total(status)} total", 13, self.muted).pack(side="right")
+        counts = autonomy_view.task_counts(status)
+        summary = "   ·   ".join(f"{count} {name}" for name, count in counts.items())
+        self.label(tasks_card, summary, 12, self.muted, wraplength=310, justify="left").pack(anchor="w")
         tasks = status.get("recent_tasks") if isinstance(status.get("recent_tasks"), list) else []
-        if not tasks:
-            self.label(tasks_card, "No tasks yet.", 12, self.muted).pack(anchor="w")
-        else:
+        if tasks:
             rows = []
             for task in tasks[:6]:
                 item = autonomy_view.task_row(task)
@@ -1190,16 +1187,15 @@ class Desktop:
             tasks_text.pack(fill="x")
         findings_card = self._card(side)
         findings_card.pack(fill="both", expand=True)
-        self.label(findings_card, "Latest findings", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        self.surface.heading(self, findings_card, "Latest findings", "report")
         findings = status.get("findings") if isinstance(status.get("findings"), list) else []
         if not findings:
-            self.label(findings_card, "No findings yet. Start the campaign to populate this list.", 12, self.muted,
+            self.label(findings_card, "No findings yet.", 14, self.muted,
                        justify="left", wraplength=360).pack(anchor="w")
         else:
             for finding in findings[:5]:
                 self.label(findings_card, autonomy_view.finding_title(finding), 12, self.fg,
                            justify="left", wraplength=360).pack(anchor="w", pady=(0, 3))
-        self.button(findings_card, "Open Findings", lambda: self._show_page("findings"), side="top", padx=(0, 0))
 
     # ------------------------------------------------------------------
     # Findings page
@@ -1212,6 +1208,17 @@ class Desktop:
                     if isinstance(item, dict)]
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=22, pady=(0, 8))
+        if not findings:
+            self.surface.landscape(self, body, "Findings", "Public submission always requires your approval.").pack(
+                fill="x", pady=(0, 14))
+            empty = self._card(body)
+            empty.pack(fill="both", expand=True)
+            center = tk.Frame(empty, bg=self.card)
+            center.pack(expand=True)
+            self.surface.heading(self, center, "No findings yet", "report")
+            self.label(center, "New findings and review status will appear here.", 14, self.muted).pack(pady=(0, 16))
+            self.button(center, "Open Autonomy", lambda: self._show_page("autonomy"), side="top", padx=0)
+            return
         banner = self._card(body)
         banner.pack(fill="x", pady=(0, 8))
         banner_row = tk.Frame(banner, bg=self.card)
@@ -1219,15 +1226,6 @@ class Desktop:
         self.button(banner_row, "Refresh", self.refresh, side="right", padx=(8, 0))
         self.label(banner_row, "Owner approval required before any public submission — CyberSnipe never submits autonomously.",
                    12, self.amber, "bold", justify="left", wraplength=820).pack(side="left", fill="x", expand=True)
-        if not findings:
-            empty = self._card(body)
-            empty.pack(fill="both", expand=True)
-            self.label(empty, "No findings yet", 20, weight="bold").pack(anchor="w", pady=(20, 6))
-            self.label(empty, "Start the autonomous campaign or run one cycle from Autonomy to discover, "
-                       "qualify and research leads. New findings appear here with report and review status.",
-                       13, self.muted, justify="left", wraplength=700).pack(anchor="w")
-            self.button(empty, "Open Autonomy", lambda: self._show_page("autonomy"), True, side="left", padx=(0, 0))
-            return
         columns = tk.Frame(body, bg=self.page)
         columns.pack(fill="both", expand=True)
         left = self._card(columns)
@@ -1296,17 +1294,29 @@ class Desktop:
 
     def _scrollable_page(self):
         outer = tk.Frame(self.panel, bg=self.page)
-        outer.pack(fill="both", expand=True, padx=22, pady=(0, 8))
+        outer.pack(fill="both", expand=True, padx=(22, 0), pady=(0, 8))
         canvas = tk.Canvas(outer, bg=self.page, highlightthickness=0)
+        canvas.pack(fill="both", expand=True, padx=(0, 22))
         scroll = ttk.Scrollbar(outer, command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
+
+        def update_scroll(first, last):
+            # Keep the page aligned with the header even as its content grows.
+            if float(first) <= 0 and float(last) >= 1:
+                scroll.place_forget()
+            else:
+                if not scroll.winfo_manager():
+                    scroll.place(relx=1, x=-4, relheight=1, anchor="ne")
+                scroll.set(first, last)
+
+        canvas.configure(yscrollcommand=update_scroll)
         inner = tk.Frame(canvas, bg=self.page)
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
 
-        def configure_inner(_event=None):
+        def configure_inner(event):
             canvas.configure(scrollregion=canvas.bbox("all"))
+            if self._scroll_offset and event.height > 1:
+                canvas.yview_moveto(self._scroll_offset / event.height)
+                self._scroll_offset = 0
 
         def configure_canvas(event):
             canvas.itemconfigure(window, width=event.width)
@@ -1372,33 +1382,32 @@ class Desktop:
         known_platforms = tuple(getattr(workspace_ui, "KNOWN_PLATFORMS", ())) if workspace_ui is not None else ()
         env_suggestions = _known_api_key_envs(workspace_ui, providers)
 
+        self.surface.landscape(self, inner, "Setup",
+                               "Workspace settings and local preferences.").pack(fill="x", pady=(0, 14))
         # 1. Workspace
         card = self._card(inner)
-        card.pack(fill="x", pady=(0, 8))
-        self.label(card, "Workspace", 16, weight="bold").pack(anchor="w")
-        self.label(card, str(self.workspace), 12, self.fg).pack(anchor="w", pady=(3, 8))
+        card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, card, "Workspace", "folder")
+        self.label(card, str(self.workspace), 14, self.fg, wraplength=840, justify="left").pack(anchor="w", pady=(0, 10))
         row = tk.Frame(card, bg=self.card)
         row.pack(fill="x")
         self.button(row, "Change folder", self._choose_folder, side="left", padx=(0, 8))
         self.button(row, "Create / Initialize workspace", self._initialize_current, side="left", padx=(0, 8))
-        self.button(row, "Open setup guide", self.guide, side="left", padx=(0, 8))
-        self.button(row, "Maintenance page", self.browser, side="left", padx=(0, 8))
-        self.label(card, "Existing config files are never overwritten. Workspace preference is stored in ~/.cybersnipe/workspace.json.",
+        self.label(card, "Existing configuration files are kept. Your folder choice is saved locally.",
                    11, self.muted).pack(anchor="w", pady=(8, 0))
 
         # 2. Providers & API keys
         card = self._card(inner)
-        card.pack(fill="x", pady=(0, 8))
-        header = tk.Frame(card, bg=self.card)
-        header.pack(fill="x")
-        self.label(header, "Providers & API keys", 16, weight="bold").pack(side="left")
+        card.pack(fill="x", pady=(0, 14))
+        header = self.surface.heading(self, card, "Providers & API keys", "key")
         self.button(header, "Add provider", self._add_provider_dialog)
-        self.label(card, "API keys entered here are stored only in this workspace's private .env file (mode 0600) "
-                   "and are never written to YAML or shown again.", 11, self.muted, justify="left", wraplength=900).pack(anchor="w", pady=(2, 8))
+        self.label(card, "Keys stay in this workspace’s private .env file (mode 0600). "
+                   "They never appear in YAML or on screen again.", 13, self.muted,
+                   justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_provider_widgets = {}
         if not providers:
-            self.label(card, "No providers configured yet. Use Add provider or initialize a workspace.",
-                       12, self.muted).pack(anchor="w")
+            self.label(card, "No providers configured.",
+                       13, self.muted).pack(anchor="w")
         for provider in providers:
             if not isinstance(provider, dict):
                 continue
@@ -1450,15 +1459,16 @@ class Desktop:
 
         # 3. Roles & models
         card = self._card(inner)
-        card.pack(fill="x", pady=(0, 8))
-        self.label(card, "Roles & models", 16, weight="bold").pack(anchor="w")
-        self.label(card, "Choose a provider and model for each role. second_opinion candidates are preserved "
-                   "unless you set a provider/model here.", 11, self.muted, justify="left", wraplength=900).pack(anchor="w", pady=(2, 8))
+        card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, card, "Roles & models", "layers")
+        if roles:
+            self.label(card, "Existing second-opinion models are kept unless you replace them here.",
+                       13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
         ordered = [name for name in standard_roles if name in roles]
         ordered += [name for name in roles if name not in ordered]
         if not ordered:
-            self.label(card, "No roles configured yet. Initialize a workspace to load example roles.", 12, self.muted).pack(anchor="w")
+            self.label(card, "No roles configured.", 13, self.muted).pack(anchor="w")
         for role_name in ordered:
             role = roles.get(role_name) if isinstance(roles.get(role_name), dict) else {}
             box = tk.Frame(card, bg=self.chip, padx=10, pady=8)
@@ -1493,8 +1503,8 @@ class Desktop:
 
         # 4. Rules & platforms
         card = self._card(inner)
-        card.pack(fill="x", pady=(0, 8))
-        self.label(card, "Rules & platforms", 16, weight="bold").pack(anchor="w")
+        card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, card, "Rules & platforms", "shield")
         pipeline_doc = {}
         platforms_doc = {}
         if workspace_ui is not None:
@@ -1577,11 +1587,11 @@ class Desktop:
 
         # 5. Diagnostics
         card = self._card(inner)
-        card.pack(fill="x", pady=(0, 8))
-        self.label(card, "Configuration diagnostics", 16, weight="bold").pack(anchor="w")
+        card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, card, "Configuration diagnostics", "pulse")
         failures = editor.get("failures", 0)
         warnings = editor.get("warnings", 0)
-        self.label(card, f"{failures} failure(s) · {warnings} warning(s)", 12, self.muted).pack(anchor="w", pady=(2, 6))
+        self.label(card, f"Failures   {failures}     ·     Warnings   {warnings}", 12, self.muted).pack(anchor="w", pady=(2, 6))
         if editor.get("error"):
             self.label(card, "Workspace: " + str(editor.get("error")), 12, self.red,
                        justify="left", wraplength=900).pack(anchor="w", pady=1)
@@ -2004,39 +2014,57 @@ class Desktop:
         except (TypeError, ValueError):
             spend = 0.0
         inner = self._scrollable_page()
-        grid = tk.Frame(inner, bg=self.page)
-        grid.pack(fill="x", pady=(0, 8))
-        cards = [
-            ("Workspace health", "Healthy" if healthy else "Needs attention", self.green if healthy else self.amber),
-            ("Config failures / warnings", f"{failures} / {warnings}", self.red if failures else self.fg),
-            ("Database state", str(db_state), self.fg),
-            ("Dispatch gate / marker", f"{status.get('dispatch_gate', 'Unknown')} / {status.get('dispatch_marker', 'Unknown')}", self.fg),
-            ("Controls", f"dispatch {controls.get('dispatch', 'Unknown')} · schedule {controls.get('scheduled', 'Unknown')} · testing {controls.get('testing', 'Unknown')}", self.fg),
-            ("Providers configured", str(sum(1 for p in providers if isinstance(p, dict) and (p.get("configured") or p.get("local")))) + f" / {len(providers)}", self.fg),
-            ("Daily spend USD", f"${spend:.2f}", self.fg),
-            ("Campaign", "Running" if (isinstance(status.get("campaign"), dict) and status["campaign"].get("running")) else "Stopped", self.green if (isinstance(status.get("campaign"), dict) and status["campaign"].get("running")) else self.fg),
-        ]
-        for index, (name, value, color) in enumerate(cards):
-            row, col = divmod(index, 4)
-            grid.columnconfigure(col, weight=1, uniform="health")
-            cell = self.card_frame(grid, padx=14, pady=11)
-            cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
-            self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
-            self.label(cell, value, 13, color, "bold", justify="left", wraplength=210).pack(anchor="w", pady=(4, 0))
+        self.surface.landscape(self, inner, "Workspace health",
+                               "Local diagnostics, system status and reports.").pack(fill="x", pady=(0, 14))
+        configured = sum(1 for provider in providers if isinstance(provider, dict)
+                         and (provider.get("configured") or provider.get("local")))
+        self.surface.stats(self, inner, [
+            ("Workspace", "Healthy" if healthy else "Needs attention", self.green if healthy else self.amber),
+            ("Database", str(db_state), self.fg),
+            ("Providers configured", f"{configured} / {len(providers)}", self.fg),
+            ("Daily spend (USD)", f"${spend:.2f}", self.fg),
+        ])
+        panels = tk.Frame(inner, bg=self.page)
+        panels.pack(fill="x", pady=(0, 14))
+        panels.columnconfigure((0, 1), weight=1, uniform="health")
+        system = self._card(panels)
+        system.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        self.surface.heading(self, system, "System status", "shield")
+        running = isinstance(status.get("campaign"), dict) and status["campaign"].get("running")
+        for label, value in (
+            ("Campaign", "Running" if running else "Stopped"),
+            ("Dispatch gate", status.get("dispatch_gate", "Unknown")),
+            ("Dispatch marker", status.get("dispatch_marker", "Unknown")),
+            ("Dispatch", controls.get("dispatch", "Unknown")),
+            ("Schedule", controls.get("scheduled", "Unknown")),
+            ("Testing", controls.get("testing", "Unknown")),
+        ):
+            line = tk.Frame(system, bg=self.card)
+            line.pack(fill="x", pady=4)
+            self.label(line, label, 14, self.muted).pack(side="left")
+            self.label(line, str(value), 14, weight="bold", wraplength=235, justify="right").pack(side="right")
         actions = self._card(inner)
-        actions.pack(fill="x", pady=(0, 8))
-        self.label(actions, "Local maintenance and reports", 15, weight="bold").pack(anchor="w")
-        self.label(actions, "The Maintenance page opens a local loopback dashboard for health checks and reports. "
-                   "It is not browser automation.", 12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(2, 8))
+        actions.pack(fill="x", pady=(0, 10))
+        self.surface.heading(self, actions, "Local maintenance", "report")
+        self.label(actions, "Open the local dashboard in your browser or save a report on this computer.",
+                   14, self.muted).pack(anchor="w", pady=(0, 12))
         row = tk.Frame(actions, bg=self.card)
         row.pack(fill="x")
         self.button(row, "Maintenance page", self.browser, True, side="left", padx=(0, 8))
         self.button(row, "Export session JSON", self.save, side="left", padx=(0, 8))
         self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
-        self.button(row, "Setup guide", self.guide, side="left", padx=(0, 8))
-        diag_card = self._card(inner)
-        diag_card.pack(fill="x", pady=(0, 8))
-        self.label(diag_card, "Diagnostics snapshot", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        diag_card = self._card(panels)
+        diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        self.surface.heading(self, diag_card, "Diagnostics", "pulse")
+        counts = tk.Frame(diag_card, bg=self.card)
+        counts.pack(fill="x", pady=(4, 12))
+        for column, (name, value, color) in enumerate((
+                ("Failures", failures, self.red), ("Warnings", warnings, self.amber))):
+            counts.columnconfigure(column, weight=1, uniform="diag")
+            tile = self.surface.card(counts, self.soft, radius=13, padx=14, pady=12)
+            tile.grid(row=0, column=column, sticky="ew", padx=(10 if column else 0, 0))
+            self.label(tile, name, 13, self.muted).pack(anchor="w")
+            self.label(tile, str(value), 22, color if value else self.fg, "bold").pack(anchor="w")
         diagnostics_rows = []
         if isinstance(config.get("diagnostics"), list):
             diagnostics_rows = config["diagnostics"]
@@ -2048,21 +2076,21 @@ class Desktop:
             except Exception:
                 diagnostics_rows = []
         if not diagnostics_rows:
-            self.label(diag_card, "No diagnostics reported.", 12, self.muted).pack(anchor="w")
+            self.label(diag_card, "No diagnostics reported.", 14, self.muted).pack(anchor="w")
         for item in diagnostics_rows:
             if not isinstance(item, dict):
                 continue
             level = str(item.get("level") or "warn")
             color = self.red if level == "fail" else self.amber if level == "warn" else self.green
             message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
-            self.label(diag_card, message, 12, color, justify="left", wraplength=900).pack(anchor="w", pady=1)
+            self.label(diag_card, message, 12, color, justify="left", wraplength=385).pack(anchor="w", pady=1)
         missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
         if missing_env:
             self.label(diag_card, "Missing environment variable names: " + ", ".join(str(x) for x in missing_env),
-                       12, self.amber, justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
+                       12, self.amber, justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
         if status.get("error"):
             self.label(diag_card, "Status: " + str(status.get("error")), 12, self.amber,
-                       justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
+                       justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
 
 
 def main():
