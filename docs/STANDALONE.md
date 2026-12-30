@@ -81,6 +81,19 @@ not make model calls, contact targets or grant approval to submit anything.
   `status --json`, `board`, `approve`, `verify`, `prompt show`,
   `notify flush`, `run`, `sync`, `diff`, `campaign` or `campaign-status`.
 
+### Desktop provider defaults
+
+New desktop workspaces start with no providers, models or assigned credentials.
+The CLI example configuration is separate. Offline Cases need no keys.
+**Add provider** opens on **Custom** with empty fields. Entries marked
+**name only** are labels without connection settings. Changing presets clears
+any unsaved key in that dialog.
+
+For older workspaces, **Setup → Clear sample providers** appears only when
+the routing file matches the shipped example exactly. It asks for confirmation,
+keeps the private key file and preserves budgets and role constraints. It
+cannot reset customized routing or run while Setup has unsaved edits.
+
 ### GUI pages
 
 - **Setup**: edit providers/models/roles (`config/routing.yaml`), platforms
@@ -440,9 +453,10 @@ On a Linux x86-64 build machine use host Python 3.12 or 3.13 in a build
 virtual environment with Pillow, fonttools, Brotli, zstd, GNU tar and curl.
 `tools/build_native.py` extracts the Go toolchain pinned in
 `standalone/native/runtimes.json`; no host Go installation is required.
-Windows builds require `go-winres` to embed the CyberSnipe launcher icon
-and product metadata. The desktop sets separate window icons. Task Manager’s
-Details tab can still show the bundled Python interpreter as `pythonw.exe`.
+Windows builds use `go-winres` to set the CyberSnipe icon and description
+on the launcher and its private copy of the CPython GUI host. The host keeps
+its original filename, Python version, manifest and copyright. Task Manager’s
+Details tab still identifies the interpreter as `pythonw.exe`.
 Scene art falls back to PIL when `rsvg-convert` is unavailable. These are build tools only.
 
 ```sh

@@ -54,9 +54,10 @@ x86-64 build machine, use host Python 3.12 or 3.13 in a build virtual
 environment with Pillow, fonttools, Brotli, zstd, GNU tar and curl.
 `tools/build_native.py` extracts the Go toolchain pinned in
 `standalone/native/runtimes.json`, so no host Go installation is required.
-Windows builds require `go-winres` to embed the CyberSnipe launcher icon
-and product metadata. The desktop sets separate window icons. Task Manager’s
-Details tab can still show the bundled Python interpreter as `pythonw.exe`.
+Windows builds use `go-winres` to set the CyberSnipe icon and description
+on the launcher and its private copy of the CPython GUI host. The host keeps
+its original filename, Python version, manifest and copyright. Task Manager’s
+Details tab still identifies the interpreter as `pythonw.exe`.
 Scene art falls back to PIL when `rsvg-convert` is unavailable.
 
 ```sh

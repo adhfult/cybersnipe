@@ -410,7 +410,7 @@ def _setup_env_names_from_text(text: str) -> set[str]:
     return names
 
 
-def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
+def _setup_env_names(examples: dict[str, tuple[Path, bytes]], *, include_presets=True) -> list[str]:
     try:
         yaml_module = _yaml()
     except Exception:
@@ -423,7 +423,8 @@ def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
             except UnicodeDecodeError as exc:
                 raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml") from exc
             names.update(_setup_env_names_from_text(text))
-        names.update(known_api_key_envs())
+        if include_presets:
+            names.update(known_api_key_envs())
         return sorted(names)
     parsed: dict[str, dict] = {}
     for name in ("pipeline", "routing", "platforms"):
@@ -437,7 +438,7 @@ def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
             raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml")
         parsed[name] = data
 
-    names = set(known_api_key_envs())
+    names = set(known_api_key_envs()) if include_presets else set()
 
     def add(value) -> None:
         if isinstance(value, str) and value.strip():
@@ -576,11 +577,32 @@ def _setup_next_steps(ws: Path) -> list[str]:
     ]
 
 
-def _initialize_workspace_builtin(ws: Path) -> dict:
-    """Self-contained equivalent of ``bounty-hunter setup --json`` (no CLI import)."""
+def _unassigned_routing(template: bytes) -> bytes:
+    """Preserve budgets and role constraints, without selecting any provider."""
+    try:
+        yaml = _yaml()
+        routing = yaml.safe_load(template.decode("utf-8"))
+        routing["providers"] = {}
+        for role in routing["roles"].values():
+            for field in ("provider", "model", "candidates"):
+                role.pop(field, None)
+        return yaml.safe_dump(routing, sort_keys=False, allow_unicode=True).encode("utf-8")
+    except Exception:
+        raise _WorkspaceSetupError("unable to prepare empty desktop provider settings") from None
+
+
+def initialize_desktop_workspace(ws) -> dict:
+    return _initialize_workspace_builtin(_setup_workspace_path(ws), unassigned=True)
+
+
+def _initialize_workspace_builtin(ws: Path, *, unassigned=False) -> dict:
+    """Create only missing workspace files. CLI example setup remains independent."""
     try:
         examples = _setup_read_examples()
-        env_names = _setup_env_names(examples)
+        if unassigned:
+            source, routing = examples["routing"]
+            examples["routing"] = source, _unassigned_routing(routing)
+        env_names = _setup_env_names(examples, include_presets=not unassigned)
         env_template = _setup_env_template(env_names)
         ws_exists = _setup_dir_state(ws, "workspace")
         config_dir = ws / "config"
@@ -820,6 +842,31 @@ def _require_mapping_section(data: dict, section: str, *, entries_are_mappings: 
 
 
 # --- routing.yaml ----------------------------------------------------------
+
+def _routing_example():
+    return _read_regular_bytes(_setup_example_dir() / "routing.example.yaml", 2 * 1024 * 1024)
+
+
+def uses_example_routing(ws) -> bool:
+    try:
+        directory = _config_dir(ws, create=False)
+        return directory is not None and _read_regular_bytes(directory / "routing.yaml") == _routing_example()
+    except (OSError, ValueError, _WorkspaceSetupError):
+        return False
+
+
+def clear_example_routing(ws):
+    """Only opt in to removing an exact, unedited copy of the shipped example."""
+    directory = _config_dir(ws, create=False)
+    try:
+        example = _routing_example()
+        blank = _unassigned_routing(example)
+    except _WorkspaceSetupError as exc:
+        raise ValueError("Cannot verify the original sample.") from exc
+    if directory is None or _read_regular_bytes(directory / "routing.yaml") != example:
+        raise ValueError("These settings have changed. Your configuration was kept.")
+    _atomic_write_private(directory / "routing.yaml", blank, 0o600)
+
 
 def read_routing(ws) -> dict:
     directory = _config_dir(ws, create=False)
