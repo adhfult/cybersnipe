@@ -17,6 +17,16 @@ from tools.build_admin import sources
 from tools.export_bundle import ROOT, release_files
 
 
+@pytest.mark.parametrize("target", ["win64", "winarm"])
+def test_windows_launcher_cannot_omit_icon_or_metadata(tmp_path, monkeypatch, target):
+    from tools import build_native
+
+    monkeypatch.setattr(build_native.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="go-winres"):
+        build_native.build_target(tmp_path / target, target, {}, None, None, {}, None, "0.1", tmp_path, tmp_path)
+    assert not (tmp_path / target).exists()
+
+
 def test_runtime_pins_and_corrupt_cache(tmp_path):
     pins = json.loads((ROOT / "standalone/native/runtimes.json").read_bytes())
     assert pins.keys() == set(TARGETS) | {"go"}
@@ -626,7 +636,7 @@ def test_autonomy_readiness_ignores_unreferenced_missing_keys(tmp_path):
     }
     result = autonomy_view.readiness(base_status)
     assert result["ready"] is False
-    assert not any("Configure API keys" in blocker for blocker in result["blockers"])
+    assert not any("credentials" in blocker for blocker in result["blockers"])
     assert "UNUSED_CLOUD_API_KEY" not in json.dumps(result)
 
     missing_referenced = {
@@ -648,7 +658,10 @@ def test_autonomy_readiness_ignores_unreferenced_missing_keys(tmp_path):
             },
         ],
     }
+    missing_referenced["missing_env"] = ["UNUSED_CLOUD_API_KEY", "DEEPSEEK_API_KEY"]
     result_missing = autonomy_view.readiness(missing_referenced)
+    assert "DEEPSEEK_API_KEY" not in " ".join(result_missing["notes"])
+    assert any("Health" in note for note in result_missing["notes"])
     assert result_missing["ready"] is False
     assert any("DEEPSEEK_API_KEY" in blocker for blocker in result_missing["blockers"])
     assert "UNUSED_CLOUD_API_KEY" not in json.dumps(result_missing)
@@ -825,6 +838,36 @@ def test_desktop_shell_identity_and_reduced_motion(monkeypatch):
 
 
 @pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_windows_icon_is_applied_to_actual_window_on_map(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+    from standalone.native import surface
+
+    monkeypatch.setattr(surface, "sys", SimpleNamespace(platform="win32"))
+    root, icon = Mock(), Mock()
+    icon.subsample.side_effect = {4: "small", 2: "large"}.__getitem__
+    surface.window_icon(root, icon)
+    name, mapped = root.bind.call_args.args
+    assert name == "<Map>"
+    mapped(SimpleNamespace(widget=Mock()))
+    root.iconphoto.assert_called_once_with(True, icon)
+    mapped(SimpleNamespace(widget=root))
+    assert root.iconphoto.call_args_list == [call(True, icon), call(False, "small", "large", icon)]
+    root.unbind.assert_called_once_with("<Map>", root.bind.return_value)
+
+
+def test_provider_model_display_preserves_identifiers():
+    from standalone.native.desktop import model_label
+
+    example = "deepseek/deepseek-v4.1-f-lash"
+    assert model_label("deepseek", "deepseek-v4.1-f-lash") == example
+    assert model_label("DeepSeek", example) == example
+    assert model_label("gateway", example) == "gateway/" + example
+    assert model_label("", example) == example
+    assert model_label("gateway", "") == ""
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
 def test_landscape_resizes_and_cancels_motion_on_navigation():
     from types import SimpleNamespace
     import tkinter as tk
@@ -910,7 +953,8 @@ def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tm
         workspace_initialized=lambda _: True,
         workspace_status=lambda _: {"config": {"warnings": 2, "failures": 0, "diagnostics": [marker]},
                                     "error": marker, "log_tail": [marker]},
-        build_provider_editor_state=lambda _: {"providers": [{"name": "sample"}], "roles": {}},
+        build_provider_editor_state=lambda _: {"providers": [{"name": "sample"}],
+                                               "roles": {"test": {"provider": "sample", "model": "one"}}},
         read_pipeline=lambda _: {}, read_platforms=lambda _: {})
     monkeypatch.setitem(sys.modules, "workspace_ui", fake)
     monkeypatch.setattr(desktop.Desktop, "_schedule_refresh", lambda self: None)
@@ -931,8 +975,37 @@ def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tm
 
     try:
         app = desktop.Desktop(root, workspace, mode="live")
+        root.update()
+        header = app._header
+        logo_button = find(header, "Setup guide")
         app._show_page("setup")
         root.update()
+        assert app._header is header and logo_button.winfo_exists()
+        assert app._tabs["setup"].base == app.accent
+        assert app._tabs["autonomy"].base != app.accent
+        previous = find(root, "Add provider").photo
+        app.draw()
+        root.update()
+        assert find(root, "Add provider").photo is previous
+        assert app._header is header
+        with monkeypatch.context() as patch:
+            fetch = Mock()
+            patch.setattr(app, "_fetch_status", fetch)
+            app._auto_refresh()
+            fetch.assert_not_called()
+        import webbrowser
+        browse = Mock(return_value=True)
+        monkeypatch.setattr(webbrowser, "open_new_tab", browse)
+        for name, url in desktop.PLATFORM_HELP.items():
+            find(root, name).action()
+            browse.assert_called_with(url)
+        assert browse.call_count == 4
+        model = app._setup_role_widgets["test"]["model"]
+        assert find(root, "sample/one")
+        model.delete(0, "end")
+        model.insert(0, "sample/two")
+        assert find(root, "sample/two")
+        assert model.get() == "sample/two"
         secret = app._setup_provider_widgets["sample"]["api_key"]
         secret.insert(0, marker)
         field = next(w for w in app._setup_rule_widgets.values() if isinstance(w, tk.Entry))
@@ -945,6 +1018,7 @@ def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tm
             if app.page_name == "setup":
                 secret = app._setup_provider_widgets["sample"]["api_key"]
                 assert secret.get() == marker and secret.cget("show") == "*"
+                assert find(root, "sample/two")
                 assert next(w for w in app._setup_rule_widgets.values() if isinstance(w, tk.Entry)).get() == edited
         assert not app._can_leave_workspace()
         app._set_workspace(tmp_path / "other", save_preference=False)

@@ -26,6 +26,21 @@ def identify():
     return True
 
 
+def window_icon(root, icon):
+    root.iconphoto(True, icon)
+    if sys.platform != "win32":
+        return
+
+    # Tk's default icon belongs to the window class. The Windows shell can
+    # query the top-level HWND directly, which exists only after mapping.
+    def mapped(event):
+        if event.widget is root:
+            root.unbind("<Map>", binding)
+            root.iconphoto(False, icon.subsample(4), icon.subsample(2), icon)
+
+    binding = root.bind("<Map>", mapped, add="+")
+
+
 def motion_enabled():
     if os.environ.get("CYBERSNIPE_REDUCED_MOTION") == "1":
         return False
@@ -97,11 +112,25 @@ def _corner_pixels(outer, inner, radius, side):
                     for a in (row[::-1] if side & 1 else row))
 
 
+def _photo(master, factory, *args):
+    """Share common sizes and colors only within the owning Tk interpreter."""
+    root = master._root()
+    if not hasattr(root, "_surface_photo"):
+        @lru_cache(maxsize=128)
+        def render(draw, *params):
+            return draw(root, *params)
+        root._surface_photo = render
+    return root._surface_photo(factory, *args)
+
+
+def _corner(root, outer, inner, radius, side):
+    return ppm(root, radius, radius, _corner_pixels(outer, inner, radius, side))
+
+
 def corners(frame, outer, radius=16):
-    """Cache the pixel data, never Tk objects tied to a specific window."""
+    inner = frame.cget("background")
     for side, anchor in enumerate(("nw", "ne", "sw", "se")):
-        pixels = _corner_pixels(outer, frame.cget("background"), radius, side)
-        photo = ppm(frame, radius, radius, pixels)
+        photo = _photo(frame, _corner, outer, inner, radius, side)
         corner = tk.Label(frame, image=photo, bd=0, padx=0, pady=0, highlightthickness=0)
         corner.image = photo
         corner.place(relx=side & 1, rely=side >> 1, anchor=anchor, bordermode="outside")
@@ -128,10 +157,12 @@ class Pill(tk.Label):
     """A fixed hit target with interruptible hover, press and focus feedback."""
 
     def __init__(self, ui, parent, title, action, primary=False, enabled=True, compact=False):
-        self.face = font.Font(root=ui.root, family=ui.family, size=-13, weight="bold")
+        if not hasattr(ui, "button_font"):
+            ui.button_font = font.Font(root=ui.root, family=ui.family, size=-13, weight="bold")
+        self.face = ui.button_font
         self.outer = parent.cget("background")
-        neutral = ui.card if self.outer == ui.soft or (ui.light and self.outer == ui.page) else ui.soft
-        self.base = ui.accent if primary and enabled else neutral
+        self.neutral = ui.card if self.outer == ui.soft or (ui.light and self.outer == ui.page) else ui.soft
+        self.base = ui.accent if primary and enabled else self.neutral
         self.hover = ui.hover if primary else ui.edge
         self.motion = ui.motion
         self.height = 34 if compact else 38
@@ -141,13 +172,13 @@ class Pill(tk.Label):
         self.action = action
         self.pad = 26 if compact else 32
         width = max(self.height, self.face.measure(title) + self.pad)
-        self.photo = _pill(parent, width, self.height, self.outer, self.base, 1)
+        self.photo = _photo(parent, _pill, width, self.height, self.outer, self.base, 1)
         super().__init__(parent, text=title, image=self.photo, compound="center", width=width,
                          height=self.height, font=self.face, bg=self.outer, padx=0, pady=0, bd=0,
                          fg=(ui.active_text if primary else ui.fg) if enabled else ui.muted,
                          takefocus=enabled, highlightthickness=0, cursor="hand2" if enabled else "")
+        self.bind("<Configure>", lambda event: self.paint(event.width))
         if enabled:
-            self.bind("<Configure>", lambda _: self.paint())
             self.bind("<Enter>", lambda _: self.aim(1))
             self.bind("<Leave>", lambda _: self.aim(0))
             self.bind("<FocusIn>", lambda _: self.aim(1))
@@ -157,6 +188,13 @@ class Pill(tk.Label):
             for key in ("<Return>", "<space>"):
                 self.bind(key, lambda _: action())
             self.bind("<Destroy>", self.cleanup)
+
+    def select(self, ui, active):
+        """Switch a navigation tab in place, keeping focus and hover feedback."""
+        self.base = ui.accent if active else self.neutral
+        self.hover = ui.hover if active else ui.edge
+        self.configure(fg=ui.active_text if active else ui.fg)
+        self.paint()
 
     def configure(self, cnf=None, **kw):
         if "text" in kw:
@@ -178,12 +216,14 @@ class Pill(tk.Label):
         if pressed and 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height():
             self.action()
 
-    def paint(self):
-        width = max(self.height, self.winfo_width())
+    def paint(self, width=None):
+        width = max(self.height, width if width is not None else self.winfo_width())
         fill = mix(rgb(self.base), rgb(self.hover), min(1, max(0, self.value)))
         inset = 3 if self.pressed else 0 if self.value > .5 else 1
-        self.photo = _pill(self, width, self.height, self.outer, "#" + fill.hex(), inset)
-        super().configure(image=self.photo)
+        photo = _photo(self, _pill, width, self.height, self.outer, "#" + fill.hex(), inset)
+        if photo is not self.photo:
+            self.photo = photo
+            super().configure(image=photo)
 
     def aim(self, target):
         self.target = target
@@ -295,10 +335,14 @@ class Scroll:
             self.cancel()
         self.remaining += pixels
         if self.job is None:
+            self.last = time.monotonic() - .015
             self.tick()
 
     def tick(self):
-        delta = round(self.remaining * .36)
+        # Keep the same easing duration even if the window misses a frame.
+        now = time.monotonic()
+        delta = round(self.remaining * (1 - math.exp(-30 * (now - self.last))))
+        self.last = now
         if not delta:
             delta = round(self.remaining)
         self.canvas.yview_scroll(delta, "units")
