@@ -14,8 +14,9 @@ import sys
 import urllib.error
 import urllib.request
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from urllib.parse import urlsplit
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -24,6 +25,7 @@ from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
 from bounty_hunter.core.config_io import load_yaml_file
 from bounty_hunter.core.diagnostics import INPUT_ERRORS, dispatch_policy
+from bounty_hunter.core.env import load_workspace_env
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import Role, TaskRecord, TaskStatus, utc_now
 from bounty_hunter.core.notifications import NotificationDispatcher, NotificationOutbox
@@ -52,6 +54,12 @@ from bounty_hunter.roles.scout import ScoutRole
 from bounty_hunter.sandboxes.bwrap import USR_MERGE_LINKS, SandboxPolicyError
 from bounty_hunter.sandboxes.workspace import validate_case_id
 from bounty_hunter.security import contracts, fix_guard, proxy_manager
+from bounty_hunter.runtime import (
+    _build_dispatcher,
+    _build_registry,
+    _build_task_runner,
+    _locked_store,
+)
 
 
 def _default_workspace(workspace_arg: Optional[str] = None) -> Path:
@@ -521,229 +529,11 @@ def _run_doctor(args: argparse.Namespace) -> int:
     return 1 if has_fail else 0
 
 
-def _build_registry(
-    *,
-    fixtures_dir: Optional[Path] = None,
-    config: Optional[LoadedConfig] = None,
-) -> ProgramRegistry:
-    reg = ProgramRegistry()
-    if fixtures_dir is not None:
-        fdir = Path(fixtures_dir)
-        if (fdir / "huntr_catalog.json").is_file():
-            huntr_data = (fdir / "huntr_catalog.json").read_text(encoding="utf-8")
-            reg.register(
-                HuntrAdapter(fetcher=lambda url, **kw: (200, huntr_data) if "huntr.com" in url else (404, "{}")),
-                enabled=True,
-            )
-        if (fdir / "intigriti_programs.json").is_file():
-            ig_data = (fdir / "intigriti_programs.json").read_text(encoding="utf-8")
-            reg.register(
-                IntigritiAdapter(fetcher=lambda url, **kw: (200, ig_data) if "intigriti" in url else (404, "{}")),
-                enabled=True,
-            )
-        if (fdir / "yeswehack_programs.json").is_file():
-            ywh_data = (fdir / "yeswehack_programs.json").read_text(encoding="utf-8")
-            reg.register(
-                YesWeHackAdapter(fetcher=lambda url, **kw: (200, ywh_data) if "yeswehack" in url else (404, "{}")),
-                enabled=True,
-            )
-        if (fdir / "bugcrowd_engagements.json").is_file():
-            bc_data = (fdir / "bugcrowd_engagements.json").read_text(encoding="utf-8")
-            reg.register(
-                BugcrowdAdapter(fetcher=lambda url, **kw: (200, bc_data) if "bugcrowd" in url else (404, "{}")),
-                enabled=True,
-            )
-        return reg
-
-    plats_cfg = (config.platforms.get("platforms") if config else None) or {}
-
-    def _is_enabled(pid: str) -> bool:
-        entry = plats_cfg.get(pid)
-        if isinstance(entry, Mapping):
-            return bool(entry.get("enabled", True))
-        return True
-
-    direct_dir: Optional[Path] = None
-    dv_cfg = plats_cfg.get("direct_vendor")
-    if isinstance(dv_cfg, Mapping) and dv_cfg.get("programs_dir"):
-        raw_dir = Path(str(dv_cfg["programs_dir"]))
-        if not raw_dir.is_absolute() and config is not None:
-            cand = config.workspace / raw_dir
-            direct_dir = cand if cand.is_dir() else (config.config_dir.parent / raw_dir)
-        else:
-            direct_dir = raw_dir
-
-    adapters = (
-        ("hackerone", HackerOneAdapter()),
-        ("bugcrowd", BugcrowdAdapter()),
-        ("intigriti", IntigritiAdapter()),
-        ("yeswehack", YesWeHackAdapter()),
-        ("huntr", HuntrAdapter()),
-        ("immunefi", ImmunefiAdapter()),
-        ("hackenproof", HackenProofAdapter()),
-        ("direct_vendor", DirectVendorAdapter(programs_dir=direct_dir) if direct_dir is not None else DirectVendorAdapter()),
-    )
-    for pid, adapter in adapters:
-        reg.register(adapter, enabled=_is_enabled(pid))
-    return reg
 
 
-def _build_dispatcher(ws: Path, store: Store, config: LoadedConfig) -> NotificationDispatcher:
-    ncfg = config.pipeline.get("notifications") or {}
-    rel_log = str(ncfg.get("alerts_log") or "state/alerts.jsonl").strip()
-    alerts_path = Path(rel_log)
-    if not alerts_path.is_absolute():
-        alerts_path = ws / alerts_path
-    wh_url_env = str(ncfg.get("webhook_url_env") or "BOUNTY_ALERT_WEBHOOK_URL").strip()
-    wh_tok_env = str(ncfg.get("webhook_token_env") or "BOUNTY_ALERT_WEBHOOK_TOKEN").strip()
-    webhook_url = os.environ.get(wh_url_env, "").strip() or None if wh_url_env else None
-    webhook_token = os.environ.get(wh_tok_env, "").strip() if wh_tok_env else ""
-    outbox = NotificationOutbox(store)
-    return NotificationDispatcher(
-        outbox,
-        alerts_log=alerts_path,
-        webhook_url=webhook_url,
-        webhook_token=webhook_token,
-    )
 
 
-def _build_task_runner(
-    ws: Path,
-    store: Store,
-    fsm: StateMachine,
-    config: LoadedConfig,
-    *,
-    job_name: Optional[str] = None,
-    router: Optional[LLMRouter] = None,
-    registry: Optional[ProgramRegistry] = None,
-    proxy_mod: Any = None,
-) -> TaskRunner:
-    """Build a live fail-closed async TaskRunner wired to config, router, proxy manager, and roles."""
-    resolved_router = router or LLMRouter.from_dict(config.routing, store=store)
-    resolved_registry = registry or _build_registry(config=config)
-    pm = proxy_mod or proxy_manager
-    proxy_state_dir = ws / "state" / "researcher-proxies"
 
-    wd_cfg = config.pipeline.get("watchdog") or {}
-    watchdog = Watchdog(
-        warn_repeats=int(wd_cfg.get("action_loop_warn_repeats", 2)),
-        kill_repeats=int(wd_cfg.get("action_loop_kill_repeats", 3)),
-        max_idle_turns=int(wd_cfg.get("max_idle_turns", 6)),
-        transient_max_retries=int(wd_cfg.get("transient_max_retries", 3)),
-        permanent_max_retries=int(wd_cfg.get("permanent_max_retries", 0)),
-        backoff_base_seconds=float(wd_cfg.get("transient_backoff_base_seconds", 2.0)),
-    )
-    budget_scaler = BudgetScaler(**config.budget_scaler_kwargs())
-    researcher_role = ResearcherRole(
-        router=resolved_router,
-        watchdog=watchdog,
-        budget_scaler=budget_scaler,
-        store=store,
-        fsm=fsm,
-        job_name=job_name,
-        workspace=ws,
-        config=config,
-    )
-    pipeline = PipelineRunner(
-        registry=resolved_registry,
-        router=resolved_router,
-        store=store,
-        researcher=researcher_role,
-        job_name=job_name,
-        workspace=ws,
-        config=config,
-    )
-
-    async def _run_task(task: TaskRecord) -> TaskStatus:
-        case = store.get_case(task.case_id)
-        if case is None:
-            return TaskStatus.FAILED
-        case_dir = Path(case.workspace_path).resolve()
-        case_dir.mkdir(parents=True, exist_ok=True)
-        outbox = NotificationOutbox(store)
-
-        if task.role == Role.SCOUT:
-            res = await pipeline.scout.run(task.case_id, case_dir)
-            return TaskStatus.DONE if res.selected is not None or res.handoff_path is not None else TaskStatus.FAILED
-
-        if task.role == Role.RESEARCHER:
-            proxy_started = False
-            try:
-                scope_cand = case_dir / "researcher-scope.json"
-                if not scope_cand.is_file():
-                    scope_cand = case_dir / "scope.json"
-                if scope_cand.is_file():
-                    ok_proxy, _msg = pm.ensure_proxy(case_dir, scope_path=scope_cand, state_dir=proxy_state_dir)
-                    if not ok_proxy:
-                        return TaskStatus.BLOCKED
-                    proxy_started = True
-                res = await pipeline.researcher.run(task.case_id, case_dir, task_id=task.task_id)
-                if res.status == "finding":
-                    return TaskStatus.TRIAGE
-                if res.status == "blocked":
-                    return TaskStatus.BLOCKED
-                if res.status == "needs_pivot":
-                    return TaskStatus.NEEDS_PIVOT
-                return TaskStatus.DONE
-            finally:
-                if proxy_started:
-                    pm.stop_proxy(case_dir, state_dir=proxy_state_dir)
-
-        if task.role == Role.REVIEWER:
-            findings_dir = case_dir / "findings"
-            fdirs = sorted([p for p in findings_dir.iterdir() if p.is_dir()]) if findings_dir.is_dir() else []
-            if not fdirs:
-                return TaskStatus.BLOCKED
-            finding_dir = fdirs[0]
-            researcher_family = (
-                resolved_router.roles["researcher"].family
-                if "researcher" in resolved_router.roles
-                else "unknown"
-            )
-            rev = await pipeline.reviewer.run(
-                case_dir,
-                finding_dir,
-                case_id=task.case_id,
-                finding_id=finding_dir.name,
-                researcher_family=researcher_family,
-                task_id=task.task_id,
-            )
-            if rev.verdict == "pass":
-                outbox.enqueue(
-                    "review_passed",
-                    f"review_passed:{task.case_id}:{finding_dir.name}",
-                    {"case_id": task.case_id, "finding_id": finding_dir.name, "verdict": "pass"},
-                )
-                return TaskStatus.DONE
-            return TaskStatus.BLOCKED
-
-        if task.role == Role.SUBMITTER:
-            # Never infer a recipient or choose the first finding for the owner.
-            outbox.enqueue("submission_blocker", f"owner_approval:{task.case_id}:{task.task_id}",
-                           {"code": "owner_approval", "case_id": task.case_id,
-                            "message": "Manual review required. Verify the exact finding locally."})
-            return TaskStatus.BLOCKED
-
-        if task.role == Role.PLANNER:
-            await pipeline.planner.plan(case_dir, case_id=task.case_id, task_id=task.task_id)
-            return TaskStatus.DONE
-
-        return TaskStatus.FAILED
-
-    return _run_task
-
-
-@contextmanager
-def _locked_store(ws: Path, name: str):
-    with ExitStack() as stack:
-        try:
-            stack.enter_context(WorkspaceLock(ws, name))
-        except LockContentionError as exc:
-            print(f"SKIP: {exc}", file=sys.stderr)
-            yield None
-            return
-        with closing(Store(_db_path(ws))) as store:
-            yield store
 
 
 def _run_sync(args: argparse.Namespace) -> int:
@@ -990,6 +780,83 @@ def _run_orchestrator(args, ws, cfg) -> int:
         return 0
 
 
+def _run_campaign(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "enable", False)) and bool(getattr(args, "disable", False)):
+        result = {
+            "ok": False,
+            "status": "error",
+            "error": "--enable and --disable are mutually exclusive",
+            "cycles": 0,
+            "last_cycle": None,
+        }
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print("ERROR: --enable and --disable are mutually exclusive", file=sys.stderr)
+        return 1
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter import campaign as campaign_module
+
+        campaign_kwargs = {
+            "once": bool(getattr(args, "once", False)),
+            "interval": getattr(args, "interval", None),
+            "enable": bool(getattr(args, "enable", False)),
+            "disable": bool(getattr(args, "disable", False)),
+            "fixtures_dir": getattr(args, "fixtures_dir", None),
+            "max_leads": getattr(args, "max_leads", None),
+        }
+        job_name = getattr(args, "job", None)
+        if job_name:
+            campaign_kwargs["job_name"] = job_name
+        result = campaign_module.run_campaign(ws, **campaign_kwargs)
+    except KeyboardInterrupt:
+        result = {
+            "ok": True,
+            "status": "stopped",
+            "cycles": 0,
+            "last_cycle": None,
+        }
+    except Exception as exc:
+        result = {
+            "ok": False,
+            "status": "error",
+            "error": type(exc).__name__,
+            "cycles": 0,
+            "last_cycle": None,
+        }
+    if args.json:
+        print(json.dumps(result, indent=2, default=str))
+    else:
+        status = result.get("status", "error")
+        if result.get("ok"):
+            print(f"Campaign {status} (cycles={result.get('cycles', 0)}).")
+        else:
+            print(f"Campaign {status}: {result.get('error') or 'failed'}")
+    return 0 if result.get("ok") else 1
+
+
+def _run_campaign_status(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    # Validate the database binding through the read-only preview path first so
+    # malformed/legacy stores fail closed with the standard preview error.
+    with Store.preview(_db_path(ws)):
+        pass
+    from bounty_hunter import campaign as campaign_module
+
+    status = campaign_module.campaign_status(ws)
+    if args.json:
+        print(json.dumps(status, indent=2, default=str))
+    else:
+        runtime = status.get("campaign") if isinstance(status.get("campaign"), Mapping) else {}
+        print(
+            f"Workspace: {status.get('workspace')} | Ready: {status.get('ready')} | "
+            f"Dispatch: {status.get('dispatch_gate')} | Running: {runtime.get('running', False)} | "
+            f"Tasks: {status.get('tasks_total', 0)} | Findings: {len(status.get('findings') or [])}"
+        )
+    return 0
+
+
 def _run_status(args: argparse.Namespace) -> int:
     ws = _default_workspace(args.workspace)
     with Store.preview(_db_path(ws)) as store:
@@ -1010,6 +877,17 @@ def _run_status(args: argparse.Namespace) -> int:
             "programs_cash_paying": cash_count,
             "daily_spend_usd": round(daily_spend, 4),
         }
+    try:
+        from bounty_hunter import campaign as campaign_module
+
+        campaign_data = campaign_module.campaign_status(ws)
+        runtime = campaign_data.get("campaign") if isinstance(campaign_data, Mapping) else None
+        if isinstance(runtime, Mapping):
+            for key in ("running", "cycle", "last_cycle", "last_status", "last_error"):
+                campaign_data.setdefault(key, runtime.get(key))
+        payload["campaign"] = campaign_data
+    except Exception:
+        payload["campaign"] = None
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
@@ -1237,6 +1115,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--poll-interval", type=float, default=None)
     p_run.add_argument("--json", action="store_true")
 
+    p_campaign = sub.add_parser("campaign", help="Run the autonomous fail-closed campaign (discovery, qualification, enqueue, drain)")
+    p_campaign.add_argument("--workspace", help="Workspace root override")
+    p_campaign.add_argument("--once", action="store_true", help="Run exactly one campaign cycle")
+    p_campaign.add_argument("--enable", action="store_true", help="Explicitly enable dispatch before running")
+    p_campaign.add_argument("--disable", action="store_true", help="Explicitly disable dispatch and stop")
+    p_campaign.add_argument("--interval", type=float, default=None, help="Seconds between continuous cycles")
+    p_campaign.add_argument("--fixtures-dir", help="Offline platform fixtures directory")
+    p_campaign.add_argument("--max-leads", type=int, default=None, help="Cap leads enqueued per cycle")
+    p_campaign.add_argument("--job", default=None, help="Job name used in role prompt context")
+    p_campaign.add_argument("--json", action="store_true")
+
+    p_campaign_status = sub.add_parser("campaign-status", help="Read-only campaign, config, provider, and findings status")
+    p_campaign_status.add_argument("--workspace", help="Workspace root override")
+    p_campaign_status.add_argument("--json", action="store_true")
+
     p_status = sub.add_parser("status", help="Show board, worker, cost ledger, and catalog summary")
     p_status.add_argument("--workspace", help="Workspace root override")
     p_status.add_argument("--json", action="store_true")
@@ -1295,11 +1188,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if cmd == "setup":
         return _run_setup(args)
+    env_ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        load_workspace_env(env_ws)
+    except ValueError:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": "invalid_env"}))
+        else:
+            print("Invalid workspace .env file. Refusing to continue.", file=sys.stderr)
+        return 1
     if cmd == "doctor":
         return _run_doctor(args)
     if cmd == "sync":
         return _run_sync(args)
-    readers = {"diff": _run_diff, "status": _run_status, "board": _run_board}
+    if cmd == "campaign":
+        return _run_campaign(args)
+    readers = {
+        "diff": _run_diff,
+        "status": _run_status,
+        "board": _run_board,
+        "campaign-status": _run_campaign_status,
+    }
     if cmd in readers:
         try:
             return readers[cmd](args)

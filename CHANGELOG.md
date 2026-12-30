@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Add the desktop product workflow: workspace onboarding with a persisted
+  preference (`~/.cybersnipe/workspace.json`), Setup for providers, API keys
+  (stored only in the workspace `.env`, mode `0600`), roles, pipeline rules and
+  discovery lanes, Autonomy Start/Stop with live activity log and task/finding
+  metrics, and Findings, Health, Cases and Maintenance pages.
+- Add the autonomous campaign engine and `campaign` / `campaign-status` CLI
+  commands with fail-closed explicit dispatch opt-in (`--enable`/`--disable`
+  and a consistent dispatch marker), discovery lanes and per-cycle caps with
+  pinned source refs, LeadQueue qualification/ranking, case/task enqueue and
+  orchestrator drain. Public report submission remains approval-gated and is
+  never autonomous; safe defaults stay dispatch off, cron paused and active
+  testing off.
+- Add task progression and finding packet output. Load the workspace `.env`
+  in the GUI and direct CLI (existing environment variables take precedence);
+  systemd units continue to use `EnvironmentFile`. `setup` still creates only
+  `.env.example`.
+
 - Add offline project snapshots, tags, search, comparison history, reusable
   baselines and manual feedback export. Introduce a guided example and a
   two-step editor with pinned navigation. Skip unneeded desktop resources

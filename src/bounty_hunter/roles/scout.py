@@ -183,6 +183,8 @@ class ScoutRole:
         handles_by_platform: Optional[Mapping[str, Sequence[str]]] = None,
         day0_fresh_keys: Optional[Iterable[str]] = None,
         pinned_refs: Optional[Mapping[str, str]] = None,
+        program_key: Optional[str] = None,
+        target_asset: Optional[str] = None,
         hint: str = "",
         app_logic: Optional[bool] = None,
         max_candidates: int = 10,
@@ -201,22 +203,80 @@ class ScoutRole:
                 candidates=[],
             )
 
+        constrained_key = str(program_key or "").strip()
+        constrained_platform = ""
+        constrained_handle = ""
+        if constrained_key:
+            if ":" in constrained_key:
+                constrained_platform, constrained_handle = constrained_key.split(":", 1)
+            else:
+                return self._write_no_selection(
+                    case_id,
+                    case_dir,
+                    reason=f"invalid constrained program_key: {constrained_key!r}",
+                    candidates=[],
+                )
+            if constrained_platform not in enabled:
+                return self._write_no_selection(
+                    case_id,
+                    case_dir,
+                    reason=f"constrained platform {constrained_platform!r} is not enabled",
+                    candidates=[],
+                )
+        wanted_target = str(target_asset or "").strip().lower()
+
         fresh_keys = set(day0_fresh_keys or ())
         details: list[ProgramDetail] = []
         candidates_log: list[dict[str, Any]] = []
 
         for pid, adapter in enabled.items():
+            if constrained_platform and pid != constrained_platform:
+                continue
             if self.page_observer is not None and adapter.page_observer is None:
                 adapter.page_observer = self.page_observer
 
-            if handles_by_platform and pid in handles_by_platform:
+            if constrained_handle and (not handles_by_platform or pid not in handles_by_platform):
+                handles = [constrained_handle]
+            elif handles_by_platform and pid in handles_by_platform:
                 handles = list(handles_by_platform[pid])
             else:
                 summaries = adapter.sync_catalog(limit=max_candidates)
                 handles = [s.handle for s in summaries if s.offers_bounties]
 
+            if constrained_handle:
+                handles = [h for h in handles if h == constrained_handle]
             for handle in handles[:max_candidates]:
                 detail = adapter.fetch_program_detail(handle, allow_mirror_fallback=False)
+                if wanted_target:
+                    from bounty_hunter.roles._common import source_url_for_identifier
+
+                    asset_match = False
+                    for asset in detail.assets:
+                        candidates = {
+                            str(asset.identifier or "").strip().lower(),
+                            str(asset.origin or "").strip().lower(),
+                        }
+                        try:
+                            normalized = source_url_for_identifier(asset.identifier)
+                        except Exception:
+                            normalized = ""
+                        if normalized:
+                            candidates.add(normalized.lower())
+                        if wanted_target in candidates:
+                            asset_match = True
+                            break
+                    if not asset_match:
+                        candidates_log.append(
+                            {
+                                "platform": pid,
+                                "handle": handle,
+                                "program_key": detail.program_key,
+                                "eligible": False,
+                                "reason": f"target asset {target_asset!r} not in verified program scope",
+                                "day0_fresh": detail.program_key in fresh_keys,
+                            }
+                        )
+                        continue
                 verdict = self.registry.index_program(detail)
                 candidates_log.append(
                     {
@@ -297,16 +357,45 @@ class ScoutRole:
             handoff_path.write_text(json.dumps(handoff, indent=2) + "\n", encoding="utf-8")
             contracts.verify_scout_handoff(case_dir, case_id)
 
+            emitted_scope_hash = contracts.scope_hash(scope_dict)
+
             if self.store is not None:
                 self.store.upsert_program(detail)
+                existing_case = self.store.get_case(case_id)
+                metadata: dict[str, Any] = dict(existing_case.metadata) if existing_case else {}
+                metadata["program_key"] = detail.program_key
+                if target_asset:
+                    metadata["target_asset"] = str(target_asset)
+                if pinned_refs:
+                    metadata["pinned_refs"] = {str(k): str(v) for k, v in pinned_refs.items() if str(v).strip()}
+                target_ref = ""
+                for src in scope_dict.get("source_assets") or ():
+                    if not isinstance(src, Mapping):
+                        continue
+                    url = str(src.get("url") or "")
+                    if wanted_target and url.strip().lower() != wanted_target:
+                        continue
+                    ref = str(src.get("ref") or "").strip()
+                    if ref:
+                        target_ref = ref
+                        break
+                if target_ref:
+                    metadata["pinned_ref"] = target_ref
                 self.store.upsert_case(
                     CaseRecord(
                         case_id=case_id,
                         program_key=detail.program_key,
                         workspace_path=str(case_dir.resolve()),
-                        scope_hash=contracts.scope_hash(scope_dict),
-                        status="active",
-                        synthetic=case_id.startswith("synthetic-"),
+                        scope_hash=emitted_scope_hash,
+                        status=existing_case.status if existing_case else "active",
+                        synthetic=(
+                            existing_case.synthetic
+                            if existing_case is not None
+                            else case_id.startswith("synthetic-")
+                        ),
+                        created_at=existing_case.created_at if existing_case else utc_now(),
+                        updated_at=utc_now(),
+                        metadata=metadata,
                     )
                 )
 

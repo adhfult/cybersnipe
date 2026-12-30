@@ -13,13 +13,24 @@ This guide walks you from a clean machine to a working CyberSnipe installation w
 ## Desktop beta / full CLI quick start (no Hermes)
 
 If you are testing the desktop beta or using the full CLI without Hermes
-profiles, start with [Desktop beta](STANDALONE.md#desktop-beta). The same
-launcher runs the full CLI:
+profiles, start with [Desktop beta](STANDALONE.md#desktop-beta). Open the app to
+create or select a workspace (default `~/bounty-workspace`; the preference is
+persisted in `~/.cybersnipe/workspace.json`). Use the GUI **Setup** page to
+configure providers, models and roles, platforms and rules, discovery lanes and
+API keys; keys are stored only in the workspace `.env` (mode `0600`), never in
+YAML. Use the **Autonomy** page to **Start** or **Stop** an autonomous campaign
+and watch the live activity log, task/finding metrics and **Findings** page.
+Public report submission is never autonomous and always requires explicit
+per-report owner approval.
+
+The same launcher runs the full CLI:
 
 ```sh
 ./CyberSnipe setup --workspace ~/bounty-workspace
 ./CyberSnipe doctor --workspace ~/bounty-workspace
 ./CyberSnipe status --json
+./CyberSnipe campaign --workspace ~/bounty-workspace --once
+./CyberSnipe campaign-status --workspace ~/bounty-workspace --json
 ```
 
 From a source checkout, use
@@ -30,16 +41,19 @@ or, after an editable `pip install -e .`,
 `setup` copies safe config examples into the workspace `config/`
 (`pipeline.yaml`, `routing.yaml`, `platforms.yaml`, `harnesses.yaml`,
 `sandboxes.yaml`), creates `.env.example` with variable names only and
-`prompts/`. It never overwrites existing files, supports `--dry-run` and
-`--json`, writes no secrets, leaves dispatch and active testing off, and does
-not create `state/`.
+`prompts/`. It never creates `.env`, never overwrites existing files, supports
+`--dry-run` and `--json`, writes no secrets, leaves dispatch and active testing
+off, and does not create `state/`. The workspace `.env` is loaded by the GUI
+and direct CLI (existing environment variables take precedence), and systemd
+units also load it via `EnvironmentFile`; never commit real values.
 
 Where settings live in the workspace:
 
 - `config/routing.yaml`: model providers and per-role models. Credentials are
   environment variables named by `api_key_env` (for example
   `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key.
-  Never put secrets in YAML.
+  The GUI **Setup** page writes keys only to the workspace `.env` (mode
+  `0600`). Never put secrets in YAML.
 - `config/harnesses.yaml`: execution harnesses (`native` default, `hermes`,
   `opencode`, `acp_t3`, `generic_cli`) and `mcp_server` tools including
   `browser_job`. External CLIs and accounts are installed separately and stay
@@ -50,11 +64,14 @@ Where settings live in the workspace:
   names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`), payability
   rules and mirrors.
 - `config/pipeline.yaml`: autonomy and safety flags (`dispatch_enabled: false`,
-  `cron_paused: true`, `allow_active_testing_default: false`), jobs and prompt
-  overlays, budgets, concurrency and notifications.
-- `.env.example`: copy to a private `.env` (mode `0600`) for the systemd units
-  in `ops/systemd/`, which load `~/bounty-workspace/.env`, or export variables
-  in your shell for direct CLI use; never commit real values.
+  `cron_paused: true`, `allow_active_testing_default: false`), optional
+  `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets,
+  concurrency and notifications.
+- `.env.example`: generated template of variable names only; `setup` never
+  creates `.env`. Copy it to a private `.env` (mode `0600`). The GUI and direct
+  CLI load the workspace `.env` (existing environment variables take
+  precedence), and systemd units in `ops/systemd/` load
+  `~/bounty-workspace/.env` via `EnvironmentFile`; never commit real values.
 - `prompts/` or `config/prompts/`: optional local prompt overlays; `prompt show`
   previews composed prompts.
 
@@ -63,6 +80,33 @@ maintenance dashboard on `127.0.0.1` with username `maintenance`; it is not
 browser automation. Browser automation is separate: Lightpanda configured by
 the `browser_lp` sandbox profile and the `browser_job` tool, with an on-demand
 Chromium fallback. See [Desktop beta](STANDALONE.md#desktop-beta) for details.
+
+### Autonomous campaign
+
+The autonomous campaign is fail-closed and requires explicit dispatch opt-in:
+
+```sh
+# One pass, status, and explicit opt-in/opt-out
+./CyberSnipe campaign --workspace ~/bounty-workspace --once
+./CyberSnipe campaign-status --workspace ~/bounty-workspace --json
+./CyberSnipe campaign --workspace ~/bounty-workspace --enable
+./CyberSnipe campaign --workspace ~/bounty-workspace --disable
+```
+
+`campaign` runs scope sync and enabled discovery lanes (Day-0 scope diff,
+verified source-asset recon, cached AST sweep, fix-bypass and optional
+advisory/JS lanes), qualifies and ranks leads in `LeadQueue`, enqueues
+cases/tasks and drains the orchestrator. It accepts `--once`, `--enable` or
+`--disable`, `--interval N`, `--fixtures-dir DIR`, `--max-leads N` and `--json`.
+`--enable` (or GUI **Start** confirmation) writes `pipeline.dispatch_enabled:
+true` and the consistent `state/scout_dispatch.enabled` marker; a missing,
+malformed or disagreeing marker blocks the CLI. Safe defaults stay
+`dispatch_enabled: false`, `cron_paused: true` and
+`allow_active_testing_default: false`. Discovery lanes/caps are configured in
+the optional `discovery:` section of `config/pipeline.yaml`; source assets
+require exact pinned refs (tag/commit) via `pinned_refs` and unpinned assets
+fail closed. Public report submission is never autonomous and always requires
+owner approval.
 
 Tracks 1–3 below are for legacy Hermes profile installs (`profiles/`,
 `install.sh`, `sync_profiles.sh`) and keep cron paused and live dispatch off by

@@ -193,7 +193,7 @@ class ResearcherRole:
                 task = self.store.get_task(task_id)
                 if task is not None and task.status == TaskStatus.RUNNING:
                     self.fsm.transition(task_id, TaskStatus.VALIDATING)
-                    target_status = TaskStatus.DONE if finding_confirmed else TaskStatus.FAILED
+                    target_status = TaskStatus.TRIAGE if finding_confirmed else TaskStatus.FAILED
                     self.fsm.transition(
                         task_id,
                         target_status,
