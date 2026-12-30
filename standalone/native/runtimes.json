@@ -5,6 +5,13 @@
     "licenses": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-pgo-full.tar.zst",
       "sha256": "3a46491073f9dfbd0174fc62cba52e0432e17becc531a5cb8e3502e9000540d8"
+    },
+    "chromium_headless_shell": {
+      "version": "159.0.8154.112",
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-headless-shell-win64.zip",
+      "sha256": "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
+      "license_member": "chrome-headless-shell-win64/LICENSE.headless_shell",
+      "license_sha256": "2fb12745d3545346db8cc66adad16ddcbe122a23faa52d8199e6f5b03b813916"
     }
   },
   "winarm": {
@@ -13,6 +20,13 @@
     "licenses": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-pc-windows-msvc-pgo-full.tar.zst",
       "sha256": "40b3c78a9a6804448d6229053abfe679b5f3619b2e31e2dcec2de3e87161d34a"
+    },
+    "chromium_headless_shell": {
+      "version": "159.0.8154.112",
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/win64/chrome-headless-shell-win64.zip",
+      "sha256": "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
+      "license_member": "chrome-headless-shell-win64/LICENSE.headless_shell",
+      "license_sha256": "2fb12745d3545346db8cc66adad16ddcbe122a23faa52d8199e6f5b03b813916"
     }
   },
   "mac": {
@@ -21,6 +35,15 @@
     "licenses": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-apple-darwin-pgo%2Blto-full.tar.zst",
       "sha256": "b6f820dda322f480ac51012a3ea5ae5ea3a6bfb805dcd6869421e18c20d237f9"
+    },
+    "lightpanda": {
+      "version": "1.0.11",
+      "url": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-x86_64-macos",
+      "sha256": "3e7f8263e25054db26b8c666ea1c6628aa077190686737d2474baaa47c33d340",
+      "license": {
+        "url": "https://raw.githubusercontent.com/lightpanda-io/browser/1.0.11/LICENSE",
+        "sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+      }
     }
   },
   "macarm": {
@@ -29,6 +52,15 @@
     "licenses": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-pgo%2Blto-full.tar.zst",
       "sha256": "6ad47cac88184b0b23167ac7554c3a11f73f455c0df8420f4c32ec18a992759a"
+    },
+    "lightpanda": {
+      "version": "1.0.11",
+      "url": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-aarch64-macos",
+      "sha256": "0abcfce928daa82d7ff7235351abc5b3f4fe906f5ce7a87d3765cced1e01ca53",
+      "license": {
+        "url": "https://raw.githubusercontent.com/lightpanda-io/browser/1.0.11/LICENSE",
+        "sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+      }
     }
   },
   "linux": {
@@ -37,6 +69,15 @@
     "licenses": {
       "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-unknown-linux-gnu-pgo%2Blto-full.tar.zst",
       "sha256": "c7446c04b81330391f2c1da0a72bc83fef5ecb125f66e3de584d0955ce11143a"
+    },
+    "lightpanda": {
+      "version": "1.0.11",
+      "url": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-x86_64-linux-musl",
+      "sha256": "4ca13ed80b1c0d5b144405874e17561bc3fac99ed2d8d64458ebc2d591f2e42e",
+      "license": {
+        "url": "https://raw.githubusercontent.com/lightpanda-io/browser/1.0.11/LICENSE",
+        "sha256": "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+      }
     }
   },
   "go": {

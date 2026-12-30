@@ -15,16 +15,24 @@ generated claims, file contents, remote model services and exported artifacts
 as untrusted. The standalone maintenance wheel and the local dashboard do not
 run agents. The full desktop beta packages the full application and its CLI,
 where agents and external adapters can run under the controls below. It ships
-no credentials, live targets, external tools or browser binaries; the operator
-supplies and isolates those separately.
+no credentials, live targets or external tools; Linux x64 and macOS Intel/Apple
+Silicon builds also bundle the pinned Lightpanda 1.0.11 browser runtime
+(AGPL-3.0), while Windows x64 and ARM64 builds bundle Chromium Headless Shell
+159.0.8154.112 (Chrome for Testing; Windows ARM64 uses the x64 build via
+Windows emulation). Full Chromium/Edge and other external browser binaries
+remain operator-supplied and are isolated separately.
 
 ## Data flow and boundaries
 
 1. The full application reads local policy and stores case state, evidence
    references, program metadata and owner decisions. External data may be
    stale or misleading. Reviewers must check authorization independently.
-   The desktop beta bundles the runtime and application code but not
-   credentials, browser binaries, sandboxes or external tools; sync, intel and
+   The desktop beta bundles the runtime and application code, the pinned
+   Lightpanda 1.0.11 browser runtime on Linux x64 and macOS Intel/Apple Silicon
+   (AGPL-3.0), and Chromium Headless Shell 159.0.8154.112 on Windows x64 and
+   ARM64 (Chrome for Testing; Windows ARM64 uses the x64 build via Windows
+   emulation). It does not bundle credentials, full Chromium/Edge or other
+   external browser binaries, sandboxes or external tools; sync, intel and
    model calls require operator-supplied network access and credentials.
 2. The approval store checks the case, finding, current program, scope and
    decision, recipient and approved material digest under a SQLite write lock. A terminal owner decision cannot be

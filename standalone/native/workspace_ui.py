@@ -572,7 +572,7 @@ def _setup_next_steps(ws: Path) -> list[str]:
         f"Preview commands: ./CyberSnipe sync, status, board, prompt show (use --workspace {ws}).",
         "Autonomy stays off until explicitly enabled: dispatch_enabled=false, cron_paused=true, allow_active_testing_default=false.",
         "Public report submission is never autonomous; independent review and explicit owner approval are required.",
-        "Browser automation is separate from the GUI Maintenance page; Lightpanda/Chromium binaries are external.",
+        "Browser automation is separate from the GUI Maintenance page; desktop builds bundle Lightpanda on Linux and macOS and Chromium Headless Shell on Windows, while full Chromium is external.",
     ]
 
 

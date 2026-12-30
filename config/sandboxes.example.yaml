@@ -3,10 +3,20 @@
 # Profiles and toolchains cover scout_ro, source_*, web3_foundry, browser_lp,
 # reviewer_ro and submitter_ro.
 # PYTHONSAFEPATH=1 and --clearenv are always enforced on every profile.
-# `browser_lp` uses the Lightpanda engine (`browser_engine: lightpanda`). The
-# Lightpanda binary is expected at ~/.local/bin/lightpanda or on PATH. Chromium
-# is an on-demand fallback only for visual or parser needs. Browser binaries
-# and external tools are not bundled and must be installed separately.
+# `browser_lp` uses the Lightpanda engine (`browser_engine: lightpanda`).
+# Linux x64 and macOS desktop builds bundle Lightpanda 1.0.11 at
+# <runtime>/bin/lightpanda; the launcher sets CYBERSNIPE_BUNDLED_BIN and
+# prepends that directory to PATH. Lookup order: explicit path,
+# CYBERSNIPE_BUNDLED_BIN/lightpanda, ~/.local/bin/lightpanda, then PATH.
+# Windows desktop builds do not bundle Lightpanda (no official Windows
+# release). Windows x64 and ARM64 desktop builds bundle Chromium Headless Shell
+# 159.0.8154.112 (Chrome for Testing; Windows ARM64 uses the x64 build via
+# Windows emulation) at <runtime>/browser/chrome-headless-shell/
+# chrome-headless-shell.exe; the launcher sets CYBERSNIPE_BUNDLED_CHROMIUM.
+# When Lightpanda is unavailable (including all Windows builds), browser jobs
+# fall back to Chromium/Chromium Headless Shell. Full Chromium/Edge is an
+# on-demand fallback for visual or parser needs and, like other external tools,
+# is not bundled and must be installed separately.
 
 defaults:
   network_namespace: unshared

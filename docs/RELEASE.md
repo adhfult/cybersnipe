@@ -64,16 +64,35 @@ python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/des
 (cd dist/desktop-full && sha256sum -c SHA256SUMS)
 ```
 
+`--fetch` also fetches the pinned Lightpanda binaries and license for
+Linux/macOS targets and the pinned Chromium Headless Shell archive for Windows
+targets listed in `standalone/native/runtimes.json`; offline rebuilds from
+populated cache files need those files too. Windows builds have no Lightpanda
+asset because there is no official Windows release; both Windows x64 and ARM64
+targets use the pinned win64 Chromium Headless Shell archive (ARM64 via
+Windows emulation).
+
 The output directory must contain `CyberSnipe-Beta-Windows-x64.exe`,
 `CyberSnipe-Beta-Windows-ARM64.exe`, `CyberSnipe-Beta-Mac-Intel.zip`,
 `CyberSnipe-Beta-Mac-Apple-Silicon.zip`, `CyberSnipe-Beta-Linux-x64.tar.gz`
-and `SHA256SUMS`. The launcher opens the local case/health dashboard with no
+and `SHA256SUMS`. Linux x64 and macOS Intel/Apple Silicon builds bundle the
+pinned Lightpanda 1.0.11 runtime at `bin/lightpanda` (AGPL-3.0; source
+<https://github.com/lightpanda-io/browser/tree/1.0.11>, license text in
+[Lightpanda.md](licenses/Lightpanda.md)) plus `notices/Lightpanda.txt`.
+Windows x64 and ARM64 builds bundle Chromium Headless Shell 159.0.8154.112
+from Chrome for Testing at
+`browser/chrome-headless-shell/chrome-headless-shell.exe` (BSD-3-Clause with
+third-party notices; short attribution in
+[ChromiumHeadlessShell.md](licenses/ChromiumHeadlessShell.md), full license and
+notices in `notices/ChromiumHeadlessShell.txt`; Windows ARM64 uses the x64
+build via Windows emulation). The
+launcher opens the local case/health dashboard with no
 arguments or `--gui`, runs the GUI self-test with `--self-test`, and passes any
 other arguments to the full `bounty-hunter` CLI. Desktop smoke tests cover the
 dashboard, sample case workflow and packaged CLI. Network access, credentials,
-browser binaries, OS sandboxes and external tools are operator-supplied and not
-bundled; live integrations and submissions are not exercised by desktop smoke
-tests. Public submission remains approval-gated and never autonomous. On
+full Chromium/Edge, OS sandboxes and other external tools are operator-supplied
+and not bundled; live integrations and submissions are not exercised by desktop
+smoke tests. Public submission remains approval-gated and never autonomous. On
 Windows the launcher attaches to the parent console for CLI commands when one
 is available; use WSL, Linux or macOS for an interactive terminal if needed.
 See the [desktop beta](STANDALONE.md#desktop-beta).

@@ -1,4 +1,4 @@
-"""Dual-layer scope-enforced browser plane (Lightpanda 1.0.3, LightHttp, RAM-capped Chromium)."""
+"""Dual-layer scope-enforced browser plane (Lightpanda 1.0.11, LightHttp, RAM-capped Chromium)."""
 
 from bounty_hunter.browser.actions import (
     VALID_ACTIONS,

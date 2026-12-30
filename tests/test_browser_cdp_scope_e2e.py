@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -359,6 +360,53 @@ class TestCDPWebSocketClient(unittest.TestCase):
                 unix_srv.stop()
                 tcp_srv.stop()
 
+    def test_connect_wraps_timeout_and_cleans_up_stalled_handshake(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient, CDPConnectionError
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = Path(td) / "stall.sock"
+
+            async def _run() -> None:
+                closed = asyncio.Event()
+
+                async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    try:
+                        await reader.readuntil(b"\r\n\r\n")
+                        await reader.read()
+                    except (asyncio.IncompleteReadError, ConnectionError):
+                        pass
+                    finally:
+                        writer.close()
+                        try:
+                            await writer.wait_closed()
+                        except OSError:
+                            pass
+                        closed.set()
+
+                server = await asyncio.start_unix_server(_handle, path=str(sock_path))
+                try:
+                    with self.assertRaises(CDPConnectionError):
+                        await CDPClient.connect_unix(sock_path, timeout=0.1)
+                    await asyncio.wait_for(closed.wait(), timeout=1.0)
+                finally:
+                    server.close()
+                    await server.wait_closed()
+
+                with mock.patch(
+                    "bounty_hunter.browser.cdp.asyncio.open_unix_connection",
+                    side_effect=asyncio.TimeoutError,
+                ):
+                    with self.assertRaises(CDPConnectionError):
+                        await CDPClient.connect_unix(sock_path, timeout=0.1)
+                with mock.patch(
+                    "bounty_hunter.browser.cdp.asyncio.open_connection",
+                    side_effect=asyncio.TimeoutError,
+                ):
+                    with self.assertRaises(CDPConnectionError):
+                        await CDPClient.connect_tcp("127.0.0.1", 9, timeout=0.1)
+
+            asyncio.run(_run())
+
 
 class TestCDPScopeInterceptor(unittest.TestCase):
     def _run_paused(
@@ -571,6 +619,7 @@ class TestActionsAndEngines(unittest.TestCase):
             "--disable-sync",
             "--disable-default-apps",
             "--mute-audio",
+            "--password-store=basic",
         ):
             self.assertIn(flag, argv)
         self.assertIs(eng.semaphore, CHROMIUM_SEMAPHORE)
@@ -623,6 +672,511 @@ class TestActionsAndEngines(unittest.TestCase):
             self.assertEqual(events, ["enter-0", "exit-0", "enter-1", "exit-1"])
 
         asyncio.run(_check_sem_and_teardown())
+
+
+class TestLightpandaStartupAndDiscovery(unittest.TestCase):
+    @staticmethod
+    def _touch_exec(path: Path, *, executable: bool = True) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755 if executable else 0o644)
+        return path
+
+    @staticmethod
+    def _fake_proc(*, returncode: int | None = None, stderr: bytes = b"") -> Any:
+        class _FakeProc:
+            def __init__(self) -> None:
+                self._returncode = returncode
+                self.stderr = io.BytesIO(stderr) if stderr is not None else None
+                self.terminated = False
+                self.killed = False
+
+            def poll(self) -> int | None:
+                return self._returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._returncode = 0
+
+            def kill(self) -> None:
+                self.killed = True
+                self._returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int | None:
+                return self._returncode
+
+        return _FakeProc()
+
+    def test_find_lightpanda_binary_precedence_and_executable_checks(self) -> None:
+        from bounty_hunter.browser.engine import find_lightpanda_binary
+
+        name = "lightpanda.exe" if os.name == "nt" else "lightpanda"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            explicit = self._touch_exec(root / "explicit" / name)
+            non_exec_explicit = self._touch_exec(root / "nonexec-explicit" / name, executable=False)
+            bundled_dir = root / "bundled"
+            bundled = self._touch_exec(bundled_dir / name)
+            home = root / "home"
+            local = self._touch_exec(home / ".local" / "bin" / name)
+            path_dir = root / "pathbin"
+            path_bin = self._touch_exec(path_dir / name)
+            base_env = {
+                "CYBERSNIPE_BUNDLED_BIN": str(bundled_dir),
+                "HOME": str(home),
+                "PATH": str(path_dir),
+            }
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(find_lightpanda_binary(str(explicit)), str(explicit))
+                self.assertEqual(find_lightpanda_binary(), str(bundled))
+                if os.name != "nt":
+                    # Non-executable explicit files are rejected in favor of the bundled runtime.
+                    self.assertEqual(find_lightpanda_binary(str(non_exec_explicit)), str(bundled))
+                    # Directories are rejected too.
+                    self.assertEqual(find_lightpanda_binary(str(explicit.parent)), str(bundled))
+
+                os.environ.pop("CYBERSNIPE_BUNDLED_BIN", None)
+                self.assertEqual(find_lightpanda_binary(), str(local))
+
+                if os.name != "nt":
+                    bundled.chmod(0o644)
+                    local.chmod(0o644)
+                    self.assertEqual(find_lightpanda_binary(), str(path_bin))
+                    local.chmod(0o755)
+                    os.environ["CYBERSNIPE_BUNDLED_BIN"] = str(bundled_dir)
+                    self.assertEqual(find_lightpanda_binary(), str(local))
+                    os.environ.pop("CYBERSNIPE_BUNDLED_BIN", None)
+
+                local.unlink()
+                self.assertEqual(find_lightpanda_binary(), str(path_bin))
+
+                path_bin.unlink()
+                self.assertIsNone(find_lightpanda_binary())
+
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(home), "PATH": str(path_dir)},
+                clear=True,
+            ):
+                self.assertIsNone(find_lightpanda_binary(str(non_exec_explicit)))
+                self.assertIsNone(find_lightpanda_binary(str(explicit.parent)))
+                self.assertIsNone(find_lightpanda_binary(str(root / "missing" / name)))
+
+    def test_lightpanda_start_retries_transient_cdp_connection_error(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient, CDPConnectionError
+        from bounty_hunter.browser.engine import LightpandaEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._fake_proc()
+            fake_client = mock.Mock()
+            fake_client.close = mock.AsyncMock()
+            attempts: list[tuple[str, float]] = []
+
+            async def _fake_connect(socket_path: Any, *, path: str = "/", timeout: float = 10.0) -> Any:
+                attempts.append((str(socket_path), timeout))
+                if len(attempts) < 3:
+                    raise CDPConnectionError("Connection refused")
+                return fake_client
+
+            engine = LightpandaEngine(
+                case_name="lp-retry",
+                state_dir=Path(td) / "state",
+                allow_loopback_http=True,
+                startup_timeout=2.0,
+            )
+
+            async def _run() -> None:
+                await engine.start()
+                self.assertEqual(len(attempts), 3)
+                self.assertIs(engine._client, fake_client)
+                self.assertIs(engine._proc, proc)
+                await engine.stop()
+                self.assertIsNone(engine._client)
+                self.assertIsNone(engine._proc)
+
+            with mock.patch(
+                "bounty_hunter.browser.engine.find_lightpanda_binary",
+                return_value="/fake/lightpanda",
+            ), mock.patch(
+                "bounty_hunter.browser.engine.subprocess.Popen",
+                return_value=proc,
+            ) as popen, mock.patch(
+                "bounty_hunter.browser.engine.proxy_manager._is_socket",
+                return_value=True,
+            ), mock.patch.object(CDPClient, "connect_unix", side_effect=_fake_connect):
+                asyncio.run(_run())
+
+            popen.assert_called_once()
+            self.assertTrue(proc.terminated)
+            fake_client.close.assert_awaited_once()
+
+    def test_lightpanda_start_timeout_cleans_up_process_and_socket(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient, CDPConnectionError
+        from bounty_hunter.browser.engine import EngineUnavailableError, LightpandaEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._fake_proc()
+            attempts: list[float] = []
+
+            async def _always_refuse(socket_path: Any, *, path: str = "/", timeout: float = 10.0) -> Any:
+                attempts.append(timeout)
+                raise CDPConnectionError("Connection refused")
+
+            engine = LightpandaEngine(
+                case_name="lp-timeout",
+                state_dir=Path(td) / "state",
+                allow_loopback_http=True,
+                startup_timeout=0.15,
+            )
+
+            with mock.patch(
+                "bounty_hunter.browser.engine.find_lightpanda_binary",
+                return_value="/fake/lightpanda",
+            ), mock.patch(
+                "bounty_hunter.browser.engine.subprocess.Popen",
+                return_value=proc,
+            ), mock.patch(
+                "bounty_hunter.browser.engine.proxy_manager._is_socket",
+                return_value=True,
+            ), mock.patch.object(CDPClient, "connect_unix", side_effect=_always_refuse):
+                with self.assertRaises(EngineUnavailableError) as ctx:
+                    asyncio.run(engine.start())
+
+            self.assertIn("CDP connection failed", str(ctx.exception))
+            self.assertIn("Connection refused", str(ctx.exception))
+            self.assertGreaterEqual(len(attempts), 2)
+            self.assertTrue(all(t > 0 for t in attempts))
+            self.assertIsNone(engine._client)
+            self.assertIsNone(engine._proc)
+            self.assertIsNone(engine.cdp_socket)
+            self.assertTrue(proc.terminated)
+            self.assertTrue(proc.stderr.closed)
+
+    def test_lightpanda_start_early_exit_surfaces_stderr_and_cleans_up(self) -> None:
+        from bounty_hunter.browser.engine import EngineUnavailableError, LightpandaEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            proc = self._fake_proc(returncode=1, stderr=b"fatal: cannot bind socket")
+            engine = LightpandaEngine(
+                case_name="lp-early-exit",
+                state_dir=Path(td) / "state",
+                allow_loopback_http=True,
+                startup_timeout=1.0,
+            )
+
+            with mock.patch(
+                "bounty_hunter.browser.engine.find_lightpanda_binary",
+                return_value="/fake/lightpanda",
+            ), mock.patch(
+                "bounty_hunter.browser.engine.subprocess.Popen",
+                return_value=proc,
+            ), mock.patch(
+                "bounty_hunter.browser.engine.proxy_manager._is_socket",
+                return_value=False,
+            ):
+                with self.assertRaises(EngineUnavailableError) as ctx:
+                    asyncio.run(engine.start())
+
+            self.assertIn("exited early", str(ctx.exception))
+            self.assertIn("fatal: cannot bind socket", str(ctx.exception))
+            self.assertIsNone(engine._client)
+            self.assertIsNone(engine._proc)
+            self.assertIsNone(engine.cdp_socket)
+            self.assertTrue(proc.stderr.closed)
+
+    def test_lightpanda_missing_binary_cleans_temp_state(self) -> None:
+        from bounty_hunter.browser.engine import EngineUnavailableError, LightpandaEngine
+
+        engine = LightpandaEngine(case_name="lp-missing", allow_loopback_http=True)
+        with mock.patch("bounty_hunter.browser.engine.find_lightpanda_binary", return_value=None), mock.patch(
+            "bounty_hunter.browser.engine.subprocess.Popen"
+        ) as popen:
+            with self.assertRaises(EngineUnavailableError) as ctx:
+                asyncio.run(engine.start())
+        self.assertIn("bundled runtime", str(ctx.exception))
+        self.assertIn("~/.local/bin/lightpanda", str(ctx.exception))
+        self.assertIn("PATH", str(ctx.exception))
+        popen.assert_not_called()
+        self.assertIsNone(engine._temp_state)
+        self.assertIsNone(engine.cdp_socket)
+
+
+class TestChromiumBinaryAndFallback(unittest.TestCase):
+    @staticmethod
+    def _touch_exec(path: Path, *, executable: bool = True) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755 if executable else 0o644)
+        return path
+
+    @staticmethod
+    def _fake_proc(*, returncode: int | None = None, stderr: bytes = b"") -> Any:
+        class _FakeProc:
+            def __init__(self) -> None:
+                self._returncode = returncode
+                self.stderr = io.BytesIO(stderr) if stderr is not None else None
+                self.killed = False
+                self.pid = 999999
+
+            def poll(self) -> int | None:
+                return self._returncode
+
+            def kill(self) -> None:
+                self.killed = True
+                self._returncode = -9
+
+            def wait(self, timeout: float | None = None) -> int | None:
+                return self._returncode
+
+        return _FakeProc()
+
+    def test_find_chromium_binary_precedence_and_executable_checks(self) -> None:
+        from bounty_hunter.browser.engine import find_chromium_binary
+
+        name = "chrome-headless-shell.exe" if os.name == "nt" else "chrome-headless-shell"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            explicit = self._touch_exec(root / "explicit" / name)
+            non_exec_explicit = self._touch_exec(root / "nonexec-explicit" / name, executable=False)
+            bundled_env_file = self._touch_exec(root / "bundled-env" / name)
+            bundled_bin_dir = root / "bundled-bin"
+            bundled_bin = self._touch_exec(bundled_bin_dir / name)
+            path_dir = root / "pathbin"
+            path_bin = self._touch_exec(path_dir / name)
+
+            base_env = {
+                "CYBERSNIPE_BUNDLED_CHROMIUM": str(bundled_env_file),
+                "CYBERSNIPE_BUNDLED_BIN": str(bundled_bin_dir),
+                "PATH": str(path_dir),
+            }
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertEqual(find_chromium_binary(str(explicit)), str(explicit))
+                self.assertEqual(find_chromium_binary(), str(bundled_env_file))
+                if os.name != "nt":
+                    # Non-executable explicit files and directories are rejected.
+                    self.assertEqual(find_chromium_binary(str(non_exec_explicit)), str(bundled_env_file))
+                    self.assertEqual(find_chromium_binary(str(explicit.parent)), str(bundled_env_file))
+
+                os.environ.pop("CYBERSNIPE_BUNDLED_CHROMIUM", None)
+                self.assertEqual(find_chromium_binary(), str(bundled_bin))
+
+                os.environ.pop("CYBERSNIPE_BUNDLED_BIN", None)
+                self.assertEqual(find_chromium_binary(), str(path_bin))
+
+                if os.name != "nt":
+                    bundled_env_file.chmod(0o644)
+                    os.environ["CYBERSNIPE_BUNDLED_CHROMIUM"] = str(bundled_env_file)
+                    os.environ["CYBERSNIPE_BUNDLED_BIN"] = str(bundled_bin_dir)
+                    self.assertEqual(find_chromium_binary(), str(bundled_bin))
+                    os.environ.pop("CYBERSNIPE_BUNDLED_CHROMIUM", None)
+                    os.environ.pop("CYBERSNIPE_BUNDLED_BIN", None)
+
+                path_bin.unlink()
+                self.assertIsNone(find_chromium_binary())
+
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": str(path_dir)},
+                clear=True,
+            ):
+                if os.name != "nt":
+                    self.assertIsNone(find_chromium_binary(str(non_exec_explicit)))
+                    self.assertIsNone(find_chromium_binary(str(explicit.parent)))
+                self.assertIsNone(find_chromium_binary(str(root / "missing" / name)))
+                self.assertIsNone(find_chromium_binary())
+
+    def test_find_chromium_binary_windows_common_install_paths(self) -> None:
+        from bounty_hunter.browser import engine as engine_mod
+
+        class _FakeOS:
+            def __init__(self, real: Any, name: str) -> None:
+                self._real = real
+                self.name = name
+
+            def __getattr__(self, item: str) -> Any:
+                return getattr(self._real, item)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pf86 = root / "ProgramFiles(x86)"
+            pf = root / "ProgramFiles"
+            local = root / "LocalAppData"
+            edge = self._touch_exec(pf86 / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+            chrome_pf = self._touch_exec(pf / "Google" / "Chrome" / "Application" / "chrome.exe")
+            chrome_local = self._touch_exec(local / "Google" / "Chrome" / "Application" / "chrome.exe")
+            empty_path = root / "empty-path"
+            empty_path.mkdir()
+            env = {
+                "ProgramFiles(x86)": str(pf86),
+                "ProgramFiles": str(pf),
+                "LOCALAPPDATA": str(local),
+                "PATH": str(empty_path),
+            }
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                engine_mod, "os", _FakeOS(os, "nt")
+            ):
+                from bounty_hunter.browser.engine import find_chromium_binary
+
+                self.assertEqual(find_chromium_binary(), str(edge))
+                edge.unlink()
+                self.assertEqual(find_chromium_binary(), str(chrome_pf))
+                chrome_pf.unlink()
+                self.assertEqual(find_chromium_binary(), str(chrome_local))
+                chrome_local.unlink()
+                self.assertIsNone(find_chromium_binary())
+
+    def test_select_engine_prefers_lightpanda_then_falls_back_to_chromium(self) -> None:
+        from bounty_hunter.browser.engine import (
+            ChromiumEngine,
+            LightHttpEngine,
+            LightpandaEngine,
+            select_engine,
+        )
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_lightpanda_binary", return_value="/fake/lightpanda"
+        ), mock.patch(
+            "bounty_hunter.browser.engine.find_chromium_binary", return_value="/fake/chrome-headless-shell"
+        ):
+            eng = select_engine(proxy_url="http://127.0.0.1:8888")
+            self.assertIsInstance(eng, LightpandaEngine)
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_lightpanda_binary", return_value=None
+        ), mock.patch(
+            "bounty_hunter.browser.engine.find_chromium_binary", return_value="/fake/chrome-headless-shell"
+        ):
+            eng = select_engine(
+                proxy_url="http://127.0.0.1:8888",
+                allow_loopback_http=True,
+                allowed_loopback_ports=(8111,),
+            )
+            self.assertIsInstance(eng, ChromiumEngine)
+            self.assertTrue(eng.fallback)
+            self.assertFalse(eng.require_visual)
+            self.assertFalse(eng.require_chromium_parser)
+            self.assertEqual(eng.allowed_loopback_ports, (8111,))
+            self.assertEqual(eng.proxy_url, "http://127.0.0.1:8888")
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_lightpanda_binary", return_value=None
+        ), mock.patch("bounty_hunter.browser.engine.find_chromium_binary", return_value=None):
+            eng = select_engine(proxy_url="http://127.0.0.1:8888")
+            self.assertIsInstance(eng, LightpandaEngine)
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_lightpanda_binary", return_value="/fake/lightpanda"
+        ), mock.patch(
+            "bounty_hunter.browser.engine.find_chromium_binary", return_value="/fake/chrome-headless-shell"
+        ):
+            eng = select_engine(zero_js=True, proxy_url="http://127.0.0.1:8888")
+            self.assertIsInstance(eng, LightHttpEngine)
+
+    def test_chromium_engine_fallback_constructor_and_missing_binary_message(self) -> None:
+        from bounty_hunter.browser.engine import ChromiumEngine, EngineUnavailableError
+
+        with self.assertRaises(ValueError):
+            ChromiumEngine()
+
+        eng = ChromiumEngine(
+            fallback=True,
+            chromium_bin="/fake/chrome-headless-shell",
+            proxy_url="http://127.0.0.1:8888",
+        )
+        self.assertTrue(eng.fallback)
+        self.assertFalse(eng.require_visual)
+        self.assertFalse(eng.require_chromium_parser)
+
+        with mock.patch("bounty_hunter.browser.engine.find_chromium_binary", return_value=None):
+            with self.assertRaises(EngineUnavailableError) as ctx:
+                eng.build_launch_argv(Path("/tmp/fake-profile"))
+        msg = str(ctx.exception)
+        self.assertIn("CYBERSNIPE_BUNDLED_CHROMIUM", msg)
+        self.assertIn("PATH", msg)
+        self.assertIn("Chrome/Edge", msg)
+
+    def test_chromium_start_retries_transient_cdp_connection_error(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient, CDPConnectionError
+        from bounty_hunter.browser.engine import ChromiumEngine
+
+        proc = self._fake_proc()
+        fake_client = mock.Mock()
+        fake_client.close = mock.AsyncMock()
+        attempts: list[tuple[str, float]] = []
+
+        async def _fake_connect(ws_url: str, *, timeout: float = 10.0) -> Any:
+            attempts.append((ws_url, timeout))
+            if len(attempts) < 3:
+                raise CDPConnectionError("Connection refused")
+            return fake_client
+
+        engine = ChromiumEngine(fallback=True, allow_loopback_http=True, use_systemd_scope=False)
+        ws_url = "ws://127.0.0.1:9/devtools/browser/test"
+
+        async def _run() -> None:
+            await engine.start()
+            self.assertEqual(len(attempts), 3)
+            self.assertIs(engine._client, fake_client)
+            self.assertIs(engine._proc, proc)
+            await engine.stop()
+            self.assertIsNone(engine._client)
+            self.assertIsNone(engine._proc)
+            self.assertIsNone(engine._profile_dir)
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_chromium_binary", return_value="/fake/chrome-headless-shell"
+        ), mock.patch(
+            "bounty_hunter.browser.engine.subprocess.Popen", return_value=proc
+        ) as popen, mock.patch.object(
+            engine, "_wait_for_devtools_ws", mock.AsyncMock(return_value=ws_url)
+        ), mock.patch.object(CDPClient, "connect", side_effect=_fake_connect), mock.patch(
+            "bounty_hunter.browser.engine.os.killpg", side_effect=ProcessLookupError, create=True
+        ):
+            asyncio.run(_run())
+
+        popen.assert_called_once()
+        self.assertTrue(proc.killed)
+        fake_client.close.assert_awaited_once()
+
+    def test_chromium_start_cdp_connect_timeout_cleans_up(self) -> None:
+        from bounty_hunter.browser.cdp import CDPClient, CDPConnectionError
+        from bounty_hunter.browser.engine import ChromiumEngine, EngineUnavailableError
+
+        proc = self._fake_proc()
+        attempts: list[float] = []
+
+        async def _always_refuse(ws_url: str, *, timeout: float = 10.0) -> Any:
+            attempts.append(timeout)
+            raise CDPConnectionError("Connection refused")
+
+        engine = ChromiumEngine(fallback=True, allow_loopback_http=True, use_systemd_scope=False)
+        ws_url = "ws://127.0.0.1:9/devtools/browser/test"
+
+        with mock.patch(
+            "bounty_hunter.browser.engine.find_chromium_binary", return_value="/fake/chrome-headless-shell"
+        ), mock.patch(
+            "bounty_hunter.browser.engine.subprocess.Popen", return_value=proc
+        ), mock.patch.object(
+            engine, "_wait_for_devtools_ws", mock.AsyncMock(return_value=ws_url)
+        ), mock.patch.object(
+            CDPClient, "connect", side_effect=_always_refuse
+        ), mock.patch.object(
+            ChromiumEngine, "CDP_CONNECT_TIMEOUT", 0.15
+        ), mock.patch(
+            "bounty_hunter.browser.engine.os.killpg", side_effect=ProcessLookupError, create=True
+        ):
+            with self.assertRaises(EngineUnavailableError) as ctx:
+                asyncio.run(engine.start())
+
+        self.assertIn("CDP connection failed", str(ctx.exception))
+        self.assertIn("Connection refused", str(ctx.exception))
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertTrue(all(t > 0 for t in attempts))
+        self.assertIsNone(engine._client)
+        self.assertIsNone(engine._proc)
+        self.assertIsNone(engine._profile_dir)
+        self.assertTrue(proc.killed)
+        self.assertTrue(proc.stderr.closed)
 
 
 class TestBrowserWorkerAndObserver(unittest.TestCase):
@@ -1205,7 +1759,7 @@ class TestFailClosedHardeningRegressions(unittest.TestCase):
             "http://evil.example:8080",
             "https://127.0.0.1:8080",
             "http://127.0.0.1",
-            "http://user:pass@127.0.0.1:8080",
+            "http://" + "user:pass@" + "127.0.0.1:8080",
             "http://127.0.0.1:8080/path",
         ):
             with self.assertRaises(ValueError, msg=f"accepted bad proxy_url {bad_proxy!r}"):

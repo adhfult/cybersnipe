@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from tools.build_native import TARGETS, checked, member, runtime_file
+from tools.build_native import TARGETS, checked, member, payload, runtime_extras, runtime_file
 from tools.build_admin import sources
 from tools.export_bundle import ROOT, release_files
 
@@ -34,6 +34,31 @@ def test_runtime_pins_and_corrupt_cache(tmp_path):
         for item in (pins[key], pins[key]["licenses"]):
             assert item["url"].startswith("https://github.com/astral-sh/python-build-standalone/releases/download/")
             assert len(bytes.fromhex(item["sha256"])) == 32
+    lightpanda = {
+        "linux": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-x86_64-linux-musl",
+        "mac": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-x86_64-macos",
+        "macarm": "https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-aarch64-macos",
+    }
+    for key, url in lightpanda.items():
+        pin = pins[key]["lightpanda"]
+        assert pin["version"] == "1.0.11"
+        assert pin["url"] == url
+        assert len(bytes.fromhex(pin["sha256"])) == 32
+        assert pin["license"]["url"] == "https://raw.githubusercontent.com/lightpanda-io/browser/1.0.11/LICENSE"
+        assert len(bytes.fromhex(pin["license"]["sha256"])) == 32
+    for key in ("win64", "winarm"):
+        assert "lightpanda" not in pins[key]
+        pin = pins[key]["chromium_headless_shell"]
+        assert pin["version"] == "159.0.8154.112"
+        assert pin["url"] == (
+            "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.112/"
+            "win64/chrome-headless-shell-win64.zip"
+        )
+        assert pin["sha256"] == "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd"
+        assert pin["license_member"] == "chrome-headless-shell-win64/LICENSE.headless_shell"
+        assert pin["license_sha256"] == "2fb12745d3545346db8cc66adad16ddcbe122a23faa52d8199e6f5b03b813916"
+    for key in ("linux", "mac", "macarm"):
+        assert "chromium_headless_shell" not in pins[key]
     blob = tmp_path / "archive"
     blob.write_bytes(b"fixture")
     item = {"sha256": hashlib.sha256(blob.read_bytes()).hexdigest()}
@@ -41,6 +66,181 @@ def test_runtime_pins_and_corrupt_cache(tmp_path):
     blob.write_bytes(b"changed")
     with pytest.raises(ValueError, match="Invalid archive"):
         checked(tmp_path, blob.name, item, False)
+    blob.unlink()
+    with pytest.raises(ValueError, match="Invalid archive"):
+        checked(tmp_path, blob.name, item, False)
+
+
+@pytest.mark.parametrize("target", ["linux", "mac", "macarm"])
+def test_runtime_extras_bundles_lightpanda_and_license(tmp_path, target):
+    binary = b"lightpanda-" + target.encode()
+    license_text = b"AGPL-3.0\n"
+    (tmp_path / f"lightpanda-{target}").write_bytes(binary)
+    (tmp_path / "lightpanda-LICENSE").write_bytes(license_text)
+    entry = {"lightpanda": {
+        "version": "1.0.11",
+        "url": "https://example.test/binary",
+        "sha256": hashlib.sha256(binary).hexdigest(),
+        "license": {
+            "url": "https://example.test/license",
+            "sha256": hashlib.sha256(license_text).hexdigest(),
+        },
+    }}
+    assert runtime_extras(tmp_path, target, entry, False) == {
+        "bin/lightpanda": (binary, 0o755),
+        "notices/Lightpanda.txt": (license_text, 0o600),
+    }
+
+
+def _write_chromium_zip(tmp_path, entries):
+    path = tmp_path / "chromium-headless-shell-win64.zip"
+    with ZipFile(path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    return path
+
+
+def _chromium_entry(zip_path, license_text, **overrides):
+    pin = {
+        "version": "159.0.8154.112",
+        "url": "https://example.test/chromium-headless-shell-win64.zip",
+        "sha256": hashlib.sha256(zip_path.read_bytes()).hexdigest(),
+        "license_member": "chrome-headless-shell-win64/LICENSE.headless_shell",
+        "license_sha256": hashlib.sha256(license_text).hexdigest(),
+    }
+    pin.update(overrides)
+    return {"chromium_headless_shell": pin}
+
+
+@pytest.mark.parametrize("target", ["win64", "winarm"])
+def test_runtime_extras_bundles_chromium_headless_shell_and_license(tmp_path, target):
+    license_text = b"BSD-3-Clause\n"
+    entries = {
+        "chrome-headless-shell-win64/chrome-headless-shell.exe": b"exe",
+        "chrome-headless-shell-win64/chrome_elf.dll": b"dll",
+        "chrome-headless-shell-win64/locales/en-US.pak": b"locale",
+        "chrome-headless-shell-win64/LICENSE.headless_shell": license_text,
+    }
+    zip_path = _write_chromium_zip(tmp_path, entries)
+    entry = _chromium_entry(zip_path, license_text)
+    assert runtime_extras(tmp_path, target, entry, False) == {
+        "browser/chrome-headless-shell/chrome-headless-shell.exe": (b"exe", 0o755),
+        "browser/chrome-headless-shell/chrome_elf.dll": (b"dll", 0o600),
+        "browser/chrome-headless-shell/locales/en-US.pak": (b"locale", 0o600),
+        "browser/chrome-headless-shell/LICENSE.headless_shell": (license_text, 0o600),
+        "notices/ChromiumHeadlessShell.txt": (license_text, 0o600),
+    }
+
+
+@pytest.mark.parametrize("target", ["win64", "winarm"])
+def test_runtime_extras_rejects_missing_corrupt_and_unpinned_chromium(tmp_path, target):
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, target, {}, False)
+    license_text = b"BSD-3-Clause\n"
+    entries = {
+        "chrome-headless-shell-win64/chrome-headless-shell.exe": b"exe",
+        "chrome-headless-shell-win64/LICENSE.headless_shell": license_text,
+    }
+    zip_path = _write_chromium_zip(tmp_path, entries)
+    entry = _chromium_entry(zip_path, license_text)
+    zip_path.unlink()
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, target, entry, False)
+    zip_path.write_bytes(b"not a zip")
+    corrupt_entry = _chromium_entry(zip_path, license_text)
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, target, corrupt_entry, False)
+    zip_path.unlink()
+    zip_path = _write_chromium_zip(tmp_path, entries)
+    wrong_license = _chromium_entry(zip_path, license_text, license_sha256="0" * 64)
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, target, wrong_license, False)
+    missing_license = _chromium_entry(
+        zip_path, license_text, license_member="chrome-headless-shell-win64/LICENSE.other"
+    )
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, target, missing_license, False)
+
+
+@pytest.mark.parametrize("bad", [
+    "../escape", "chrome-headless-shell-win64/../escape",
+    "/chrome-headless-shell-win64/file", "chrome-headless-shell-win64\\file",
+    "chrome-headless-shell-win64/C:/file", "wrong-top/file",
+    "chrome-headless-shell-win64/./file", "chrome-headless-shell-win64",
+])
+def test_runtime_extras_rejects_unsafe_chromium_member(tmp_path, bad):
+    license_text = b"BSD-3-Clause\n"
+    entries = {
+        "chrome-headless-shell-win64/LICENSE.headless_shell": license_text,
+        bad: b"bad",
+    }
+    zip_path = _write_chromium_zip(tmp_path, entries)
+    entry = _chromium_entry(zip_path, license_text)
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "win64", entry, False)
+
+
+def test_runtime_extras_rejects_missing_corrupt_and_unpinned(tmp_path):
+    binary = b"lightpanda"
+    license_text = b"AGPL-3.0\n"
+    entry = {"lightpanda": {
+        "version": "1.0.11",
+        "url": "https://example.test/binary",
+        "sha256": hashlib.sha256(binary).hexdigest(),
+        "license": {
+            "url": "https://example.test/license",
+            "sha256": hashlib.sha256(license_text).hexdigest(),
+        },
+    }}
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "linux", entry, False)
+    (tmp_path / "lightpanda-linux").write_bytes(binary)
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "linux", entry, False)
+    (tmp_path / "lightpanda-LICENSE").write_bytes(b"wrong")
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "linux", entry, False)
+    (tmp_path / "lightpanda-LICENSE").write_bytes(license_text)
+    (tmp_path / "lightpanda-linux").write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "linux", entry, False)
+    with pytest.raises(ValueError):
+        runtime_extras(tmp_path, "linux", {}, False)
+
+
+def test_payload_includes_bundled_extras_with_modes(tmp_path, monkeypatch):
+    import tarfile
+    from tools import build_native
+
+    runtime = tmp_path / "runtime.tar.gz"
+    with tarfile.open(runtime, "w:gz") as archive:
+        for name, data in (("python/bin/python3.13", b"python"),
+                           ("python/lib/tk9.0/tk.tcl", b"tk")):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    monkeypatch.setattr(build_native, "runtime_licenses", lambda _: b"licenses\n")
+    out = tmp_path / "payload.zip"
+    digest = payload(out, runtime, tmp_path / "notices.tar.zst", {"desktop.py": b"# desktop"},
+                     {"bin/lightpanda": (b"binary", 0o755),
+                      "notices/Lightpanda.txt": (b"AGPL-3.0\n", 0o600),
+                      "browser/chrome-headless-shell/chrome-headless-shell.exe": (b"chrome", 0o755),
+                      "notices/ChromiumHeadlessShell.txt": (b"BSD-3-Clause\n", 0o600)})
+    assert digest == hashlib.sha256(out.read_bytes()).hexdigest()
+    with ZipFile(out) as bundle:
+        assert bundle.read("desktop.py") == b"# desktop"
+        browser = bundle.getinfo("bin/lightpanda")
+        assert browser.external_attr >> 16 == 0o100755
+        assert bundle.read("bin/lightpanda") == b"binary"
+        notice = bundle.getinfo("notices/Lightpanda.txt")
+        assert notice.external_attr >> 16 == 0o100600
+        assert bundle.read("notices/Lightpanda.txt") == b"AGPL-3.0\n"
+        chromium = bundle.getinfo("browser/chrome-headless-shell/chrome-headless-shell.exe")
+        assert chromium.external_attr >> 16 == 0o100755
+        assert bundle.read("browser/chrome-headless-shell/chrome-headless-shell.exe") == b"chrome"
+        chromium_notice = bundle.getinfo("notices/ChromiumHeadlessShell.txt")
+        assert chromium_notice.external_attr >> 16 == 0o100600
+        assert bundle.read("notices/ChromiumHeadlessShell.txt") == b"BSD-3-Clause\n"
 
 
 @pytest.mark.parametrize("name", [
