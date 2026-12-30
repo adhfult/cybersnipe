@@ -1,18 +1,5 @@
 # CyberSnipe desktop beta and standalone maintenance
 
-The standalone Python wheel is a local maintenance tool for health reports, private backups,
-restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
-The separate wheel contains no agents, platform adapters, model clients,
-writable operational store or operational schema upgrades. It has no runtime
-package dependencies. Use JSON configuration for predictable standalone parsing.
-The full desktop beta below packages the full application; the standalone wheel
-remains maintenance-only.
-
-The project uses the same reviewed source files for both CLIs. The separate
-wheel installs the `workspace_care` Python namespace and `workspace-care`
-command. In the [maintenance instructions](AUTOMATION.md) substitute
-`workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
-
 ## Desktop beta
 
 The desktop beta is a distributable, full-feature beta. By default it opens a
@@ -42,7 +29,11 @@ Hermes profile or API key to use the local dashboard and sample workflow.
 6. Public report submission is never autonomous. Review each finding and give
    explicit per-report owner approval before submission.
 
-The launcher behaves as follows:
+### Offline case review
+
+Choose **Open cases** on the desktop home screen. **Home** returns to the tool chooser without closing the project.
+This workspace compares values supplied by a tester. It runs locally and does
+not make model calls, contact targets or grant approval to submit anything.
 
 - No arguments or `--gui` opens the product workspace GUI (workspace onboarding
   plus the pages below).
@@ -70,6 +61,75 @@ The launcher behaves as follows:
   three sample cases.
 - **Maintenance**: local maintenance status and runs. The **Maintenance page**
   button starts the optional loopback maintenance dashboard described below.
+
+### Offline case workflow details
+
+1. Choose **Guide → Try guided case**. On the first page, check the title
+   and scope and add comma-separated tags. On the second, compare expected
+   and observed values. **Back** keeps edits. **Compare** shows differences.
+2. **Open** adds saved cases or projects to the current queue. **Choose files**
+   compares a baseline and an observation file. In an existing queue the
+   same action is **Compare files**.
+3. Search titles, scope and tags or filter by status. **Compare pending**
+   handles visible ready cases only. **History** compares consecutive
+   snapshots, including missing and extra fields.
+4. Save as a new file before closing. All exports are plaintext. Use only
+   sanitized data. Reopening or editing a case always requires fresh review.
+
+| Save action | Contents |
+| --- | --- |
+| **Save project** | Entire queue, including hidden rows, tags, latest notes and up to 20 comparisons per case. Open it in a fresh session to resume. |
+| **Save case** | One editable set of inputs and the latest note. Tags and history belong to the project. |
+| **Save template** | Expected values only. Choose **New case → Next → Load template** to reuse it. |
+| **Export draft** | A local text report after manual review. |
+| **Guide → Feedback** | Only the selected area, steps, expected result and actual result. Saved locally for manual sharing. |
+
+Projects support up to 200 cases and 8 MiB per file. Tags are case-insensitive
+and limited to 12 per case, up to 32 characters each. **Try examples** loads
+three optional cases. [Walk through them](#try-the-case-workflow).
+
+### Compare from the terminal
+
+Use the path to the beta launcher in place of `CyberSnipe`. In a Python
+installation of this project, replace `CyberSnipe cases` with `cybersnipe-cases`.
+
+```sh
+CyberSnipe cases sample -o example.json
+CyberSnipe cases compare expected.txt observed.json --title "Backup drill" --impact "One copy missing" -o drill.json
+CyberSnipe cases project example.json drill.json --add-tag demo -o desk.json
+CyberSnipe cases check desk.json --tag demo --record checked.json --json --strict
+CyberSnipe cases history checked.json --search drill
+CyberSnipe cases template drill.json -o baseline.json
+```
+
+Use `--search`, `--tag` or `--state` with project, check or history. A project
+stores inputs. Use `check --record` to write the selected entries and a new
+comparison to another project. Invalid inputs prevent partial saves. Use
+`feedback --help` for manual feedback export. Never enter secrets on the
+command line or include sensitive values in shared reports.
+
+For example, use `copies = 3` in expected.txt and `{"copies": 2}` in observed.json.
+The result shows a difference and goes to **In review**. Open drill.json on
+the desktop to record a decision. CLI checks never import a review verdict.
+
+| Option | Behavior |
+| --- | --- |
+| `-o FILE` | Save an editable case from `sample` or `compare`. Existing files are protected. |
+| `--json` | Print a results object containing a summary and ordered per-case fields. Includes values. This output is a report, not an editable case. |
+| `--strict` | Exit 1 if any field is missing, different or extra. Otherwise valid comparisons exit 0. |
+| Invalid input | Exit 2 even in strict mode. Batch checks continue and report each invalid case. |
+
+Use one `name = value` per line or a flat `.json` object of strings, numbers
+or booleans. JSON scalars are compared as text. Names ignore case, values
+are case-sensitive, and surrounding spaces are trimmed. Duplicate names,
+nested objects and nulls are rejected. Use up to 50 entries and 4,096
+characters per column. Each input file must be at most 128 KiB.
+Missing observations take priority. Differences require an impact statement
+before review. Additional fields are shown separately and prevent a match.
+
+Other launcher modes include the default desktop, `--gui`, `--self-test`
+and the existing workspace CLI. The desktop **Health** view measures only
+its temporary session. It cannot verify an external workspace.
 
 ### Set up the CLI and workspace
 
@@ -254,7 +314,7 @@ for an interactive terminal, or redirect output to a file or pipe.
 
 The sample case workflow is available on the **Cases** page.
 
-1. Click **Compare pending**. Retention review shows a 30-day expectation
+1. Click **Try examples**, then **Compare pending**. Retention review shows a 30-day expectation
    and a 45-day observation. Backup verification needs evidence. Access
    review matches. The batch skips cases already reviewed.
 2. Select **Retention review** and check the evidence. Choose **Return**
@@ -262,22 +322,21 @@ The sample case workflow is available on the **Cases** page.
    **Export draft** to save a local text report. The decision records
    one tester’s opinion. It grants no independent or submission approval.
 3. Select **Backup verification**, click **Edit** and add `restore = verified`
-   on its own line under Observed controls. Apply the changes and click
-   **Run comparison**. Both expected controls should now match.
+   on its own line under Observed. Choose **Compare**. Both expected controls should now match.
 4. Use **New case** with sanitized examples only. Enter one `name = value`
    per line. Names ignore case. Values match exactly after trimming.
    Extra observations are listed outside the baseline. Missing values
    require evidence and differences require an impact statement.
 5. Use **Save case** to preserve inputs and the latest note in a new,
-   unencrypted JSON file. **Open case** starts a fresh comparison and
+   unencrypted JSON file. **Open** starts a fresh comparison and
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.
 
 Use **Setup** to configure providers, API keys, roles and rules, and **Setup
 guide** for in-app pointers to the workspace config files, provider and model
-setup, harnesses and safety defaults.
+setup, harnesses and safety defaults. Use **Guide** for local case help.
 
-Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
+Choosing **Check session** starts a temporary session check. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
 choose. The report includes timestamps, measurements, warning counts and
 safeguard settings. No feedback is sent automatically.
@@ -395,6 +454,19 @@ No diagnostic data is sent automatically. This check confirms that the
 packaged dashboard can bind locally. It does not test browser login.
 
 ## Build and install
+
+The standalone Python wheel is a local maintenance tool for health reports, private backups,
+restore drills and diagnostic history. It needs Python 3.11–3.14 with SQLite.
+The separate wheel contains no agents, platform adapters, model clients,
+writable operational store or operational schema upgrades. It has no runtime
+package dependencies. Use JSON configuration for predictable standalone parsing.
+The desktop beta above packages the full application; the standalone wheel
+remains maintenance-only.
+
+The project uses the same reviewed source files for both CLIs. The separate
+wheel installs the `workspace_care` Python namespace and `workspace-care`
+command. In the [maintenance instructions](AUTOMATION.md) substitute
+`workspace-care` for `bounty-maintenance`. Neither executable needs Hermes.
 
 Use a trusted checkout on Linux and the [locked development environment](OFFLINE.md).
 Choose an unused output directory.

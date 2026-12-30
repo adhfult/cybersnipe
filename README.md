@@ -1,10 +1,28 @@
 # CyberSnipe
 
-**0.4.2 candidate** · Keep new backups with their adjacent manifests and protect the workspace identity separately. Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
-
 CyberSnipe helps teams organize authorized bug bounty work, keep evidence and
 review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.
+
+## Offline case review in the desktop beta
+
+Choose **Open cases** on the home screen. Use **Guide → Try guided case** for a walkthrough or **Open** to resume
+a project. Compare sanitized text or flat JSON files, filter the queue by tag
+or status and inspect changes in **History**. **Save project** keeps all cases
+and their comparison history. This local workflow is independent of model
+providers, network access and the operational workspace.
+
+The same comparison works in a terminal. Replace `CyberSnipe` with the path
+to your launcher.
+
+```sh
+CyberSnipe cases sample -o example.json
+CyberSnipe cases check example.json --json
+```
+
+[Case workflow and CLI](docs/STANDALONE.md#desktop-beta) · [Downloads](docs/STANDALONE.md#downloads) · [Workspace setup](docs/SETUP.md)
+
+**0.4.2 candidate** · Keep new backups with their adjacent manifests and protect the workspace identity separately. Back up your database before opening it. Schema 3 retires outstanding legacy approvals. Read the [owner review and recovery guide](docs/ASSURANCE.md) before upgrading.
 
 **Testing the desktop beta?** [Open the desktop beta guide](docs/STANDALONE.md#desktop-beta)
 for the distributable full-feature beta. The app opens a real workspace
@@ -59,7 +77,7 @@ local health, maintenance runs and backup checks. It runs without a model
 account, Hermes or a connection to a bounty platform. Existing installations
 keep the `workspace-care`, `bounty-maintenance` and `bounty-hunter` commands.
 
-[Desktop downloads and setup](docs/STANDALONE.md#desktop-beta) · [Portable Python beta](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Portable Python beta](docs/STANDALONE.md#share-a-private-beta) · [Standalone dashboard](docs/STANDALONE.md) · [Local automation](docs/AUTOMATION.md) · [Offline development](docs/OFFLINE.md) · [Maintenance and recovery](docs/MAINTENANCE.md) · [Performance and language experiments](docs/PERFORMANCE.md) · [Release checks](docs/RELEASE.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 For a credential-free first check, follow [offline development](docs/OFFLINE.md).
 [Standalone maintenance](docs/AUTOMATION.md) includes a foreground scheduler,
