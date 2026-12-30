@@ -129,8 +129,8 @@ def test_pending_comparison_preserves_completed_reviews(casebook):
     book = casebook
     retention, backup, access = book.ids
     assert book.run_pending() == ["In review", "Needs evidence", "Matched"]
-    assert "observed 45" in book.evidence(retention)[0]
-    assert "Missing" in book.evidence(backup)[1]
+    assert book.evidence(retention)[0] == "You expected “30” for “retention_days” and recorded “45”."
+    assert book.evidence(backup)[1] == "You expected “verified” for “restore”. No value was recorded."
     assert "finding" not in book.db.get_case(access).metadata
     for key in (backup, access):
         with pytest.raises(ValueError):
@@ -143,6 +143,21 @@ def test_pending_comparison_preserves_completed_reviews(casebook):
     assert book.db.get_case(retention).metadata["review"]["independent"] is False
     with pytest.raises(ValueError):
         book.run(retention)
+
+
+def test_case_descriptions_keep_actual_values_distinct_from_missing_fields(casebook):
+    key = casebook.save(dict(title="Example", scope="Sample", expected="Alerts = On\nlabel = a = b",
+                             observed="alerts = Off\nlabel = a = b\nother = 0", impact="Example only"))
+    assert casebook.evidence(key) == []
+    assert casebook.run(key) == "In review"
+    lines = casebook.evidence(key)
+    assert lines == [
+        "You expected “On” for “alerts” and recorded “Off”.",
+        "Both values for “label” are “a = b”.",
+        "You recorded “0” for “other” without an expected value.",
+    ]
+    casebook.review(key, True, "Checked the supplied example.")
+    assert all(line in casebook.report(key) for line in lines)
 
 
 def test_edited_and_reopened_cases_require_fresh_review(casebook, tmp_path):

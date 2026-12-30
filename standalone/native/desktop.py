@@ -1065,7 +1065,7 @@ class Desktop:
         banner = self._card(self.panel)
         banner.pack(fill="x", padx=22, pady=(0, 8))
         if ready:
-            self.label(banner, "Ready to start autonomous reconnaissance", 14, self.green, "bold").pack(anchor="w")
+            self.label(banner, "Ready to start a campaign", 14, self.green, "bold").pack(anchor="w")
             self.label(banner, "Providers, roles and configuration checks passed. Safe defaults remain off until you press Start.",
                        12, self.muted).pack(anchor="w", pady=(3, 0))
         else:
@@ -1078,7 +1078,7 @@ class Desktop:
 
         hero = self._card(self.panel)
         hero.pack(fill="x", padx=22, pady=(0, 8))
-        self.label(hero, "Autonomous reconnaissance", 24, weight="bold").pack(anchor="w")
+        self.label(hero, "CyberSnipe Campaign Creator", 24, weight="bold").pack(anchor="w")
         self.label(hero, "Discover → qualify → research → fix → report. Public submission always requires your approval.",
                    13, self.muted).pack(anchor="w", pady=(4, 10))
         buttons = tk.Frame(hero, bg=self.card)

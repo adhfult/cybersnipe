@@ -76,7 +76,7 @@ def test_extra_observation_is_visible_in_both_interfaces(tmp_path, capsys):
     try:
         key = book.save(fields)
         assert book.run(key) == "Extra observations"
-        assert "Outside baseline: other = extra" in book.evidence(key)
+        assert "You recorded “extra” for “other” without an expected value." in book.evidence(key)
         with pytest.raises(ValueError):
             book.review(key, True, "Cannot accept a match.")
     finally:

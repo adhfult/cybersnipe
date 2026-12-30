@@ -124,15 +124,17 @@ class Casebook:
         return snapshot(data["fields"], data["notes"])
 
     def evidence(self, case_id):
-        checks = HypothesisChecklist.from_dict(self.db.load_checklist(case_id))
-        labels = {"confirmed": "Matched", "falsified": "Different", "blocked": "Missing"}
-        rows = []
-        for item in checks.hypotheses:
-            line = f"{labels[item.status]}   ·   {item.statement}"
-            if item.status == "falsified":
-                line += "   /   observed " + item.evidence_refs[0].partition(" = ")[2]
-            rows.append(line)
-        return rows + checks.environment_facts
+        case = self.db.get_case(case_id)
+        if case.status == "Ready":
+            return []
+        _, rows = assess(case.metadata["fields"])
+        descriptions = {
+            "Matched": "Both values for “{name}” are “{expected}”.",
+            "Different": "You expected “{expected}” for “{name}” and recorded “{observed}”.",
+            "Missing": "You expected “{expected}” for “{name}”. No value was recorded.",
+            "Extra": "You recorded “{observed}” for “{name}” without an expected value.",
+        }
+        return [descriptions[row["status"]].format(**row) for row in rows]
 
     def report(self, case_id):
         case = self.db.get_case(case_id)

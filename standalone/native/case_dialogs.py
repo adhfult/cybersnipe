@@ -118,8 +118,8 @@ def editor(cases, data=None, *, editing=False):
         step(1, "DETAILS")
         sheet.text("What are you checking?", title=True)
         sheet.text("Name the check and the records it covers. Use sanitized examples only.")
-        title = sheet.field("Case title   ·   e.g. Backup check", fields.get("title", ""))
-        scope = sheet.field("Scope   ·   e.g. March records", fields.get("scope", ""))
+        title = sheet.field("Case title   ·   e.g. Sign-in notifications", fields.get("title", ""))
+        scope = sheet.field("Scope   ·   e.g. Example account", fields.get("scope", ""))
         label = sheet.field("Tags   ·   optional, separated by commas", labels)
 
         def proceed():
@@ -144,11 +144,11 @@ def editor(cases, data=None, *, editing=False):
 
     def evidence():
         step(2, "EVIDENCE")
-        sheet.text("Compare the same names", title=True)
-        sheet.text("Use one name = value per line. Try copies = 3 under Expected and copies = 2 under Observed.")
+        sheet.text("What did you expect to see?", title=True)
+        sheet.text("Use the same field name on both sides. Enter one setting per line, such as email alerts = On.")
         expected = sheet.field("Expected   ·   required", fields.get("expected", ""), 3)
-        observed = sheet.field("Observed   ·   leave blank if unknown", fields.get("observed", ""), 3)
-        impact = sheet.field("Impact   ·   why a difference matters", fields.get("impact", ""), 2)
+        observed = sheet.field("Observed   ·   what you actually saw", fields.get("observed", ""), 3)
+        impact = sheet.field("Why it matters   ·   required for a difference", fields.get("impact", ""), 2)
 
         def capture():
             for name, widget in (("expected", expected), ("observed", observed), ("impact", impact)):
@@ -200,13 +200,13 @@ def editor(cases, data=None, *, editing=False):
 
 GUIDE = (
     ("Start", "Your first comparison", (
-        ("1   Name a check", "A case describes one question. Choose New case and give it a title and a scope, such as Backup check and March records."),
-        ("2   Compare two values", "Enter copies = 3 in Expected and copies = 2 in Observed. Explain the missing copy under Impact, then select Compare."),
-        ("3   Review the difference", "Check the evidence. Return it for changes or add a reason to accept a local draft. Nothing is submitted."),
+        ("1   Try an example", "Try guided case opens a fictional account. The values are made up. Choose Next to see the sample settings."),
+        ("2   Compare the settings", "Email alerts should be on, but the example shows them off. Choose Compare to see what changed and why it matters."),
+        ("3   Decide what to keep", "Edit incorrect details or choose Create draft and add a review note. The draft stays local. Nothing is submitted."),
     )),
     ("Files", "What should I save?", (
-        ("Project", "Save project keeps all cases, tags, notes and the latest 20 comparisons per case in one new file. Open adds those cases to this session. Each requires fresh review."),
-        ("Case or draft", "Save case keeps just the inputs and latest note. Export draft creates a text report. Use a new filename each time. Files are unencrypted."),
+        ("Save with history", "Keep the case, tags, notes and last 20 comparisons. With multiple cases, Save all cases puts them together in one project file."),
+        ("Case or draft", "Save inputs keeps just the inputs and latest note. Export draft creates a text report. Use a new filename each time. Files are unencrypted."),
         ("Template", "Save template keeps expected values only. In New case, choose Load template on step two. Select History to see changes over time."),
     )),
     ("CLI", "Use the same files in a terminal", (
@@ -225,8 +225,9 @@ def guide(cases):
     def demo():
         sheet.win.destroy()
         ui.navigate("cases")
-        editor(cases, dict(title="Backup check", scope="March records", expected="copies = 3",
-                           observed="copies = 2", impact="One backup copy is missing."))
+        editor(cases, dict(title="Example · Sign-in notifications", scope="Fictional account",
+                           expected="email alerts = On", observed="email alerts = Off",
+                           impact="The account owner may miss an unfamiliar sign-in."))
 
     def show(index):
         sheet.clear()
