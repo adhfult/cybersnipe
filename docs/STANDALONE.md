@@ -84,6 +84,8 @@ not make model calls, contact targets or grant approval to submit anything.
 ### Desktop provider defaults
 
 New desktop workspaces start with no providers, models or assigned credentials.
+OpenRouter and DeepSeek are optional examples. The app never requires either
+account to open the desktop or compare offline cases.
 The CLI example configuration is separate. Offline Cases need no keys.
 **Add provider** opens on **Custom** with empty fields. OpenCode and
 RouterPlus have existing presets. OpenKodo and Nexus Pro are marked
@@ -94,6 +96,21 @@ For older workspaces, **Setup → Clear sample providers** appears only when
 the routing file matches the shipped example exactly. It asks for confirmation,
 keeps the private key file and preserves budgets and role constraints. It
 cannot reset customized routing or run while Setup has unsaved edits.
+
+### Reading desktop diagnostics
+
+**Setup → Review in Health** checks saved settings. Unsaved form edits stay
+in memory. Health groups missing job files and unconfigured sample providers
+separately from local work. **Integration details** shows the original counts,
+individual file references and unset variable names. A name in that list
+does not mean every user needs that account. A missing integration file is
+still missing, even when it has no effect on local comparisons.
+
+If the sample providers appear in an older workspace, use **Clear sample
+providers** only if you want to remove those exact sample assignments.
+Edited settings are never reset automatically. No keys or external job
+files are needed for **Cases**. The desktop display does not change validation
+or authorize external work.
 
 ### GUI pages
 

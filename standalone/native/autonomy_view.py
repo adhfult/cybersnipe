@@ -74,7 +74,10 @@ def readiness(status) -> dict:
                 if env_name not in missing_keys:
                     missing_keys.append(env_name)
         if missing_keys:
-            blockers.append("Assigned cloud roles require credentials for " + ", ".join(missing_keys) + ".")
+            if status.get("sample_routing"):
+                blockers.append("Sample models are assigned. Setup can clear the examples without deleting saved keys.")
+            else:
+                blockers.append("Your saved model assignments reference unset keys: " + ", ".join(missing_keys) + ".")
     roles = _mapping(status.get("roles"))
     has_roles = any(
         (isinstance(role, dict) and (role.get("provider") or role.get("model") or role.get("candidates")))
@@ -84,7 +87,7 @@ def readiness(status) -> dict:
     if not has_roles:
         blockers.append("Assign model roles in Setup.")
     if isinstance(status.get("missing_env"), list) and status["missing_env"]:
-        notes.append("Some integration settings are unset. Health lists the variable names.")
+        notes.append("Health lists unset integration variables under Integration details.")
     error = status.get("error")
     if error:
         notes.append("Status: " + _text(error, 200))
