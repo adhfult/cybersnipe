@@ -287,6 +287,27 @@ def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
     assert outside.read_text(encoding="utf-8") == "providers: {}\nroles: {}\n"
 
 
+def test_cli_imports_without_posix_resource_module(tmp_path):
+    script = """
+import builtins
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / "vendor"), str(root / "src")]
+real_import = builtins.__import__
+def blocked(name, *args, **kwargs):
+    if name == "resource":
+        raise ModuleNotFoundError("No module named 'resource'", name="resource")
+    return real_import(name, *args, **kwargs)
+builtins.__import__ = blocked
+import bounty_hunter.browser.engine as engine
+assert engine.resource is None
+import bounty_hunter.cli
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(ROOT)],
+                   cwd=tmp_path, check=True)
+
+
 def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path):
     workspace_ui = _workspace_ui()
     ws = tmp_path / "workspace"
