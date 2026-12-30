@@ -56,7 +56,21 @@ def readiness(status) -> dict:
     except (TypeError, ValueError):
         warnings = 0
     if failures:
-        blockers.append(f"Fix {failures} configuration failure(s) in Setup or run doctor.")
+        details = []
+        raw_diagnostics = status.get("diagnostics")
+        if not isinstance(raw_diagnostics, list):
+            raw_diagnostics = status.get("config_diagnostics")
+        if isinstance(raw_diagnostics, list):
+            for item in raw_diagnostics:
+                if isinstance(item, dict) and item.get("level") == "fail":
+                    message = _text(item.get("message"), 240)
+                    if message and message not in details:
+                        details.append(message)
+        if details:
+            for message in details[:4]:
+                blockers.append("Fix configuration: " + message)
+        else:
+            blockers.append(f"Fix {failures} configuration failure(s) in Setup or run doctor.")
     providers = status.get("providers") if isinstance(status.get("providers"), list) else []
     valid_providers = [provider for provider in providers if isinstance(provider, dict)]
     if not valid_providers:

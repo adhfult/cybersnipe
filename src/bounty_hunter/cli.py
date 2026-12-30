@@ -210,7 +210,13 @@ def _setup_example_dir() -> Path:
     )
 
 
-def _setup_read_regular_bytes(path: Path, label: str, limit: int = 2 * 1024 * 1024) -> bytes:
+def _setup_read_regular_bytes(
+    path: Path,
+    label: str,
+    limit: int = 2 * 1024 * 1024,
+    *,
+    kind: str = "example config",
+) -> bytes:
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -220,18 +226,18 @@ def _setup_read_regular_bytes(path: Path, label: str, limit: int = 2 * 1024 * 10
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        raise _SetupError(f"unreadable example config: {label}") from exc
+        raise _SetupError(f"unreadable {kind}: {label}") from exc
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or opened.st_size > limit:
-            raise _SetupError(f"example config is not a regular file: {label}")
+            raise _SetupError(f"{kind} is not a regular file: {label}")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
             data = stream.read(limit + 1)
     except _SetupError:
         raise
     except OSError as exc:
-        raise _SetupError(f"unreadable example config: {label}") from exc
+        raise _SetupError(f"unreadable {kind}: {label}") from exc
     finally:
         if fd >= 0:
             try:
@@ -239,7 +245,7 @@ def _setup_read_regular_bytes(path: Path, label: str, limit: int = 2 * 1024 * 10
             except OSError:
                 pass
     if len(data) > limit:
-        raise _SetupError(f"example config is too large: {label}")
+        raise _SetupError(f"{kind} is too large: {label}")
     return data
 
 
@@ -256,6 +262,62 @@ def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
             raise _SetupError(f"example config is not a regular file: {name}.example.yaml")
         examples[name] = (src, _setup_read_regular_bytes(src, f"{name}.example.yaml"))
     return examples
+
+
+def _setup_read_prompt_files() -> list[tuple[str, Path, bytes]]:
+    """Read packaged config/prompts/** overlays without following symlinks."""
+    config_dir = _setup_example_dir()
+    root = config_dir / "prompts"
+    try:
+        st = os.lstat(root)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _SetupError("cannot inspect packaged prompts") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise _SetupError("packaged prompts directory must not be a symlink")
+    if not stat.S_ISDIR(st.st_mode):
+        raise _SetupError("packaged prompts path must be a directory")
+
+    found: list[tuple[str, Path, bytes]] = []
+
+    def walk(directory: Path, parts: tuple[str, ...]) -> None:
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError as exc:
+            rel_dir = "/".join(("config", "prompts", *parts))
+            raise _SetupError(f"cannot read packaged prompts directory: {rel_dir}") from exc
+        for name in names:
+            src = directory / name
+            rel_parts = (*parts, name)
+            rel = "/".join(("config", "prompts", *rel_parts))
+            try:
+                info = os.lstat(src)
+            except OSError as exc:
+                raise _SetupError(f"cannot inspect packaged prompt: {rel}") from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise _SetupError(f"packaged prompt must not be a symlink: {rel}")
+            if stat.S_ISDIR(info.st_mode):
+                walk(src, rel_parts)
+            elif stat.S_ISREG(info.st_mode):
+                found.append((rel, src, _setup_read_regular_bytes(src, rel, kind="prompt overlay")))
+            else:
+                raise _SetupError(f"packaged prompt is not a regular file: {rel}")
+
+    walk(root, ())
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _setup_prompt_dirs(ws: Path, rels: Sequence[str]) -> list[tuple[str, Path]]:
+    """Return missing-checkable destination directories in parent-first order."""
+    dirs: dict[str, Path] = {}
+    for rel in rels:
+        parent = Path(rel).parent
+        while parent.as_posix() not in ("", ".", "config"):
+            dirs[parent.as_posix()] = ws / parent
+            parent = parent.parent
+    return [(rel, dirs[rel]) for rel in sorted(dirs, key=lambda r: (len(Path(r).parts), r))]
 
 
 _KNOWN_API_KEY_ENVS = (
@@ -406,6 +468,7 @@ def _run_setup(args: argparse.Namespace) -> int:
     try:
         ws = _setup_workspace(getattr(args, "workspace", None))
         examples = _setup_read_examples()
+        prompt_files = _setup_read_prompt_files()
         env_names = _setup_env_names(examples)
         env_template = _setup_env_template(env_names)
 
@@ -420,6 +483,13 @@ def _run_setup(args: argparse.Namespace) -> int:
             rel = f"config/{name}.yaml"
             planned_files.append((rel, ws / rel, examples[name][1]))
         planned_files.append((".env.example", ws / ".env.example", env_template))
+        for rel, _src, data in prompt_files:
+            planned_files.append((rel, ws / rel, data))
+
+        dirs_to_create: list[tuple[str, Path]] = []
+        for rel_dir, dir_path in _setup_prompt_dirs(ws, [rel for rel, _src, _data in prompt_files]):
+            if not _setup_dir_state(dir_path, f"workspace/{rel_dir}"):
+                dirs_to_create.append((rel_dir, dir_path))
 
         skipped: list[str] = []
         to_create: list[tuple[str, Path, bytes]] = []
@@ -439,6 +509,8 @@ def _run_setup(args: argparse.Namespace) -> int:
                 _setup_create_dir(config_dir, "workspace/config")
             if not prompts_exists:
                 _setup_create_dir(prompts_dir, "workspace/prompts")
+            for rel_dir, dir_path in dirs_to_create:
+                _setup_create_dir(dir_path, f"workspace/{rel_dir}")
             for rel, dest, data in to_create:
                 if _setup_write_new(dest, rel, data):
                     created.append(rel)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -13,6 +14,13 @@ from bounty_hunter.core.config import load_workspace_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_SECTIONS = ("pipeline", "routing", "platforms", "harnesses", "sandboxes")
+PROMPT_FILES = [
+    "config/prompts/families/deepseek.md",
+    "config/prompts/families/llama_cpp.md",
+    "config/prompts/jobs/day0_sniper.md",
+    "config/prompts/jobs/fix_bypass_miner.md",
+    "config/prompts/jobs/scout_hourly.md",
+]
 
 
 def _run_setup(capsys, *argv):
@@ -36,7 +44,7 @@ def test_setup_creates_examples_and_env_template(tmp_path, capsys):
         "allow_active_testing_default": False,
     }
 
-    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"]
+    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"] + PROMPT_FILES
     assert payload["created"] == expected
     assert payload["planned"] == expected
     assert payload["skipped"] == []
@@ -48,7 +56,15 @@ def test_setup_creates_examples_and_env_template(tmp_path, capsys):
         src = REPO_ROOT / "config" / f"{name}.example.yaml"
         assert dest.read_bytes() == src.read_bytes()
         assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o600
+    for rel in PROMPT_FILES:
+        dest = ws / rel
+        src = REPO_ROOT / rel
+        assert dest.read_bytes() == src.read_bytes()
+        assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o600
     assert stat.S_IMODE(os.lstat(ws / "config").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(ws / "config" / "prompts").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(ws / "config" / "prompts" / "families").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(ws / "config" / "prompts" / "jobs").st_mode) == 0o700
     assert stat.S_IMODE(os.lstat(ws / "prompts").st_mode) == 0o700
 
     env_text = (ws / ".env.example").read_text(encoding="utf-8")
@@ -93,6 +109,9 @@ def test_setup_second_run_skips_and_preserves_edits(tmp_path, capsys):
     routing = ws / "config" / "routing.yaml"
     edited = routing.read_text(encoding="utf-8") + "\n# local edit\n"
     routing.write_text(edited, encoding="utf-8")
+    prompt = ws / "config" / "prompts" / "jobs" / "scout_hourly.md"
+    edited_prompt = prompt.read_text(encoding="utf-8") + "\n<!-- local prompt edit -->\n"
+    prompt.write_text(edited_prompt, encoding="utf-8")
 
     rc, out, err = _run_setup(capsys, "--workspace", str(ws), "--json")
     assert rc == 0, err
@@ -101,8 +120,10 @@ def test_setup_second_run_skips_and_preserves_edits(tmp_path, capsys):
     assert payload["created"] == []
     assert payload["planned"] == []
     assert "config/routing.yaml" in payload["skipped"]
-    assert len(payload["skipped"]) == 6
+    assert "config/prompts/jobs/scout_hourly.md" in payload["skipped"]
+    assert len(payload["skipped"]) == 11
     assert routing.read_text(encoding="utf-8") == edited
+    assert prompt.read_text(encoding="utf-8") == edited_prompt
 
 
 def test_setup_dry_run_creates_nothing(tmp_path, capsys):
@@ -114,7 +135,7 @@ def test_setup_dry_run_creates_nothing(tmp_path, capsys):
     assert payload["dry_run"] is True
     assert payload["created"] == []
     assert payload["skipped"] == []
-    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"]
+    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"] + PROMPT_FILES
     assert payload["planned"] == expected
     assert not ws.exists()
 
@@ -150,6 +171,43 @@ def test_setup_refuses_symlink_destination_file(tmp_path, capsys):
     assert payload["error"]
     assert outside.read_text(encoding="utf-8") == "untouched"
     assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / ".env.example").exists()
+    assert not (ws / "prompts").exists()
+
+
+def test_setup_refuses_symlink_prompt_dir(tmp_path, capsys):
+    ws = tmp_path / "workspace"
+    (ws / "config").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, ws / "config" / "prompts")
+
+    rc, out, err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert "symlink" in payload["error"]
+    assert list(outside.iterdir()) == []
+    assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / ".env.example").exists()
+    assert not (ws / "prompts").exists()
+
+
+def test_setup_refuses_symlink_prompt_destination(tmp_path, capsys):
+    ws = tmp_path / "workspace"
+    (ws / "config" / "prompts" / "jobs").mkdir(parents=True)
+    outside = tmp_path / "outside.md"
+    outside.write_text("untouched", encoding="utf-8")
+    os.symlink(outside, ws / "config" / "prompts" / "jobs" / "scout_hourly.md")
+
+    rc, out, err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert payload["error"]
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / "config" / "prompts" / "families" / "deepseek.md").exists()
     assert not (ws / ".env.example").exists()
     assert not (ws / "prompts").exists()
 
@@ -217,6 +275,7 @@ def test_setup_uses_copied_packaged_layout_examples(tmp_path, monkeypatch, capsy
         if name == "routing":
             data += b"# packaged layout copy\n"
         (app / "config" / f"{name}.example.yaml").write_bytes(data)
+    shutil.copytree(REPO_ROOT / "config" / "prompts", app / "config" / "prompts")
     monkeypatch.setattr(settings, "__file__", str(app / "src" / "bounty_hunter" / "core" / "settings.py"))
     assert settings.default_repo_root() == app
 
@@ -225,10 +284,12 @@ def test_setup_uses_copied_packaged_layout_examples(tmp_path, monkeypatch, capsy
     assert rc == 0, err
     payload = json.loads(out)
     assert payload["ok"] is True
-    assert len(payload["created"]) == 6
+    assert len(payload["created"]) == 11
     assert (ws / "config" / "routing.yaml").read_bytes().endswith(b"# packaged layout copy\n")
     for name in EXAMPLE_SECTIONS:
         assert (ws / "config" / f"{name}.yaml").is_file()
+    for rel in PROMPT_FILES:
+        assert (ws / rel).is_file()
     assert (ws / ".env.example").is_file()
     assert (ws / "prompts").is_dir()
 
@@ -262,8 +323,9 @@ def test_setup_tolerates_unsupported_chmod_on_non_posix(tmp_path, monkeypatch, c
     assert rc == 0, err
     payload = json.loads(out)
     assert payload["ok"] is True
-    assert len(payload["created"]) == 6
+    assert len(payload["created"]) == 11
     assert (ws / "config" / "routing.yaml").is_file()
+    assert (ws / "config" / "prompts" / "jobs" / "scout_hourly.md").is_file()
     assert (ws / ".env.example").is_file()
 
 

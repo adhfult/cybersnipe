@@ -1,5 +1,6 @@
 """Validation and the public configuration API."""
 
+import importlib
 import os
 from pathlib import Path
 from typing import Mapping, Optional
@@ -10,6 +11,23 @@ from .config_io import _stdlib_yaml_load, load_yaml_file
 from .settings import ConfigDiagnostic, LoadedConfig, default_repo_root, load_workspace_config
 
 
+def _validation_environ(workspace: Path, env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
+    """Combine workspace .env with os.environ unless an explicit env was supplied."""
+    if env is not None:
+        return env
+    try:
+        # Imported lazily so maintenance dependency inventories stay explicit.
+        env_module = importlib.import_module(".env", __package__)
+        workspace_env = env_module.read_workspace_env(workspace)
+    except (OSError, ValueError, ImportError):
+        workspace_env = {}
+    if not workspace_env:
+        return os.environ
+    combined = dict(workspace_env)
+    combined.update(os.environ)
+    return combined
+
+
 def _check_safe_prompt_relpath(raw: str, *, config_dir: Path, workspace: Path) -> Optional[str]:
     text = str(raw or "").strip()
     if not text:
@@ -17,7 +35,14 @@ def _check_safe_prompt_relpath(raw: str, *, config_dir: Path, workspace: Path) -
     p = Path(text)
     if p.is_absolute() or ".." in p.parts:
         return f"prompt path must be relative without '..': {raw!r}"
-    for root in (workspace / "prompts", workspace / "config" / "prompts", config_dir / "prompts", config_dir):
+    roots = (
+        workspace / "prompts",
+        workspace / "config" / "prompts",
+        config_dir / "prompts",
+        config_dir,
+        default_repo_root() / "config" / "prompts",
+    )
+    for root in roots:
         cand = (root / p)
         if cand.is_symlink():
             return f"prompt path refuses symlink: {cand}"
@@ -67,7 +92,7 @@ def inspect_loaded(
         return [error], counts
 
     diagnostics = _validate_pipeline(cfg)
-    diagnostics.extend(_validate_routing(cfg, os.environ if env is None else env))
+    diagnostics.extend(_validate_routing(cfg, _validation_environ(cfg.workspace, env)))
     platform_checks, enabled = _validate_platforms(cfg.platforms)
     diagnostics.extend(platform_checks)
     if not diagnostics:
@@ -171,20 +196,27 @@ def _validate_routing(cfg: LoadedConfig, environ: Mapping[str, str]) -> list[Con
 
 def _validate_families(role: Mapping, providers: Mapping) -> list[ConfigDiagnostic]:
     families = set()
-    for candidate in role.get("candidates", ()):
-        if not isinstance(candidate, Mapping):
-            continue
-        provider = providers.get(str(candidate.get("provider")), {})
-        family = str(candidate.get("family") or provider.get("family") or "").strip().lower()
+
+    def add_family(entry: Mapping) -> None:
+        provider = providers.get(str(entry.get("provider")), {})
+        if not isinstance(provider, Mapping):
+            provider = {}
+        family = str(entry.get("family") or provider.get("family") or "").strip().lower()
         if family:
             families.add(family)
+
+    if role.get("provider") or role.get("family"):
+        add_family(role)
+    for candidate in role.get("candidates", ()):
+        if isinstance(candidate, Mapping):
+            add_family(candidate)
     diagnostics = []
     minimum = role.get("min_distinct_families", 2)
     if type(minimum) is not int or minimum < 2:
         diagnostics.append(ConfigDiagnostic("fail", "routing", "min_distinct_families must be an integer >= 2"))
         minimum = 2
     if len(families) < minimum:
-        msg = f"second_opinion has {len(families)} distinct candidate families ({sorted(families)}), needs >= {minimum}"
+        msg = f"second_opinion has {len(families)} distinct model families ({sorted(families)}), needs >= {minimum}"
         diagnostics.append(ConfigDiagnostic("fail", "routing", msg))
     return diagnostics
 

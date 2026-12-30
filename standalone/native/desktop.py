@@ -299,7 +299,7 @@ def split_diagnostics(rows, status):
             sample_keys = True
         elif (section == "routing" and status.get("providers") == []
               and ((level == "warn" and message == "no providers configured")
-                   or (level == "fail" and message == "second_opinion has 0 distinct candidate families ([]), needs >= 2"))):
+                   or (level == "fail" and message == "second_opinion has 0 distinct model families ([]), needs >= 2"))):
             no_models = True
         else:
             visible.append(row)
@@ -1754,7 +1754,7 @@ class Desktop:
         if empty_roles:
             roles = {}
         elif roles:
-            self.label(card, "Existing second-opinion models are kept unless you replace them here.",
+            self.label(card, "Role assignments are saved here. Second opinion requires at least two distinct non-reviewer model families.",
                        13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
         self._model_labels = {}
@@ -1796,7 +1796,21 @@ class Desktop:
             self._field_label(grid, "Model").grid(row=0, column=1, sticky="w")
             combo.grid(row=1, column=0, sticky="ew", padx=(0, 10), pady=(2, 0))
             model_entry.grid(row=1, column=1, sticky="ew", pady=(2, 0))
-            self._setup_role_widgets[role_name] = {"provider": provider_var, "model": model_entry}
+            widgets = {"provider": provider_var, "model": model_entry}
+            if role_name == "second_opinion":
+                candidates = role.get("candidates") if isinstance(role.get("candidates"), list) else []
+                candidate_text = ", ".join(
+                    model_label(c.get("provider"), c.get("model"))
+                    for c in candidates if isinstance(c, dict) and c.get("provider")
+                )
+                self._field_label(
+                    grid,
+                    "Second-opinion candidates (provider/model, comma-separated; two distinct families required)",
+                ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+                candidate_entry = self._entry(grid, candidate_text, width=64)
+                candidate_entry.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+                widgets["candidates"] = candidate_entry
+            self._setup_role_widgets[role_name] = widgets
         if ordered:
             self.button(card, "Save roles", self._save_roles, True, side="left", padx=(0, 0))
 
@@ -2063,6 +2077,37 @@ class Desktop:
                 patch["provider"] = provider
             if model:
                 patch["model"] = model
+            if "candidates" in widgets:
+                import re
+                raw_candidates = widgets["candidates"].get().strip()
+                if raw_candidates:
+                    candidates = []
+                    for chunk in re.split(r"[,\n]+", raw_candidates):
+                        chunk = chunk.strip()
+                        if not chunk:
+                            continue
+                        if "/" not in chunk:
+                            messagebox.showerror(
+                                "Check second-opinion candidates",
+                                "Enter candidates as provider/model, separated by commas.",
+                                parent=self.root,
+                            )
+                            return
+                        candidate_provider, candidate_model = chunk.split("/", 1)
+                        candidate_provider = candidate_provider.strip()
+                        candidate_model = candidate_model.strip()
+                        if not candidate_provider:
+                            messagebox.showerror(
+                                "Check second-opinion candidates",
+                                "Each candidate needs a provider name before the slash.",
+                                parent=self.root,
+                            )
+                            return
+                        candidate = {"provider": candidate_provider}
+                        if candidate_model:
+                            candidate["model"] = candidate_model
+                        candidates.append(candidate)
+                    patch["candidates"] = candidates
             if patch:
                 roles_patch[name] = patch
         try:

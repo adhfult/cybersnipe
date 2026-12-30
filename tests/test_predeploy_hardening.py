@@ -15,9 +15,11 @@ from pathlib import Path
 
 from bounty_hunter import cli
 from bounty_hunter.core.config import (
+    LoadedConfig,
     _stdlib_yaml_load,
     load_workspace_config,
     validate_configs,
+    validate_loaded,
 )
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import (
@@ -103,6 +105,132 @@ class PreDeployHardeningTests(unittest.TestCase):
             diags = validate_configs(ws, allow_example_fallback=True, env={"DEEPSEEK_API_KEY": "x", "ANTHROPIC_API_KEY": "x", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"})
             fails = [d for d in diags if d.level == "fail"]
             self.assertEqual(fails, [], f"unexpected config failures: {fails}")
+
+    def test_validate_configs_and_doctor_recognize_workspace_dotenv_keys(self) -> None:
+        key = "CYBER_DOTENV_API_KEY"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "config").mkdir()
+            (ws / "config" / "routing.yaml").write_text(
+                "providers:\n"
+                "  cloud:\n"
+                "    type: openai_compat\n"
+                "    base_url: https://example.com/v1\n"
+                "    api_key_env: CYBER_DOTENV_API_KEY\n"
+                "    family: cloud\n"
+                "    local: false\n"
+                "roles:\n"
+                "  lead_analyst:\n"
+                "    provider: cloud\n"
+                "    model: demo\n",
+                encoding="utf-8",
+            )
+            os.environ.pop(key, None)
+            missing = validate_configs(ws)
+            self.assertTrue(any(key in d.message and "currently unset" in d.message for d in missing))
+
+            (ws / ".env").write_text(f"{key}=workspace-secret-value\n", encoding="utf-8")
+            os.chmod(ws / ".env", 0o600)
+            recognized = validate_configs(ws)
+            self.assertFalse(any(key in d.message for d in recognized), recognized)
+
+            # An explicit env mapping is used as given, without merging workspace .env.
+            explicit = validate_configs(ws, env={})
+            self.assertTrue(any(key in d.message and "currently unset" in d.message for d in explicit))
+
+            # Existing process environment takes precedence, including empty values.
+            os.environ[key] = ""
+            try:
+                empty_process = validate_configs(ws)
+                self.assertTrue(any(key in d.message and "currently unset" in d.message for d in empty_process))
+            finally:
+                os.environ.pop(key, None)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["doctor", "--workspace", str(ws), "--json"])
+            self.assertEqual(rc, 0)
+            doc = json.loads(buf.getvalue())
+            config_checks = [c for c in doc["checks"] if c["name"].startswith("config:")]
+            self.assertTrue(config_checks)
+            self.assertFalse(any(key in c["detail"] for c in config_checks), config_checks)
+            self.assertTrue(any(c["status"] == "ok" for c in config_checks), config_checks)
+
+    def test_validate_configs_falls_back_when_workspace_dotenv_is_unreadable(self) -> None:
+        key = "CYBER_BAD_DOTENV_KEY"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "config").mkdir()
+            (ws / "config" / "routing.yaml").write_text(
+                "providers:\n"
+                "  cloud:\n"
+                "    type: openai_compat\n"
+                "    base_url: https://example.com/v1\n"
+                "    api_key_env: CYBER_BAD_DOTENV_KEY\n"
+                "    family: cloud\n"
+                "    local: false\n"
+                "roles:\n"
+                "  lead_analyst:\n"
+                "    provider: cloud\n"
+                "    model: demo\n",
+                encoding="utf-8",
+            )
+            os.environ.pop(key, None)
+            outside = ws / "outside.env"
+            outside.write_text(f"{key}=private-canary\n", encoding="utf-8")
+            (ws / ".env").symlink_to(outside)
+            diags = validate_configs(ws)
+            self.assertTrue(any(key in d.message and "currently unset" in d.message for d in diags))
+            self.assertNotIn("private-canary", str(diags))
+
+            (ws / ".env").unlink()
+            (ws / ".env").write_bytes(b"\xff\xfeinvalid")
+            diags = validate_configs(ws)
+            self.assertTrue(any(key in d.message and "currently unset" in d.message for d in diags))
+
+    def test_second_opinion_families_include_direct_assignment_and_candidates(self) -> None:
+        ws = Path(tempfile.gettempdir()) / "synthetic-workspace"
+        providers = {
+            "deepseek": {"family": "deepseek", "local": True},
+            "openrouter": {"family": "openrouter", "local": True},
+        }
+        combined = LoadedConfig(
+            ws,
+            ws,
+            routing={
+                "providers": providers,
+                "roles": {
+                    "second_opinion": {
+                        "provider": "deepseek",
+                        "model": "deepseek-reasoner",
+                        "candidates": [{"provider": "openrouter", "model": "qwen"}],
+                        "min_distinct_families": 2,
+                    }
+                },
+            },
+        )
+        failures = [d for d in validate_loaded(combined) if d.level == "fail"]
+        self.assertEqual(failures, [], failures)
+
+        single_family = LoadedConfig(
+            ws,
+            ws,
+            routing={
+                "providers": providers,
+                "roles": {
+                    "second_opinion": {
+                        "provider": "deepseek",
+                        "model": "deepseek-reasoner",
+                        "candidates": [{"provider": "deepseek", "model": "deepseek-chat"}],
+                        "min_distinct_families": 2,
+                    }
+                },
+            },
+        )
+        failures = [d for d in validate_loaded(single_family) if d.level == "fail"]
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("distinct model families", failures[0].message)
+        self.assertIn("needs >= 2", failures[0].message)
 
     def test_validate_configs_rejects_broken_escalate_and_loosened_freshness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

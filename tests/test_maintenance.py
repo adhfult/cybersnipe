@@ -28,6 +28,36 @@ def test_status_has_no_workspace_writes(tmp_path, capsys):
     assert not list(tmp_path.iterdir())
 
 
+def test_status_recognizes_workspace_dotenv_keys(tmp_path, monkeypatch):
+    key = "CYBER_MAINT_DOTENV_KEY"
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "routing.yaml").write_text(
+        "providers:\n"
+        "  cloud:\n"
+        "    type: openai_compat\n"
+        "    base_url: https://example.com/v1\n"
+        "    api_key_env: CYBER_MAINT_DOTENV_KEY\n"
+        "    family: cloud\n"
+        "    local: false\n"
+        "roles:\n"
+        "  lead_analyst:\n"
+        "    provider: cloud\n"
+        "    model: demo\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv(key, raising=False)
+    missing = maintenance.status(tmp_path)
+    assert missing["healthy"]
+    assert missing["configuration"]["warnings"] == 1
+
+    (tmp_path / ".env").write_text(f"{key}=workspace-secret\n", encoding="utf-8")
+    (tmp_path / ".env").chmod(0o600)
+    recognized = maintenance.status(tmp_path)
+    assert recognized["healthy"]
+    assert recognized["configuration"]["warnings"] == 0
+
+
 def test_report_redacts_private_data(tmp_path, capsys):
     config = tmp_path / "config"
     config.mkdir()

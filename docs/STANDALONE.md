@@ -216,11 +216,12 @@ The Windows `.exe` takes the same arguments; see the Windows CLI console note
 below.
 
 `setup` creates a private workspace from safe examples. It copies
-`config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`, creates
-`.env.example` (variable names only) and `prompts/`, and never overwrites
-existing files. Use `--dry-run` to preview and `--json` for scripts. It writes
-no secrets, leaves dispatch and active testing off, and does not create
-`state/`.
+`config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`, copies the
+packaged prompt overlays into `config/prompts/` (`jobs/*.md`,
+`families/*.md`), creates `.env.example` (variable names only) and `prompts/`,
+and never overwrites existing files. Use `--dry-run` to preview and `--json`
+for scripts. It writes no secrets, leaves dispatch and active testing off, and
+does not create `state/`.
 
 | Location in the workspace | What it controls |
 | --- | --- |
@@ -229,7 +230,7 @@ no secrets, leaves dispatch and active testing off, and does not create
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
 | `config/pipeline.yaml` | Autonomy and safety flags, `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets, concurrency and notifications. |
-| `prompts/` or `config/prompts/` | Optional local prompt overlays. |
+| `prompts/` or `config/prompts/` | Prompt overlays. `setup` seeds `config/prompts/` from the packaged overlays without overwriting existing files. |
 | `.env.example` | Generated template of environment variable names only; `setup` never creates `.env`. Copy it to a private `.env` (mode `0600`). The GUI and direct CLI both load the workspace `.env` (existing environment variables take precedence), and systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. Never put secrets in YAML or commit real values. |
 
 `doctor` checks the sandbox, tools, RAM budget and configuration, and reports

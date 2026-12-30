@@ -389,6 +389,57 @@ def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
     return examples
 
 
+def _setup_read_prompts() -> list[tuple[str, bytes]]:
+    """Read packaged config/prompts/** files as (relative path, bytes).
+
+    A packaged layout without a prompts directory simply yields no prompt files.
+    Symlinks and non-regular entries are refused before any workspace writes.
+    """
+    config_dir = _setup_example_dir()
+    source = config_dir / "prompts"
+    try:
+        info = os.lstat(source)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise _WorkspaceSetupError("cannot inspect example prompts") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise _WorkspaceSetupError("example prompts directory must not be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        raise _WorkspaceSetupError("example prompts path must be a directory")
+
+    found: list[tuple[str, bytes]] = []
+
+    def walk(directory: Path, prefix: str) -> None:
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError as exc:
+            raise _WorkspaceSetupError("cannot read example prompts") from exc
+        for name in entries:
+            child = directory / name
+            rel = f"{prefix}/{name}" if prefix else name
+            try:
+                child_info = os.lstat(child)
+            except OSError as exc:
+                raise _WorkspaceSetupError(f"cannot inspect example prompt: {rel}") from exc
+            if stat.S_ISLNK(child_info.st_mode):
+                raise _WorkspaceSetupError(f"example prompt must not be a symlink: {rel}")
+            if stat.S_ISDIR(child_info.st_mode):
+                walk(child, rel)
+            elif stat.S_ISREG(child_info.st_mode):
+                try:
+                    data = _read_regular_bytes(child, 2 * 1024 * 1024)
+                except (OSError, ValueError) as exc:
+                    raise _WorkspaceSetupError(f"unreadable example prompt: {rel}") from exc
+                found.append((rel, data))
+            else:
+                raise _WorkspaceSetupError(f"example prompt is not a regular file: {rel}")
+
+    walk(source, "")
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 def _setup_env_names_from_text(text: str) -> set[str]:
     names: set[str] = set()
     for raw in text.splitlines():
@@ -599,6 +650,7 @@ def _initialize_workspace_builtin(ws: Path, *, unassigned=False) -> dict:
     """Create only missing workspace files. CLI example setup remains independent."""
     try:
         examples = _setup_read_examples()
+        prompt_files = _setup_read_prompts()
         if unassigned:
             source, routing = examples["routing"]
             examples["routing"] = source, _unassigned_routing(routing)
@@ -615,6 +667,22 @@ def _initialize_workspace_builtin(ws: Path, *, unassigned=False) -> dict:
             rel = f"config/{name}.yaml"
             planned_files.append((rel, ws / rel, examples[name][1]))
         planned_files.append((".env.example", ws / ".env.example", env_template))
+        prompt_dirs: list[str] = []
+        for prompt_rel, data in prompt_files:
+            rel = f"config/prompts/{prompt_rel}"
+            planned_files.append((rel, ws / rel, data))
+            parent = str(Path(prompt_rel).parent)
+            if parent and parent != ".":
+                parts = parent.split("/")
+                for index in range(1, len(parts) + 1):
+                    dir_rel = "config/prompts/" + "/".join(parts[:index])
+                    if dir_rel not in prompt_dirs:
+                        prompt_dirs.append(dir_rel)
+        if prompt_files:
+            prompt_dirs.insert(0, "config/prompts")
+        # Validate existing destination directories before creating anything.
+        for dir_rel in prompt_dirs:
+            _setup_dir_state(ws / dir_rel, f"workspace/{dir_rel}")
 
         skipped: list[str] = []
         to_create: list[tuple[str, Path, bytes]] = []
@@ -631,6 +699,10 @@ def _initialize_workspace_builtin(ws: Path, *, unassigned=False) -> dict:
             _setup_create_dir(config_dir, "workspace/config")
         if not prompts_exists:
             _setup_create_dir(prompts_dir, "workspace/prompts")
+        for dir_rel in sorted(prompt_dirs, key=lambda item: (item.count("/"), item)):
+            dir_path = ws / dir_rel
+            if not _setup_dir_state(dir_path, f"workspace/{dir_rel}"):
+                _setup_create_dir(dir_path, f"workspace/{dir_rel}")
         for rel, dest, data in to_create:
             if _setup_write_new(dest, rel, data):
                 created.append(rel)
@@ -1165,6 +1237,15 @@ def build_provider_editor_state(ws, *, for_form=False) -> dict:
     for cfg in platform_entries.values():
         if not isinstance(cfg, dict):
             continue
+        if not cfg.get("enabled", True):
+            continue
+        free_sources = cfg.get("free_sources")
+        if isinstance(free_sources, str):
+            has_free_sources = bool(free_sources.strip())
+        else:
+            has_free_sources = bool(free_sources)
+        if has_free_sources:
+            continue
         for key in ("api_token_env", "pat_env"):
             env_name = str(cfg.get(key) or "").strip()
             if env_name and not str(combined.get(env_name, "")).strip():
@@ -1265,6 +1346,7 @@ def save_provider_settings(ws, providers_patch, roles_patch, secrets_patch) -> d
                 raise ValueError("never store secrets in YAML")
         existing = roles.get(name)
         entry = dict(existing) if isinstance(existing, dict) else {}
+        direct_updated = False
         for key in ("provider", "model"):
             if key not in patch:
                 continue
@@ -1275,10 +1357,53 @@ def save_provider_settings(ws, providers_patch, roles_patch, secrets_patch) -> d
             if any(char in text for char in ("\n", "\r", "\x00")):
                 raise ValueError("role settings must be one line")
             if not text:
-                if name == "second_opinion" and entry.get("candidates"):
-                    continue
                 continue
             entry[key] = text
+            direct_updated = True
+        if "candidates" in patch and patch["candidates"] is not None:
+            raw_candidates = patch["candidates"]
+            if not isinstance(raw_candidates, (list, tuple)):
+                raise ValueError("role candidates must be a list")
+            candidates_patch = []
+            for item in raw_candidates:
+                if not isinstance(item, dict):
+                    raise ValueError("role candidates must be mappings")
+                for key in item:
+                    if str(key).strip().casefold() in FORBIDDEN_SECRET_KEYS:
+                        raise ValueError("never store secrets in YAML")
+                provider = str(item.get("provider") or "").strip()
+                model = str(item.get("model") or "").strip()
+                family = str(item.get("family") or "").strip()
+                for text in (provider, model, family):
+                    if any(char in text for char in ("\n", "\r", "\x00")):
+                        raise ValueError("role settings must be one line")
+                if not provider:
+                    raise ValueError("role candidate provider is required")
+                candidate = {"provider": provider}
+                if model:
+                    candidate["model"] = model
+                if family:
+                    candidate["family"] = family
+                candidates_patch.append(candidate)
+            entry["candidates"] = candidates_patch
+        if name == "second_opinion":
+            direct_provider = str(entry.get("provider") or "").strip()
+            if direct_provider and (direct_updated or "candidates" in patch):
+                direct_candidate = {"provider": direct_provider}
+                direct_model = str(entry.get("model") or "").strip()
+                if direct_model:
+                    direct_candidate["model"] = direct_model
+                existing_candidates = entry.get("candidates")
+                merged_candidates = [direct_candidate]
+                if isinstance(existing_candidates, (list, tuple)):
+                    for candidate in existing_candidates:
+                        if not isinstance(candidate, dict):
+                            continue
+                        if (str(candidate.get("provider") or "").strip() == direct_provider
+                                and str(candidate.get("model") or "").strip() == direct_model):
+                            continue
+                        merged_candidates.append(deepcopy(candidate))
+                entry["candidates"] = merged_candidates
         roles[name] = entry
     merged = dict(routing)
     merged["providers"] = providers
@@ -1574,6 +1699,8 @@ def _fallback_status(ws, error: str | None = None) -> dict:
             "providers": providers,
             "roles": roles,
             "missing_env": missing_env,
+            "config_diagnostics": editor.get("diagnostics")
+            if isinstance(editor.get("diagnostics"), list) else [],
             "controls": controls,
             "dispatch_gate": dispatch.get("effective", "Unknown"),
             "dispatch_marker": dispatch.get("marker", "Unknown"),

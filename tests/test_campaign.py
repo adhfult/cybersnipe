@@ -256,6 +256,49 @@ def test_campaign_status_unreferenced_providers_do_not_block_readiness(
     assert "UNUSED_CLOUD_API_KEY" not in status["missing_env"]
 
 
+def test_campaign_status_platform_tokens_are_optional_with_free_sources(
+    tmp_path: Path, monkeypatch
+) -> None:
+    for env_name in ("H1_API_TOKEN", "BUGCROWD_API_TOKEN", "INTIGRITI_PAT", "YESWEHACK_PAT"):
+        monkeypatch.delenv(env_name, raising=False)
+    ws = _setup_workspace(tmp_path)
+    (ws / ".env").write_text(
+        "DEEPSEEK_API_KEY=fake-deepseek-value\n"
+        "OPENROUTER_API_KEY=fake-openrouter-value\n"
+        "ANTHROPIC_API_KEY=fake-anthropic-value\n"
+        "GEMINI_API_KEY=fake-gemini-value\n",
+        encoding="utf-8",
+    )
+    os.chmod(ws / ".env", 0o600)
+    status = campaign.campaign_status(ws)
+    assert status["ready"] is True
+    assert status["config"]["failures"] == 0
+    assert status["missing_env"] == []
+
+    platforms_path = ws / "config" / "platforms.yaml"
+    text = platforms_path.read_text(encoding="utf-8")
+    text = text.replace(
+        "free_sources: [graphql_anon, format_json, sitemap, bounty_targets_data, lightpanda]",
+        "free_sources: []",
+    )
+    text = text.replace(
+        "  bugcrowd:\n"
+        "    enabled: true\n"
+        "    free_sources: [engagements_json, bounty_targets_data, lightpanda]",
+        "  bugcrowd:\n"
+        "    enabled: false\n"
+        "    free_sources: []",
+    )
+    platforms_path.write_text(text, encoding="utf-8")
+
+    status = campaign.campaign_status(ws)
+    assert "H1_API_TOKEN" in status["missing_env"]
+    assert "BUGCROWD_API_TOKEN" not in status["missing_env"]
+    assert "INTIGRITI_PAT" not in status["missing_env"]
+    assert "YESWEHACK_PAT" not in status["missing_env"]
+    assert "bugcrowd" not in status["platforms_enabled"]
+
+
 def test_campaign_status_scans_findings_safely(tmp_path: Path) -> None:
     ws = _setup_workspace(tmp_path)
     finding_dir = ws / "cases" / "case-1" / "findings" / "F-001"
