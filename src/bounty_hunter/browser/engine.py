@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import os
-import resource
+try:
+    import resource
+except ImportError:  # Windows native Python
+    resource = None  # type: ignore[assignment]
 import shutil
 import signal
 import socket
@@ -883,6 +886,9 @@ class ChromiumEngine(_CDPBrowserBase):
             return (["prlimit", f"--as={self.memory_max_bytes}", "--", *inner_argv], None)
 
         mem = self.memory_max_bytes
+
+        if resource is None or not hasattr(os, "setsid"):
+            return inner_argv, None
 
         def _preexec() -> None:
             os.setsid()
