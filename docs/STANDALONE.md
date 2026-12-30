@@ -16,20 +16,60 @@ command. In the [maintenance instructions](AUTOMATION.md) substitute
 ## Desktop beta
 
 The desktop beta is a distributable, full-feature beta. By default it opens a
-local case and health dashboard with three sample cases. It bundles Python,
-SQLite, Tk, fonts, PyYAML and the full CyberSnipe application code. A tester
-needs no terminal, Python installation, administrator access, Hermes profile or
-API key to use the local dashboard and sample workflow.
+real workspace (default `~/bounty-workspace`; the selected workspace is saved
+in `~/.cybersnipe/workspace.json`) with onboarding to create or select one. It
+bundles Python, SQLite, Tk, fonts, PyYAML and the full CyberSnipe application
+code. A tester needs no terminal, Python installation, administrator access,
+Hermes profile or API key to use the local dashboard and sample workflow.
+
+### Product workflow
+
+1. Download the beta for your platform from the table below and open it.
+2. On first run, create or select a workspace. The default is
+   `~/bounty-workspace`; the preference is persisted in
+   `~/.cybersnipe/workspace.json`.
+3. Open **Setup** to configure providers, models and roles, platforms and
+   rules, and pipeline/discovery lanes, and to enter API keys. API keys are
+   stored only in the workspace `.env` (mode `0600`), never in YAML.
+4. Open **Autonomy** and choose **Start** to run an autonomous campaign
+   (scope sync, discovery lanes, lead qualification/ranking, case/task enqueue
+   and orchestrator drain). **Stop** ends the running campaign loop. Starting
+   requires explicit dispatch opt-in; the GUI confirmation writes
+   `pipeline.dispatch_enabled: true` and the consistent
+   `state/scout_dispatch.enabled` marker.
+5. Watch the live activity log and task/finding metrics, then review
+   **Findings** and use **Health**, **Cases** and **Maintenance** as needed.
+6. Public report submission is never autonomous. Review each finding and give
+   explicit per-report owner approval before submission.
 
 The launcher behaves as follows:
 
-- No arguments or `--gui` opens the local case/health dashboard (GUI).
+- No arguments or `--gui` opens the product workspace GUI (workspace onboarding
+  plus the pages below).
 - `--self-test` runs the GUI self-test.
 - Any other arguments run the full `bounty-hunter` CLI, for example
   `./CyberSnipe --help`, `setup --workspace ~/bounty-workspace`,
   `doctor --workspace ~/bounty-workspace`, `tick --workspace ... --json`,
   `status --json`, `board`, `approve`, `verify`, `prompt show`,
-  `notify flush`, `run`, `sync` or `diff`.
+  `notify flush`, `run`, `sync`, `diff`, `campaign` or `campaign-status`.
+
+### GUI pages
+
+- **Setup**: edit providers/models/roles (`config/routing.yaml`), platforms
+  and rules (`config/platforms.yaml`), and pipeline/discovery settings
+  (`config/pipeline.yaml`). API keys entered here are stored only in the
+  workspace `.env` (mode `0600`) and never in YAML.
+- **Autonomy**: **Start** and **Stop** the autonomous campaign, view the live
+  activity log, and inspect task and finding metrics. Start requires explicit
+  confirmation; Stop ends the active loop and never submits reports.
+- **Findings**: review finding packets. Public submission still requires
+  independent review and explicit per-report owner approval.
+- **Health**: run and export local health checks (same checks as the
+  maintenance dashboard below).
+- **Cases**: compare cases, review evidence and export drafts, including the
+  three sample cases.
+- **Maintenance**: local maintenance status and runs. The **Maintenance page**
+  button starts the optional loopback maintenance dashboard described below.
 
 ### Set up the CLI and workspace
 
@@ -54,21 +94,58 @@ no secrets, leaves dispatch and active testing off, and does not create
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key. Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key. The GUI **Setup** page stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
-| `config/pipeline.yaml` | Autonomy and safety flags, jobs and prompt overlays, budgets, concurrency and notifications. |
+| `config/pipeline.yaml` | Autonomy and safety flags, `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets, concurrency and notifications. |
 | `prompts/` or `config/prompts/` | Optional local prompt overlays. |
-| `.env.example` | Generated template of environment variable names. Copy it to a private `.env` (mode `0600`) for the systemd units, which load `~/bounty-workspace/.env`, or export the variables in your shell for direct CLI use. Never commit real values. |
+| `.env.example` | Generated template of environment variable names only; `setup` never creates `.env`. Copy it to a private `.env` (mode `0600`). The GUI and direct CLI both load the workspace `.env` (existing environment variables take precedence), and systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. Never put secrets in YAML or commit real values. |
 
 `doctor` checks the sandbox, tools, RAM budget and configuration, and reports
 missing providers or environment variables.
 
+### Autonomous campaign
+
+The GUI **Autonomy** page and the CLI share the same campaign engine:
+
+```sh
+./CyberSnipe campaign --workspace ~/bounty-workspace --once
+./CyberSnipe campaign --workspace ~/bounty-workspace --interval 60 --max-leads 5
+./CyberSnipe campaign-status --workspace ~/bounty-workspace --json
+./CyberSnipe campaign --workspace ~/bounty-workspace --enable
+./CyberSnipe campaign --workspace ~/bounty-workspace --disable
+```
+
+`campaign` accepts `--once`, `--enable` or `--disable`, `--interval N`,
+`--fixtures-dir DIR`, `--max-leads N` and `--json`. Each cycle runs scope sync
+and enabled discovery lanes (Day-0 scope diff, verified source-asset recon,
+cached AST sweep, fix-bypass, and optional advisory/JS lanes), qualifies and
+ranks leads in the `LeadQueue`, enqueues cases/tasks and drains the
+orchestrator. `campaign-status` reports campaign state and metrics.
+
+The campaign is fail-closed and requires explicit dispatch opt-in. `--enable`
+(or GUI Start confirmation) writes `pipeline.dispatch_enabled: true` and the
+consistent `state/scout_dispatch.enabled` marker; a missing, malformed or
+disagreeing marker blocks the CLI. Safe defaults remain
+`dispatch_enabled: false`, `cron_paused: true` and
+`allow_active_testing_default: false`; `--disable` turns dispatch off. Public
+report submission is never autonomous and owner approval is always required.
+
+Discovery lanes and caps live in the optional `discovery:` section of
+`config/pipeline.yaml` (see `config/pipeline.example.yaml`):
+`cycle_interval_seconds`, `max_leads_per_cycle`, `max_repos_per_cycle`,
+`cooldown_seconds`, `min_source_fixability`, `lanes` (`day0_scope_diff`,
+`scope_recon`, `ast_sweep`, `fix_bypass`, `js_mining`; JS mining is off by
+default) and optional `pinned_refs`. Source assets need exact pinned refs
+(tag/commit), configured as a map from source asset URL to tag/commit; unpinned
+source assets fail closed and are not processed.
+
 ### Autonomy and safety controls
 
 - `run` starts the orchestrator loop; `tick` runs one queue, reconcile and
-  notification pass; `sync` and `diff` refresh catalogs and show Day-0 scope
+  notification pass; `campaign` and `campaign-status` run and inspect the
+  autonomous campaign; `sync` and `diff` refresh catalogs and show Day-0 scope
   changes; `status` and `board` inspect work; `approve` and `verify` preview
   and check owner decisions.
 - Optional systemd user units in `ops/systemd/` are installed disabled or
@@ -79,7 +156,8 @@ missing providers or environment variables.
   grants. Public report submission is never autonomous and always requires
   independent review plus per-report owner approval.
 - To enable dispatch intentionally, review the configuration and Safeguards
-  checkpoints first, edit `pipeline.dispatch_enabled`, and keep the
+  checkpoints first, use `campaign --enable` or GUI **Start** confirmation (or
+  edit `pipeline.dispatch_enabled`), and keep the
   `state/scout_dispatch.enabled` marker and controls consistent. A missing,
   malformed or disagreeing marker blocks the CLI. See
   [preview and dispatch checks](ASSURANCE.md#preview-and-dispatch-checks) and
@@ -117,8 +195,16 @@ temporary files.
 
 ### Full beta capabilities
 
-- `bounty-hunter` CLI: `setup`, `run`, `sync`, `diff`, `tick`, `verify`,
-  `doctor`, `status`, `board`, `approve`, `prompt show` and `notify flush`.
+- `bounty-hunter` CLI: `setup`, `run`, `sync`, `diff`, `tick`, `campaign`,
+  `campaign-status`, `verify`, `doctor`, `status`, `board`, `approve`,
+  `prompt show` and `notify flush`.
+- Autonomous campaign engine: scope sync, discovery lanes with per-cycle caps
+  and pinned source refs, `LeadQueue` qualification/ranking, case/task enqueue
+  and orchestrator drain, with explicit dispatch opt-in and safe defaults.
+- Desktop GUI product workflow: workspace onboarding, **Setup** for
+  providers/keys/roles/rules, **Autonomy** Start/Stop with live activity log
+  and task/finding metrics, and **Findings**, **Health**, **Cases** and
+  **Maintenance** pages.
 - Discovery modules: `ast_sweep`, `js_miner`, `exposure_scanner`,
   `advisory_miner`, `scope_diff_sniper` and `lead_queue`.
 - Intel adapters: `crtsh`, `github_gitlab`, `nvd_epss`, `osv`, `wayback` and
@@ -138,17 +224,21 @@ the sample workflow remain available by default.
 ### External requirements and limitations
 
 - Network access for sync, intel feeds and model APIs.
-- A workspace from `setup` with the example configs, `.env.example` variable
-  template and `prompts/`.
-- API and model credentials supplied through environment variables referenced
-  by the workspace configuration. Copy `.env.example` to a private `.env` for
-  the systemd units or export the variables for direct CLI use; never commit
-  real values.
+- A workspace created by GUI onboarding or `setup`, with the example configs,
+  `.env.example` variable template and `prompts/`.
+- API and model credentials configured in the GUI **Setup** page (stored only
+  in the workspace `.env`, mode `0600`) or supplied through environment
+  variables referenced by the workspace configuration. The GUI and direct CLI
+  load the workspace `.env` (existing environment variables take precedence);
+  systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. `setup`
+  creates only `.env.example`, never `.env`; never commit real values.
+- Model accounts and keys for LLM-backed roles.
+- Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
+  unpinned source assets fail closed.
 - Browser binaries (`Lightpanda` or `Chromium`) and external tools such as
   `semgrep`, `ast-grep`, `nuclei`, `ffuf`, `gitleaks`, `katana`, `httpx`,
   `slither`, `foundry` and `ripgrep`.
 - OS sandbox facilities (`bwrap` or containers) for isolated execution.
-- Model accounts for LLM-backed roles.
 
 The beta bundles Python, SQLite, Tk, fonts, PyYAML and application code, but
 not these external tools, credentials, browser binaries or live targets.
@@ -161,6 +251,8 @@ without a console, CLI output has nowhere to appear. Use WSL, Linux or macOS
 for an interactive terminal, or redirect output to a file or pipe.
 
 ### Try the case workflow
+
+The sample case workflow is available on the **Cases** page.
 
 1. Click **Compare pending**. Retention review shows a 30-day expectation
    and a 45-day observation. Backup verification needs evidence. Access
@@ -181,8 +273,9 @@ for an interactive terminal, or redirect output to a file or pipe.
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.
 
-Use **Setup guide** for in-app pointers to the workspace config files,
-provider and model setup, harnesses and safety defaults.
+Use **Setup** to configure providers, API keys, roles and rules, and **Setup
+guide** for in-app pointers to the workspace config files, provider and model
+setup, harnesses and safety defaults.
 
 Use **Health** for the maintenance dashboard. The first health check runs automatically. Use **Run check** to add another
 sample. **Export JSON** saves up to 100 recent checks to a new file you
@@ -235,7 +328,8 @@ The launcher checks the embedded payload digest before extracting it to a
 fresh temporary directory and starting the isolated interpreter.
 Bundled licenses are available through **Licenses**.
 
-On each target desktop, exercise launch, the case and health dashboard, case
+On each target desktop, exercise launch, workspace onboarding, the Setup,
+Autonomy, Findings and Maintenance pages, the case and health dashboard, case
 creation, review, reopening, repeat checks, both themes, export, browser login
 and normal shutdown. Also exercise the packaged CLI (`--help`, `doctor --json`,
 `status --json`) where a console is available; on Windows see the CLI console

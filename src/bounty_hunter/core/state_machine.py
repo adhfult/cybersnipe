@@ -228,17 +228,24 @@ class StateMachine:
         if age < timedelta(0) or age > self.scope_age:
             raise InvalidTransitionError(f"program {case.program_key!r} scope verification is stale ({age})")
 
-        expected_parent_role = LINEAGE_PARENTS.get(task.role)
-        if expected_parent_role is not None:
+        if task.role == Role.SCOUT:
+            if task.parent_id is not None:
+                raise InvalidTransitionError(f"scout task {task_id!r} cannot have a parent")
+        elif task.role in LINEAGE_PARENTS:
+            expected_parent_role = LINEAGE_PARENTS[task.role]
             if task.parent_id is None:
                 raise InvalidTransitionError(f"{task.role.value} task {task_id!r} has no parent_id")
             parent = self.store.get_task(task.parent_id)
             if parent is None or parent.case_id != task.case_id or parent.role != expected_parent_role:
                 raise InvalidTransitionError(f"parent task {task.parent_id!r} invalid for {task.role.value}")
-            if parent.status not in (TaskStatus.DONE, TaskStatus.ARCHIVED):
+            if parent.status not in (TaskStatus.DONE, TaskStatus.ARCHIVED, TaskStatus.TRIAGE):
                 raise InvalidTransitionError(f"parent task {task.parent_id!r} is not complete")
         elif task.parent_id is not None:
-            raise InvalidTransitionError(f"scout task {task_id!r} cannot have a parent")
+            parent = self.store.get_task(task.parent_id)
+            if parent is None or parent.case_id != task.case_id:
+                raise InvalidTransitionError(f"parent task {task.parent_id!r} invalid for {task.role.value}")
+            if parent.status not in (TaskStatus.DONE, TaskStatus.ARCHIVED, TaskStatus.TRIAGE):
+                raise InvalidTransitionError(f"parent task {task.parent_id!r} is not complete")
         return task
 
     def post_run_barrier(self, task_id: str, *, artifacts_valid: bool, reason: str = "") -> TaskRecord:

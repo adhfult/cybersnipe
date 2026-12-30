@@ -8,5 +8,19 @@
     "max_review_age_hours": 24,
     "max_approval_age_hours": 24,
     "poll_interval_seconds": 5.0
+  },
+  "discovery": {
+    "cycle_interval_seconds": 60,
+    "max_leads_per_cycle": 5,
+    "max_repos_per_cycle": 2,
+    "cooldown_seconds": 3600,
+    "min_source_fixability": 0.25,
+    "lanes": {
+      "day0_scope_diff": true,
+      "scope_recon": true,
+      "ast_sweep": true,
+      "fix_bypass": true,
+      "js_mining": false
+    }
   }
 }

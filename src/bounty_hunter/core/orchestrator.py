@@ -94,14 +94,33 @@ class Orchestrator:
         try:
             outcome = await self.runner(running_task)
         except asyncio.CancelledError:
-            self.fsm.transition(task.task_id, TaskStatus.FAILED, last_error="runner cancelled")
+            self._settle_failure(task.task_id, "runner cancelled")
             raise
         except Exception as exc:  # noqa: BLE001 — fail closed and transition running -> failed
-            self.fsm.transition(
-                task.task_id,
+            self._settle_failure(task.task_id, f"{type(exc).__name__}: {exc}")
+            return
+        current = self.store.get_task(task.task_id)
+        current_status = current.status if current is not None else None
+        if current_status != TaskStatus.RUNNING:
+            # The runner transitioned the task itself (e.g. researcher -> validating -> done/failed/triage).
+            if current_status in (
+                TaskStatus.DONE,
+                TaskStatus.TRIAGE,
+                TaskStatus.NEEDS_PIVOT,
+                TaskStatus.BLOCKED,
                 TaskStatus.FAILED,
-                last_error=f"{type(exc).__name__}: {exc}",
-            )
+            ):
+                return
+            if current_status == TaskStatus.VALIDATING and outcome in (
+                TaskStatus.DONE,
+                TaskStatus.TRIAGE,
+                TaskStatus.NEEDS_PIVOT,
+                TaskStatus.BLOCKED,
+                TaskStatus.FAILED,
+            ):
+                self.fsm.transition(task.task_id, outcome)
+                return
+            self._settle_failure(task.task_id, f"unexpected runner status: {current_status!r}")
             return
         if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE, TaskStatus.NEEDS_PIVOT, TaskStatus.BLOCKED, TaskStatus.FAILED):
             if outcome in (TaskStatus.DONE, TaskStatus.TRIAGE):
@@ -113,6 +132,24 @@ class Orchestrator:
                 TaskStatus.FAILED,
                 last_error=f"unexpected runner outcome: {outcome!r}",
             )
+
+    def _settle_failure(self, task_id: str, last_error: str) -> None:
+        """Transition a task to FAILED unless the runner already settled it."""
+        current = self.store.get_task(task_id)
+        if current is None:
+            return
+        if current.status in (
+            TaskStatus.DONE,
+            TaskStatus.TRIAGE,
+            TaskStatus.NEEDS_PIVOT,
+            TaskStatus.BLOCKED,
+            TaskStatus.FAILED,
+        ):
+            return
+        try:
+            self.fsm.transition(task_id, TaskStatus.FAILED, last_error=last_error)
+        except InvalidTransitionError:
+            return
 
     def _settled(self, future: asyncio.Task[None]) -> None:
         self._active.discard(future)

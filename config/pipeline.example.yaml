@@ -19,6 +19,29 @@ pipeline:
   max_approval_age_hours: 24
   poll_interval_seconds: 5.0
 
+# Autonomous campaign discovery lanes and per-cycle caps. Safe by default:
+# lanes only research/source-asset scope and never submit reports; live dispatch
+# and active testing still require explicit operator opt-in. Never put API keys
+# or other secrets in YAML; credentials live in the workspace .env (mode 0600)
+# or environment variables named by api_key_env. Source assets need exact pinned
+# refs (tag/commit) for fail-closed scope; unpinned source assets are skipped.
+# Public report submission is never autonomous and always requires owner approval.
+discovery:
+  cycle_interval_seconds: 60
+  max_leads_per_cycle: 5
+  max_repos_per_cycle: 2
+  cooldown_seconds: 3600
+  min_source_fixability: 0.25
+  lanes:
+    day0_scope_diff: true
+    scope_recon: true
+    ast_sweep: true
+    fix_bypass: true
+    js_mining: false
+  # Optional operator-pinned refs: map source asset URL to exact tag/commit
+  # pinned_refs:
+  #   https://github.com/org/repo: v1.2.3
+
 # Standing per-cron / per-job prompt overlays.
 # Pass `--job <name>` or set `BOUNTY_JOB_NAME=<name>` so every role running under that
 # scheduled job automatically loads its optimization instructions on top of the base contract.

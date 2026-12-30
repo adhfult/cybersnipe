@@ -8,7 +8,7 @@ import sqlite3
 from statistics import median
 import sys
 
-tk = filedialog = font = messagebox = simpledialog = None
+tk = filedialog = font = messagebox = simpledialog = ttk = None
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
@@ -26,6 +26,8 @@ The desktop launcher also runs the full command-line interface. Pass CLI argumen
   ./CyberSnipe setup --workspace ~/bounty-workspace
   ./CyberSnipe doctor --workspace ~/bounty-workspace
   ./CyberSnipe status --json
+  ./CyberSnipe campaign --workspace ~/bounty-workspace --once
+  ./CyberSnipe campaign-status --workspace ~/bounty-workspace
   ./CyberSnipe sync
   ./CyberSnipe diff
   ./CyberSnipe tick
@@ -45,10 +47,11 @@ Run setup --workspace ~/bounty-workspace to prepare a private workspace. It copi
   config/harnesses.yaml
   config/sandboxes.yaml
 It also creates .env.example (variable names only, no secrets) and prompts/. Existing files are never overwritten. Use --dry-run to preview changes and --json for machine-readable output.
-Never put secrets in YAML. Credentials are environment variables named by config fields such as api_key_env. Copy .env.example to a private .env for the systemd units, or export the variables in your shell for direct CLI use.
+In the desktop app, open or create a workspace from onboarding or the Setup page. Setup -> Workspace can create or initialize a workspace and remember the choice on this computer.
+Never put secrets in YAML. Credentials are environment variables named by config fields such as api_key_env. In the desktop Setup page, API keys you enter are stored only in the private workspace .env file (mode 0600); they are never written to YAML or displayed again. Direct CLI commands and systemd units also load the workspace .env file; variables already set in your environment take precedence.
 
 3. PROVIDERS AND MODELS
-Edit config/routing.yaml. Under providers, each provider sets type, base_url, api_key_env, family and local. Under roles, assign a provider and model to each role, including escalation and second_opinion roles (second_opinion requires at least two provider families).
+Edit config/routing.yaml, or use Setup -> Providers & API keys and Roles & models in the desktop app. Under providers, each provider sets type, base_url, api_key_env, family and local. Under roles, assign a provider and model to each role, including escalation and second_opinion roles (second_opinion requires at least two provider families). API keys entered in Setup go only to the private .env file.
 Local llama.cpp (local_llama_server) needs no API key. Cloud providers read the environment variable named by api_key_env. Preview composed prompts with:
   ./CyberSnipe prompt show
 
@@ -59,12 +62,17 @@ Edit config/harnesses.yaml. Harnesses include native (the default) and optional 
 Edit config/sandboxes.yaml for sandbox profiles and toolchains. Use bwrap or container isolation for execution. Optional tools such as semgrep, ast-grep, gitleaks, foundry, slither, nuclei, ffuf, katana, httpx and ripgrep are operator-supplied; ./CyberSnipe doctor reports what is missing.
 
 6. AUTONOMY AND SAFE DEFAULTS
+The desktop Autonomy page has Start autonomous campaign, Stop campaign, and Run one cycle. Autonomous reconnaissance and research discover, qualify, research, fix and prepare reports, and show live activity, metrics and Findings. The campaign starts only after an explicit Start/confirmation or explicit enable; it is never enabled automatically on launch.
 run is the orchestrator loop. tick is a one-shot queue, reconcile and notifications pass. sync and diff refresh and compare scopes. Optional schedules are available as systemd units in ops/systemd/ or legacy Hermes schedules.
+CLI campaign commands:
+  ./CyberSnipe campaign --workspace ~/bounty-workspace --once
+  ./CyberSnipe campaign-status --workspace ~/bounty-workspace
+  ./CyberSnipe doctor --workspace ~/bounty-workspace
 Safe defaults in config/pipeline.yaml:
   dispatch_enabled: false
   cron_paused: true
   allow_active_testing_default: false
-Autonomy is OFF until you explicitly change configuration and review the docs. No live targets or credentials are bundled. Public report submission is never autonomous: it requires independent review and explicit per-report owner approval.
+Autonomy is OFF until you explicitly change configuration or press Start and review the docs. No live targets or credentials are bundled. Public report submission is never autonomous: it requires independent review and explicit per-report owner approval. The Findings page shows report readiness, review verdicts, second opinions and draft status, and always marks owner approval as required.
 
 7. BROWSER AND MAINTENANCE PAGE
 The Maintenance page button starts only a local loopback maintenance dashboard (username maintenance, with the password you choose) for health checks and reports. It is not browser automation.
@@ -76,17 +84,19 @@ See docs/STANDALONE.md, docs/SETUP.md and README.md.
 
 
 def _load_tk():
-    global tk, filedialog, font, messagebox, simpledialog
+    global tk, filedialog, font, messagebox, simpledialog, ttk
     if tk is None:
         import tkinter as tk_module
         from tkinter import filedialog as filedialog_module, font as font_module
         from tkinter import messagebox as messagebox_module, simpledialog as simpledialog_module
+        from tkinter import ttk as ttk_module
 
         tk = tk_module
         filedialog = filedialog_module
         font = font_module
         messagebox = messagebox_module
         simpledialog = simpledialog_module
+        ttk = ttk_module
     return tk
 
 
@@ -114,44 +124,156 @@ def export(path, runs):
 
 
 class Desktop:
-    def __init__(self, root, workspace):
+    def __init__(self, root, workspace, mode=None):
         _load_tk()
         from case_view import Cases
         self.root = root
-        self.workspace = workspace
+        if workspace is None:
+            try:
+                import workspace_ui
+                workspace = workspace_ui.load_workspace_preference() or workspace_ui.default_workspace()
+            except Exception:
+                workspace = Path.home() / "bounty-workspace"
+        self.workspace = Path(os.path.abspath(str(Path(workspace).expanduser())))
+        if mode is None:
+            try:
+                demo_path = (ROOT / "demo").resolve()
+                mode = "demo" if self.workspace.resolve() == demo_path else "live"
+            except OSError:
+                mode = "demo" if self.workspace == ROOT / "demo" else "live"
+        self.mode = mode
         self.runs = []
         self.server = None
         self.light = False
         self.family = font.nametofont("TkDefaultFont").actual("family")
-        root.title("CyberSnipe  ·  Private beta")
-        root.geometry("900x642")
-        root.minsize(880, 560)
-        self.icon = tk.PhotoImage(file=str(ROOT / "icon.png"))
-        self.logo = self.icon.subsample(2)
-        self.scene = tk.PhotoImage(file=str(ROOT / "scene.png"))
-        root.iconphoto(True, self.icon)
+        try:
+            self.mono = font.nametofont("TkFixedFont").actual("family")
+        except Exception:
+            self.mono = self.family
+        root.title("CyberSnipe  ·  Autonomous bug-bounty workspace")
+        root.geometry("1120x760")
+        root.minsize(960, 640)
+        self.icon = self._image("icon.png")
+        try:
+            self.logo = self.icon.subsample(2)
+        except Exception:
+            self.logo = self.icon
+        self.scene = self._image("scene.png")
+        try:
+            root.iconphoto(True, self.icon)
+        except Exception:
+            pass
         self.panel = tk.Frame(root)
         self.panel.pack(fill="both", expand=True)
         root.bind("<F5>", lambda _: self.refresh())
         root.bind("<Control-r>", lambda _: self.refresh())
         self.cases = Cases(self)
+        self.page_name = "autonomy"
+        self.status = {}
+        self.selected_finding = None
+        self.campaign_thread = None
+        self.stop_event = None
+        self._stop_requested = False
+        self._cycle_thread = None
+        self._worker_error = None
+        self._cycle_error = None
+        self._auto_refresh_id = None
+        self.destroyed = False
+        self._note_text = ""
+        self._onboarding_error = ""
+        self._last_status_sig = None
+        self._setup_provider_widgets = {}
+        self._setup_role_widgets = {}
+        self._setup_rule_widgets = {}
+        self._setup_lane_vars = {}
+        self._setup_platform_vars = {}
+        self.note = None
+        if self.mode == "live":
+            self.cases.visible = False
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.refresh()
+        root.bind("<Destroy>", self._on_destroy, add="+")
+        if self.mode == "demo":
+            self.refresh()
+        else:
+            self._fetch_status()
+            self.draw()
+            self._schedule_refresh()
+
+    def _image(self, name):
+        try:
+            return tk.PhotoImage(file=str(ROOT / name))
+        except Exception:
+            try:
+                return tk.PhotoImage(width=4, height=4)
+            except Exception:
+                return None
+
+    # ------------------------------------------------------------------
+    # Lifecycle and shared chrome
+    # ------------------------------------------------------------------
+
+    def _on_destroy(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
+        self.destroyed = True
+        if self._auto_refresh_id is not None:
+            try:
+                self.root.after_cancel(self._auto_refresh_id)
+            except Exception:
+                pass
+            self._auto_refresh_id = None
 
     def close(self):
         if self.cases.unsaved and not messagebox.askyesno(
                 "Discard changes?", "Closing will discard unsaved cases. Close anyway?", default="no"):
             return
-        self.root.destroy()
+        self._on_destroy()
+        if self.campaign_thread is not None and self.campaign_thread.is_alive():
+            if self.stop_event is not None:
+                self.stop_event.set()
+            try:
+                import workspace_ui
+                workspace_ui.request_campaign_stop(self.workspace)
+            except Exception:
+                pass
+            self.campaign_thread.join(timeout=1.5)
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _apply_theme(self):
+        if self.light:
+            self.page, self.card, self.soft, self.edge = "#edf2fa", "#ffffff", "#dfe9fc", "#cfdbef"
+            self.fg, self.muted, self.green, self.blue = "#122441", "#516585", "#007760", "#225ace"
+            self.amber, self.red, self.chip = "#945200", "#b3261e", "#eef4ff"
+        else:
+            self.page, self.card, self.soft, self.edge = "#0b0e14", "#151b26", "#232e42", "#303d54"
+            self.fg, self.muted, self.green, self.blue = "#f1f5ff", "#a4b5ce", "#57e3bd", "#8cbaff"
+            self.amber, self.red, self.chip = "#ffbf77", "#ff8b8b", "#1b2638"
+
+    def _set_note(self, text):
+        self._note_text = text
+        if self.note is not None:
+            try:
+                if self.note.winfo_exists():
+                    self.note.configure(text=text)
+            except Exception:
+                pass
 
     def refresh(self):
-        try:
-            self.runs.insert(0, measure(self.workspace))
-        except (ValueError, OSError, sqlite3.Error):
-            messagebox.showerror("Session stopped", "The session workspace changed. Reopen CyberSnipe to start fresh.")
-            self.root.destroy()
+        if self.mode == "demo":
+            try:
+                self.runs.insert(0, measure(self.workspace))
+            except (ValueError, OSError, sqlite3.Error):
+                messagebox.showerror("Session stopped", "The session workspace changed. Reopen CyberSnipe to start fresh.")
+                self.root.destroy()
+                return
+            del self.runs[100:]
+            self.draw()
             return
-        del self.runs[100:]
+        self._sync_threads()
+        self._fetch_status()
         self.draw()
 
     def switch(self):
@@ -169,7 +291,7 @@ class Desktop:
         except OSError:
             messagebox.showerror("Unable to export", "Choose a new file name in a writable folder.")
             return
-        self.note.configure(text="Report saved on this computer.")
+        self._set_note("Report saved on this computer.")
 
     def browser(self):
         import threading
@@ -196,7 +318,7 @@ class Desktop:
                 return
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
         address = f"http://127.0.0.1:{self.server.server_port}/"
-        self.note.configure(text=address + "    Username  maintenance")
+        self._set_note(address + "    Username  maintenance")
         webbrowser.open(address)
 
     def _plain_window(self, title, content):
@@ -226,7 +348,14 @@ class Desktop:
         return tk.Label(parent, text=text, font=(self.family, -size, weight), fg=color or self.fg,
                         bg=parent.cget("background"), borderwidth=0, padx=0, pady=0, **kw)
 
-    def button(self, parent, title, action, primary=False):
+    def button(self, parent, title, action, primary=False, *, side="right", padx=(8, 0),
+               fill=None, enabled=True):
+        if not enabled:
+            btn = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg=self.muted,
+                           bg=self.soft, padx=15, pady=8)
+            if side is not None:
+                btn.pack(side=side, padx=padx, fill=fill)
+            return btn
         base = "#3874e9" if primary else self.soft
         hover = "#295fcc" if primary else self.edge
         btn = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg="white" if primary else self.fg,
@@ -236,18 +365,24 @@ class Desktop:
         btn.bind("<Leave>", lambda _: btn.configure(bg=base))
         for event in ("<Button-1>", "<Return>", "<space>"):
             btn.bind(event, lambda _: action())
-        btn.pack(side="right", padx=(8, 0))
+        if side is not None:
+            btn.pack(side=side, padx=padx, fill=fill)
         return btn
 
+    # ------------------------------------------------------------------
+    # Demo / offline session mode (kept for packaged smoke compatibility)
+    # ------------------------------------------------------------------
+
     def draw(self):
+        if self.mode == "demo":
+            self._draw_demo()
+            return
+        self._draw_live()
+
+    def _draw_demo(self):
         for child in self.panel.winfo_children():
             child.destroy()
-        if self.light:
-            self.page, self.card, self.soft, self.edge = "#edf2fa", "#ffffff", "#dfe9fc", "#cfdbef"
-            self.fg, self.muted, self.green, self.blue = "#122441", "#516585", "#007760", "#225ace"
-        else:
-            self.page, self.card, self.soft, self.edge = "#0b0e14", "#151b26", "#232e42", "#303d54"
-            self.fg, self.muted, self.green, self.blue = "#f1f5ff", "#a4b5ce", "#57e3bd", "#8cbaff"
+        self._apply_theme()
         self.panel.configure(bg=self.page)
         top = tk.Frame(self.panel, bg=self.page)
         top.pack(fill="x", padx=22, pady=12)
@@ -270,7 +405,7 @@ class Desktop:
             (68, "Workspace healthy", 29, "#f3f7ff"),
             (109, "Local health check. Full CLI and Setup guide are included.", 14, "#c9d8ef"),
         ]:
-            hero.create_text(27, y, text=text, fill=color, anchor="w", font=(self.family, -size, "bold" if y!=109 else "normal"))
+            hero.create_text(27, y, text=text, fill=color, anchor="w", font=(self.family, -size, "bold" if y != 109 else "normal"))
         self.metrics()
         footer = tk.Frame(self.panel, bg=self.page)
         footer.pack(side="bottom", fill="x", padx=22, pady=10)
@@ -308,18 +443,18 @@ class Desktop:
             row = tk.Frame(card, bg=self.card)
             row.pack(fill="x", pady=3)
             self.label(row, name).pack(side="left")
-            self.label(row, self.runs[0]["controls"][key], 13, self.green, "bold").pack(side="right", padx=(32,0))
+            self.label(row, self.runs[0]["controls"][key], 13, self.green, "bold").pack(side="right", padx=(32, 0))
         tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
         warnings = self.runs[0]["warnings"]
         self.label(card, f"{warnings} configuration notices", 13, self.blue, "bold").pack(anchor="w")
         self.label(card, "No providers or roles configured.\nOpen Setup guide to create workspace config.", 12, self.muted,
-                   justify="left").pack(anchor="w", pady=(5,0))
+                   justify="left").pack(anchor="w", pady=(5, 0))
 
     def history(self, body):
         card = tk.Frame(body, bg=self.card, padx=18, pady=14)
         card.pack(fill="both", expand=True)
         self.label(card, "Recent checks", 16, weight="bold").pack(anchor="w")
-        self.label(card, "Latest 100 in this session  ·  Local time", 12, self.muted).pack(anchor="w", pady=(3,9))
+        self.label(card, "Latest 100 in this session  ·  Local time", 12, self.muted).pack(anchor="w", pady=(3, 9))
         rows = tk.Listbox(card, height=1, bg=self.card, borderwidth=0, highlightthickness=0,
                           selectbackground=self.soft, selectforeground=self.fg, activestyle="none",
                           fg=self.fg, font=(self.family, -14), exportselection=False)
@@ -332,6 +467,1222 @@ class Desktop:
         if len(self.runs) > 4:
             bar.pack(side="right", fill="y")
         rows.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------------------
+    # Live workspace UI
+    # ------------------------------------------------------------------
+
+    def _fetch_status(self):
+        try:
+            import workspace_ui
+            status = workspace_ui.workspace_status(self.workspace)
+        except Exception:
+            status = {"workspace": str(self.workspace), "ready": False, "error": "workspace status unavailable"}
+        if not isinstance(status, dict):
+            status = {"workspace": str(self.workspace), "ready": False, "error": "workspace status unavailable"}
+        self.status = status
+        return status
+
+    def _status_signature(self):
+        status = self.status if isinstance(self.status, dict) else {}
+        campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+        config = status.get("config") if isinstance(status.get("config"), dict) else {}
+        controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
+        stable = {
+            "workspace": status.get("workspace"),
+            "initialized": status.get("initialized"),
+            "ready": status.get("ready"),
+            "error": status.get("error"),
+            "fallback": status.get("fallback"),
+            "healthy": status.get("healthy"),
+            "config": {"failures": config.get("failures"), "warnings": config.get("warnings")},
+            "controls": controls,
+            "dispatch_gate": status.get("dispatch_gate"),
+            "dispatch_marker": status.get("dispatch_marker"),
+            "providers": [
+                (p.get("name"), p.get("configured"), p.get("local"), p.get("api_key_env"))
+                for p in (status.get("providers") if isinstance(status.get("providers"), list) else [])
+                if isinstance(p, dict)
+            ],
+            "roles": status.get("roles"),
+            "missing_env": status.get("missing_env"),
+            "tasks_by_status": status.get("tasks_by_status"),
+            "tasks_total": status.get("tasks_total"),
+            "cases_total": status.get("cases_total"),
+            "programs_total": status.get("programs_total"),
+            "programs_cash_paying": status.get("programs_cash_paying"),
+            "daily_spend_usd": status.get("daily_spend_usd"),
+            "recent_tasks": status.get("recent_tasks"),
+            "findings": status.get("findings"),
+            "campaign": {
+                "running": campaign.get("running"),
+                "cycle": campaign.get("cycle"),
+                "stop_requested": campaign.get("stop_requested"),
+            },
+            "log_tail": status.get("log_tail"),
+        }
+        try:
+            return json.dumps(stable, sort_keys=True, default=str)
+        except Exception:
+            return None
+
+    def _initialized(self):
+        try:
+            import workspace_ui
+            return workspace_ui.workspace_initialized(self.workspace)
+        except Exception:
+            return False
+
+    def _sync_threads(self):
+        if self.campaign_thread is not None and not self.campaign_thread.is_alive():
+            self.campaign_thread = None
+            self.stop_event = None
+            self._stop_requested = False
+            try:
+                import workspace_ui
+                workspace_ui.save_rules(self.workspace, dispatch_enabled=False)
+            except Exception:
+                pass
+            if self._worker_error:
+                self._set_note(self._worker_error)
+                self._worker_error = None
+        if self._cycle_thread is not None and not self._cycle_thread.is_alive():
+            self._cycle_thread = None
+            if self._cycle_error:
+                self._set_note(self._cycle_error)
+                self._cycle_error = None
+
+    def _schedule_refresh(self):
+        if self.mode != "live" or self.destroyed or self._auto_refresh_id is not None:
+            return
+        try:
+            self._auto_refresh_id = self.root.after(1500, self._auto_refresh)
+        except Exception:
+            self._auto_refresh_id = None
+
+    def _modal_open(self):
+        try:
+            return self.root.grab_current() is not None
+        except Exception:
+            return False
+
+    def _auto_refresh(self):
+        self._auto_refresh_id = None
+        if self.destroyed or self.mode != "live":
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            self._sync_threads()
+            self._fetch_status()
+            signature = self._status_signature()
+            if self.page_name in ("autonomy", "findings", "health") and not self._modal_open():
+                if signature != self._last_status_sig:
+                    self.draw()
+            elif self.page_name == "setup":
+                pass
+            elif self.page_name == "cases":
+                pass
+        except Exception:
+            pass
+        finally:
+            self._schedule_refresh()
+
+    def _draw_live(self):
+        for child in self.panel.winfo_children():
+            child.destroy()
+        self.note = None
+        self._apply_theme()
+        self.panel.configure(bg=self.page)
+        if not self._initialized():
+            self._draw_onboarding()
+            try:
+                self._last_status_sig = self._status_signature()
+            except Exception:
+                pass
+            return
+        top = tk.Frame(self.panel, bg=self.page)
+        top.pack(fill="x", padx=22, pady=(12, 4))
+        self.label(top, "", image=self.logo).pack(side="left")
+        self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 10))
+        workspace_name = self.workspace.name or str(self.workspace)
+        if len(workspace_name) > 28:
+            workspace_name = workspace_name[:27] + "…"
+        self.label(top, workspace_name, 13, self.blue, "bold").pack(side="left")
+        workspace_path = str(self.workspace)
+        if len(workspace_path) > 46:
+            workspace_path = "…" + workspace_path[-45:]
+        self.label(top, "  ·  " + workspace_path, 11, self.muted).pack(side="left")
+        self.button(top, "Setup guide", self.guide)
+        self.button(top, "Refresh", self.refresh)
+        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+        nav = tk.Frame(self.panel, bg=self.page)
+        nav.pack(fill="x", padx=22, pady=(2, 8))
+        for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
+                           ("health", "Health"), ("cases", "Cases")):
+            self._nav_item(nav, key, title)
+        if self.page_name == "cases":
+            self.cases.visible = True
+            self.cases.draw(top)
+            return
+        self.cases.visible = False
+        self._live_footer()
+        if self.page_name == "findings":
+            self._page_findings(self.status)
+        elif self.page_name == "setup":
+            self._page_setup(self.status)
+        elif self.page_name == "health":
+            self._page_health(self.status)
+        else:
+            self.page_name = "autonomy"
+            self._page_autonomy(self.status)
+        try:
+            self._last_status_sig = self._status_signature()
+        except Exception:
+            self._last_status_sig = None
+
+    def _nav_item(self, parent, key, title):
+        active = self.page_name == key
+        bg = self.blue if active else self.card
+        fg = "white" if active else self.fg
+        item = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg=fg, bg=bg,
+                        padx=16, pady=7, cursor="hand2")
+        item.pack(side="left", padx=(0, 6))
+        item.bind("<Button-1>", lambda _: self._show_page(key))
+        item.bind("<Return>", lambda _: self._show_page(key))
+        return item
+
+    def _show_page(self, name):
+        self.page_name = name
+        self.cases.visible = name == "cases"
+        if name in ("autonomy", "findings", "health"):
+            self._sync_threads()
+            self._fetch_status()
+        self.draw()
+
+    def _live_footer(self):
+        footer = tk.Frame(self.panel, bg=self.page)
+        footer.pack(side="bottom", fill="x", padx=22, pady=(6, 10))
+        self.button(footer, "Licenses", self.notices)
+        self.button(footer, "Maintenance page", self.browser)
+        self.note = self.label(footer, self._note_text or "Public submission always requires your approval.", 12, self.muted)
+        self.note.pack(side="left")
+        self.label(footer, "v" + __version__, 12, self.muted).pack(side="right")
+
+    def _draw_onboarding(self):
+        top = tk.Frame(self.panel, bg=self.page)
+        top.pack(fill="x", padx=22, pady=12)
+        self.label(top, "", image=self.logo).pack(side="left")
+        self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
+        self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
+        self.button(top, "Setup guide", self.guide)
+        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+        body = tk.Frame(self.panel, bg=self.page)
+        body.pack(fill="both", expand=True, padx=40, pady=30)
+        card = tk.Frame(body, bg=self.card, padx=30, pady=26)
+        card.pack(fill="x")
+        self.label(card, "Open or create a workspace", 26, weight="bold").pack(anchor="w")
+        self.label(card, "CyberSnipe keeps configuration and evidence in a local workspace you choose.",
+                   13, self.muted).pack(anchor="w", pady=(6, 14))
+        self.label(card, "Workspace", 12, self.muted, "bold").pack(anchor="w")
+        self.label(card, str(self.workspace), 14, self.fg).pack(anchor="w", pady=(2, 6))
+        self.label(card,
+                   "Creating a workspace copies safe example configs, .env.example and prompts/ "
+                   "without overwriting existing files. API keys are stored only in the private .env file.",
+                   12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(0, 14))
+        if self._onboarding_error:
+            self.label(card, self._onboarding_error, 12, self.red, justify="left", wraplength=880).pack(anchor="w", pady=(0, 10))
+        buttons = tk.Frame(card, bg=self.card)
+        buttons.pack(fill="x")
+        self.button(buttons, "Create workspace", self._initialize_current, True, side="left", padx=(0, 8))
+        self.button(buttons, "Choose folder", self._choose_folder, side="left", padx=(0, 8))
+        self.button(buttons, "Setup guide", self.guide, side="left", padx=(0, 8))
+        self.label(card,
+                   "Safe defaults stay off until you explicitly configure and start a campaign. "
+                   "Public submission is never autonomous.",
+                   12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(16, 0))
+
+    # ------------------------------------------------------------------
+    # Workspace switching and campaign control
+    # ------------------------------------------------------------------
+
+    def _set_workspace(self, path, *, save_preference=True):
+        import workspace_ui
+        target = Path(os.path.abspath(str(Path(path).expanduser())))
+        if target != self.workspace:
+            try:
+                self.cases.book.db.close()
+            except Exception:
+                pass
+            self.workspace = target
+            from case_view import Cases
+            self.cases = Cases(self)
+            self.cases.visible = False
+            self.page_name = "autonomy"
+            self.selected_finding = None
+            self.status = {}
+            self._last_status_sig = None
+        if save_preference:
+            try:
+                workspace_ui.save_workspace_preference(self.workspace)
+            except ValueError as error:
+                messagebox.showerror("Unable to save workspace preference", str(error), parent=self.root)
+        self._onboarding_error = ""
+        self._fetch_status()
+        self.draw()
+
+    def _choose_folder(self):
+        start = self.workspace.parent if self.workspace.parent.is_dir() else Path.home()
+        chosen = filedialog.askdirectory(title="Choose a workspace folder", initialdir=str(start))
+        if not chosen:
+            return
+        target = Path(chosen).expanduser()
+        if not target.is_dir():
+            messagebox.showerror("Choose a folder", "Select an existing folder for the workspace.", parent=self.root)
+            return
+        self._set_workspace(target, save_preference=True)
+
+    def _initialize_current(self):
+        import workspace_ui
+        payload = workspace_ui.initialize_workspace(self.workspace)
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            error = payload.get("error") if isinstance(payload, dict) else "Workspace setup failed."
+            self._onboarding_error = str(error or "Workspace setup failed.")
+            messagebox.showerror("Unable to create workspace", self._onboarding_error, parent=self.root)
+            self.draw()
+            return
+        self._onboarding_error = ""
+        try:
+            workspace_ui.save_workspace_preference(self.workspace)
+        except ValueError as error:
+            messagebox.showerror("Unable to save workspace preference", str(error), parent=self.root)
+        self._set_note("Workspace ready. Configure providers and API keys in Setup, then start from Autonomy.")
+        self._fetch_status()
+        self.page_name = "autonomy"
+        self.draw()
+
+    def _campaign_running(self):
+        if self.campaign_thread is not None and self.campaign_thread.is_alive():
+            return True
+        campaign = self.status.get("campaign") if isinstance(self.status, dict) else None
+        return bool(isinstance(campaign, dict) and campaign.get("running"))
+
+    def _confirm_start_campaign(self):
+        if not messagebox.askyesno(
+                "Start autonomous campaign",
+                "Start autonomous reconnaissance and research?\n\n"
+                "• The campaign may call the model providers you configured (local or cloud) and use "
+                "the API keys stored in this workspace's private .env.\n"
+                "• Scope checks fail closed: missing, stale, paused or non-paying scope stops work.\n"
+                "• Safe defaults stay in place: dispatch is enabled only by this explicit Start action, "
+                "and active testing stays off unless you enable it in Setup.\n"
+                "• Public report submission is never autonomous. Findings and drafts always require "
+                "your explicit owner approval before anything is submitted.",
+                parent=self.root, default="no"):
+            return
+        self._start_campaign()
+
+    def _start_campaign(self):
+        import threading
+        import workspace_ui
+        if self._campaign_running():
+            return
+        try:
+            # Writes pipeline.dispatch_enabled=true, calls campaign.set_dispatch(ws, True)
+            # when available, and keeps state/scout_dispatch.enabled consistent.
+            workspace_ui.save_rules(self.workspace, dispatch_enabled=True)
+        except Exception as error:
+            messagebox.showerror("Unable to start campaign", str(error), parent=self.root)
+            return
+        try:
+            workspace_ui.clear_campaign_stop(self.workspace)
+        except Exception:
+            pass
+        stop_event = threading.Event()
+        self.stop_event = stop_event
+        self._stop_requested = False
+        self._worker_error = None
+        thread = threading.Thread(target=self._campaign_worker, args=(stop_event,),
+                                  daemon=True, name="cybersnipe-campaign")
+        self.campaign_thread = thread
+        thread.start()
+        self._set_note("Autonomous campaign started. Public submission still requires your approval.")
+        self._fetch_status()
+        self.draw()
+
+    def _campaign_worker(self, stop_event):
+        try:
+            from bounty_hunter import campaign
+            campaign.run_campaign(self.workspace, stop_event=stop_event)
+        except Exception:
+            self._worker_error = "Campaign stopped with an error. Check Setup diagnostics."
+
+    def _stop_campaign(self):
+        self._stop_requested = True
+        if self.stop_event is not None:
+            self.stop_event.set()
+        try:
+            import workspace_ui
+            workspace_ui.request_campaign_stop(self.workspace)
+        except Exception:
+            pass
+        try:
+            import workspace_ui
+            workspace_ui.save_rules(self.workspace, dispatch_enabled=False)
+        except Exception:
+            try:
+                from bounty_hunter import campaign
+                setter = getattr(campaign, "set_dispatch", None)
+                if callable(setter):
+                    setter(self.workspace, False)
+            except Exception:
+                pass
+        self._set_note("Stop requested. The campaign stops after the current step.")
+        self._fetch_status()
+        self.draw()
+
+    def _confirm_run_cycle(self):
+        if not messagebox.askyesno(
+                "Run one cycle",
+                "Run one autonomous discovery/research cycle now?\n\n"
+                "This may call your configured model providers and uses fail-closed scope checks. "
+                "Public report submission is never autonomous and always requires owner approval.",
+                parent=self.root, default="no"):
+            return
+        self._run_cycle()
+
+    def _run_cycle(self):
+        import threading
+        import workspace_ui
+        if self._cycle_thread is not None and self._cycle_thread.is_alive():
+            return
+        try:
+            workspace_ui.clear_campaign_stop(self.workspace)
+        except Exception:
+            pass
+        self._cycle_error = None
+        thread = threading.Thread(target=self._cycle_worker, daemon=True, name="cybersnipe-cycle")
+        self._cycle_thread = thread
+        thread.start()
+        self._set_note("Running one campaign cycle in the background…")
+        self.draw()
+
+    def _cycle_worker(self):
+        try:
+            from bounty_hunter import campaign
+            campaign.run_cycle(self.workspace)
+        except Exception:
+            self._cycle_error = "Cycle stopped with an error. Check Setup diagnostics."
+
+    # ------------------------------------------------------------------
+    # Autonomy page
+    # ------------------------------------------------------------------
+
+    def _card(self, parent, **kw):
+        return tk.Frame(parent, bg=self.card, padx=18, pady=14, **kw)
+
+    def _page_autonomy(self, status):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        readiness = autonomy_view.readiness(status)
+        ready = bool(readiness.get("ready"))
+        running = self._campaign_running()
+        cycling = self._cycle_thread is not None and self._cycle_thread.is_alive()
+
+        banner = self._card(self.panel)
+        banner.pack(fill="x", padx=22, pady=(0, 8))
+        if ready:
+            self.label(banner, "Ready to start autonomous reconnaissance", 14, self.green, "bold").pack(anchor="w")
+            self.label(banner, "Providers, roles and configuration checks passed. Safe defaults remain off until you press Start.",
+                       12, self.muted).pack(anchor="w", pady=(3, 0))
+        else:
+            self.label(banner, "Setup required before starting", 14, self.amber, "bold").pack(anchor="w")
+            for line in readiness.get("blockers", []):
+                self.label(banner, "• " + line, 12, self.fg, justify="left", wraplength=850).pack(anchor="w", pady=(2, 0))
+            self.button(banner, "Open Setup", lambda: self._show_page("setup"), True)
+        for line in readiness.get("notes", []):
+            self.label(banner, line, 11, self.muted, justify="left", wraplength=850).pack(anchor="w", pady=(2, 0))
+
+        hero = self._card(self.panel)
+        hero.pack(fill="x", padx=22, pady=(0, 8))
+        self.label(hero, "Autonomous reconnaissance", 24, weight="bold").pack(anchor="w")
+        self.label(hero, "Discover → qualify → research → fix → report. Public submission always requires your approval.",
+                   13, self.muted).pack(anchor="w", pady=(4, 10))
+        buttons = tk.Frame(hero, bg=self.card)
+        buttons.pack(fill="x")
+        self.button(buttons, "Start autonomous campaign", self._confirm_start_campaign, True,
+                    side="left", padx=(0, 8), enabled=ready and not running)
+        self.button(buttons, "Stop campaign", self._stop_campaign, side="left", padx=(0, 8),
+                    enabled=running)
+        self.button(buttons, "Run one cycle" if not cycling else "Running cycle…",
+                    self._confirm_run_cycle, side="left", padx=(0, 8),
+                    enabled=ready and not running and not cycling)
+        self.button(buttons, "Open Findings", lambda: self._show_page("findings"), side="left", padx=(0, 8))
+        state = autonomy_view.campaign_state(status, ready)
+        state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.muted
+        self.label(buttons, state, 13, state_color, "bold").pack(side="right")
+
+        self._autonomy_metrics(status, ready)
+        self._autonomy_activity(status)
+
+    def _autonomy_metrics(self, status, ready):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+        counts = autonomy_view.task_counts(status)
+        findings = status.get("findings") if isinstance(status.get("findings"), list) else []
+        programs_total = status.get("programs_total", 0)
+        cash_paying = status.get("programs_cash_paying", 0)
+        cases_total = status.get("cases_total", 0)
+        leads = status.get("leads_total")
+        if leads is not None:
+            cases_value = f"{cases_total} / {leads}"
+        else:
+            cases_value = str(cases_total)
+        try:
+            spend = float(status.get("daily_spend_usd", 0) or 0)
+        except (TypeError, ValueError):
+            spend = 0.0
+        state = autonomy_view.campaign_state(status, ready)
+        state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.fg
+        cards = [
+            ("Campaign state", state, state_color, ""),
+            ("Cycle", str(campaign.get("cycle", 0) or 0), self.fg, ""),
+            ("Programs tracked", str(programs_total), self.fg, f"{cash_paying} cash-paying"),
+            ("Cases / leads", cases_value, self.fg, ""),
+            ("Tasks", f"{counts['queued']}q · {counts['running']}r · {counts['done']}d · {counts['blocked']}b",
+             self.fg, f"{autonomy_view.tasks_total(status)} total"),
+            ("Findings", str(len(findings)), self.fg, ""),
+            ("Daily spend USD", f"${spend:.2f}", self.fg, ""),
+        ]
+        grid = tk.Frame(self.panel, bg=self.page)
+        grid.pack(fill="x", padx=22, pady=(0, 8))
+        for index, (name, value, color, detail) in enumerate(cards):
+            row, col = divmod(index, 4)
+            grid.columnconfigure(col, weight=1, uniform="metric")
+            cell = tk.Frame(grid, bg=self.card, padx=14, pady=10)
+            cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
+            self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
+            self.label(cell, value, 15, color, "bold").pack(anchor="w", pady=(3, 0))
+            if detail:
+                self.label(cell, detail, 10, self.muted).pack(anchor="w")
+
+    def _autonomy_activity(self, status):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        bottom = tk.Frame(self.panel, bg=self.page)
+        bottom.pack(fill="both", expand=True, padx=22, pady=(0, 6))
+        side = tk.Frame(bottom, bg=self.page)
+        side.pack(side="right", fill="y", padx=(8, 0))
+        log_card = self._card(bottom)
+        log_card.pack(side="left", fill="both", expand=True)
+        self.label(log_card, "Live activity", 15, weight="bold").pack(anchor="w")
+        self.label(log_card, "Campaign log tail (read-only, auto-scroll)", 11, self.muted).pack(anchor="w", pady=(1, 6))
+        log_wrap = tk.Frame(log_card, bg=self.card)
+        log_wrap.pack(fill="both", expand=True)
+        log = tk.Text(log_wrap, height=10, bg=self.soft, fg=self.fg, insertbackground=self.fg,
+                      borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -11),
+                      padx=8, pady=6)
+        bar = tk.Scrollbar(log_wrap, command=log.yview)
+        log.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        log.pack(fill="both", expand=True)
+        tail = status.get("log_tail") if isinstance(status.get("log_tail"), list) else []
+        lines = [str(line) for line in tail[-200:]]
+        if not lines:
+            lines = ["No activity yet. Start the autonomous campaign or run one cycle."]
+        log.insert("1.0", "\n".join(lines))
+        log.configure(state="disabled")
+        log.see("end")
+
+        tasks_card = self._card(side)
+        tasks_card.pack(fill="x", pady=(0, 8))
+        self.label(tasks_card, "Recent tasks", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        tasks = status.get("recent_tasks") if isinstance(status.get("recent_tasks"), list) else []
+        if not tasks:
+            self.label(tasks_card, "No tasks yet.", 12, self.muted).pack(anchor="w")
+        else:
+            rows = []
+            for task in tasks[:6]:
+                item = autonomy_view.task_row(task)
+                line = f"{item['role'][:16]:16}  {item['status'][:10]:10}  {item['case'][:18]:18}"
+                if item["error"]:
+                    line += f"  {item['error'][:48]}"
+                rows.append(line)
+            tasks_text = tk.Text(tasks_card, height=7, width=56, bg=self.soft, fg=self.fg,
+                                 borderwidth=0, highlightthickness=0, wrap="none",
+                                 font=(self.mono, -10), padx=6, pady=5)
+            tasks_text.insert("1.0", "\n".join(rows))
+            tasks_text.configure(state="disabled")
+            tasks_text.pack(fill="x")
+        findings_card = self._card(side)
+        findings_card.pack(fill="both", expand=True)
+        self.label(findings_card, "Latest findings", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        findings = status.get("findings") if isinstance(status.get("findings"), list) else []
+        if not findings:
+            self.label(findings_card, "No findings yet. Start the campaign to populate this list.", 12, self.muted,
+                       justify="left", wraplength=360).pack(anchor="w")
+        else:
+            for finding in findings[:5]:
+                self.label(findings_card, autonomy_view.finding_title(finding), 12, self.fg,
+                           justify="left", wraplength=360).pack(anchor="w", pady=(0, 3))
+        self.button(findings_card, "Open Findings", lambda: self._show_page("findings"), side="top", padx=(0, 0))
+
+    # ------------------------------------------------------------------
+    # Findings page
+    # ------------------------------------------------------------------
+
+    def _page_findings(self, status):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        findings = [item for item in (status.get("findings") if isinstance(status.get("findings"), list) else [])
+                    if isinstance(item, dict)]
+        body = tk.Frame(self.panel, bg=self.page)
+        body.pack(fill="both", expand=True, padx=22, pady=(0, 8))
+        banner = self._card(body)
+        banner.pack(fill="x", pady=(0, 8))
+        banner_row = tk.Frame(banner, bg=self.card)
+        banner_row.pack(fill="x")
+        self.button(banner_row, "Refresh", self.refresh, side="right", padx=(8, 0))
+        self.label(banner_row, "Owner approval required before any public submission — CyberSnipe never submits autonomously.",
+                   12, self.amber, "bold", justify="left", wraplength=820).pack(side="left", fill="x", expand=True)
+        if not findings:
+            empty = self._card(body)
+            empty.pack(fill="both", expand=True)
+            self.label(empty, "No findings yet", 20, weight="bold").pack(anchor="w", pady=(20, 6))
+            self.label(empty, "Start the autonomous campaign or run one cycle from Autonomy to discover, "
+                       "qualify and research leads. New findings appear here with report and review status.",
+                       13, self.muted, justify="left", wraplength=700).pack(anchor="w")
+            self.button(empty, "Open Autonomy", lambda: self._show_page("autonomy"), True, side="left", padx=(0, 0))
+            return
+        columns = tk.Frame(body, bg=self.page)
+        columns.pack(fill="both", expand=True)
+        left = self._card(columns)
+        left.pack(side="left", fill="y", padx=(0, 8))
+        self.label(left, f"Findings  /  {len(findings)}", 14, self.muted, "bold").pack(anchor="w", pady=(0, 8))
+        list_wrap = tk.Frame(left, bg=self.card)
+        list_wrap.pack(fill="both", expand=True)
+        listing = tk.Listbox(list_wrap, width=48, height=18, selectbackground=self.soft, selectforeground=self.blue,
+                             exportselection=False, fg=self.fg, bg=self.card, activestyle="none",
+                             font=(self.family, -12), borderwidth=0, highlightthickness=0)
+        scroll = tk.Scrollbar(list_wrap, command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        listing.pack(fill="both", expand=True)
+        selected_index = 0
+        for index, finding in enumerate(findings):
+            listing.insert("end", " " + autonomy_view.finding_title(finding))
+            key = str(finding.get("finding_id") or finding.get("case_id") or index)
+            if self.selected_finding is not None and str(self.selected_finding) == key:
+                selected_index = index
+        listing.selection_set(selected_index)
+        listing.activate(selected_index)
+        listing.see(selected_index)
+        current = findings[selected_index]
+        self.selected_finding = str(current.get("finding_id") or current.get("case_id") or selected_index)
+
+        def choose(_event=None):
+            picked = listing.curselection()
+            if not picked:
+                return
+            item = findings[picked[0]]
+            key = str(item.get("finding_id") or item.get("case_id") or picked[0])
+            if key != self.selected_finding:
+                self.selected_finding = key
+                self.draw()
+
+        listing.bind("<<ListboxSelect>>", choose)
+        right = self._card(columns)
+        right.pack(side="left", fill="both", expand=True)
+        self.label(right, autonomy_view.safe_field(current.get("title") or "Untitled finding", 200),
+                   19, weight="bold", justify="left", wraplength=480).pack(anchor="w")
+        self.label(right, "Owner approval required before any public submission — CyberSnipe never submits autonomously.",
+                   12, self.amber, "bold", justify="left", wraplength=480).pack(anchor="w", pady=(8, 10))
+        fields = [
+            ("Finding ID", current.get("finding_id")),
+            ("Case ID", current.get("case_id")),
+            ("Severity", current.get("severity")),
+            ("Asset", current.get("asset")),
+        ]
+        for name, value in fields:
+            row = tk.Frame(right, bg=self.card)
+            row.pack(fill="x", pady=2)
+            self.label(row, name, 11, self.muted, "bold").pack(side="left")
+            self.label(row, autonomy_view.safe_field(value, 200) or "—", 12, self.fg).pack(side="left", padx=(10, 0))
+        tk.Frame(right, height=1, bg=self.edge).pack(fill="x", pady=10)
+        for name, value in autonomy_view.finding_chips(current):
+            row = tk.Frame(right, bg=self.card)
+            row.pack(fill="x", pady=3)
+            self.label(row, name, 12, self.muted).pack(side="left")
+            color = self.green if value in ("yes", "pass", "approved", "ready") else self.fg
+            self.label(row, value, 12, color, "bold").pack(side="right")
+
+    # ------------------------------------------------------------------
+    # Setup page
+    # ------------------------------------------------------------------
+
+    def _scrollable_page(self):
+        outer = tk.Frame(self.panel, bg=self.page)
+        outer.pack(fill="both", expand=True, padx=22, pady=(0, 8))
+        canvas = tk.Canvas(outer, bg=self.page, highlightthickness=0)
+        scroll = tk.Scrollbar(outer, command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=self.page)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def configure_inner(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def configure_canvas(event):
+            canvas.itemconfigure(window, width=event.width)
+
+        def wheel(event):
+            if getattr(event, "num", None) == 4:
+                canvas.yview_scroll(-3, "units")
+            elif getattr(event, "num", None) == 5:
+                canvas.yview_scroll(3, "units")
+            else:
+                delta = getattr(event, "delta", 0)
+                canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+        inner.bind("<Configure>", configure_inner)
+        canvas.bind("<Configure>", configure_canvas)
+        inner.bind("<Enter>", lambda _: (canvas.bind_all("<MouseWheel>", wheel),
+                                         canvas.bind_all("<Button-4>", wheel),
+                                         canvas.bind_all("<Button-5>", wheel)))
+        inner.bind("<Leave>", lambda _: (canvas.unbind_all("<MouseWheel>"),
+                                         canvas.unbind_all("<Button-4>"),
+                                         canvas.unbind_all("<Button-5>")))
+        return inner
+
+    def _field_label(self, parent, text):
+        return self.label(parent, text, 11, self.muted, "bold")
+
+    def _entry(self, parent, value="", width=24, show=None):
+        entry = tk.Entry(parent, width=width, bg=self.soft, fg=self.fg, insertbackground=self.fg,
+                         relief="flat", highlightthickness=1, highlightbackground=self.edge,
+                         highlightcolor=self.blue, font=(self.family, -12))
+        if value:
+            entry.insert(0, str(value))
+        if show:
+            entry.configure(show=show)
+        return entry
+
+    def _checkbox(self, parent, text, variable, wraplength=760):
+        return tk.Checkbutton(parent, text=text, variable=variable, bg=parent.cget("background"), fg=self.fg,
+                              activebackground=parent.cget("background"), activeforeground=self.fg,
+                              selectcolor=self.card, highlightthickness=0, font=(self.family, -12),
+                              anchor="w", justify="left", wraplength=wraplength)
+
+    def _page_setup(self, status):
+        import workspace_ui
+        inner = self._scrollable_page()
+        try:
+            editor = workspace_ui.build_provider_editor_state(self.workspace)
+        except Exception:
+            editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
+                      "missing_env": [], "error": "Unable to read workspace configuration"}
+        providers = editor.get("providers") if isinstance(editor.get("providers"), list) else []
+        roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
+        provider_names = [item.get("name") for item in providers if isinstance(item, dict) and item.get("name")]
+
+        # 1. Workspace
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 8))
+        self.label(card, "Workspace", 16, weight="bold").pack(anchor="w")
+        self.label(card, str(self.workspace), 12, self.fg).pack(anchor="w", pady=(3, 8))
+        row = tk.Frame(card, bg=self.card)
+        row.pack(fill="x")
+        self.button(row, "Change folder", self._choose_folder, side="left", padx=(0, 8))
+        self.button(row, "Create / Initialize workspace", self._initialize_current, side="left", padx=(0, 8))
+        self.button(row, "Open setup guide", self.guide, side="left", padx=(0, 8))
+        self.button(row, "Maintenance page", self.browser, side="left", padx=(0, 8))
+        self.label(card, "Existing config files are never overwritten. Workspace preference is stored in ~/.cybersnipe/workspace.json.",
+                   11, self.muted).pack(anchor="w", pady=(8, 0))
+
+        # 2. Providers & API keys
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 8))
+        header = tk.Frame(card, bg=self.card)
+        header.pack(fill="x")
+        self.label(header, "Providers & API keys", 16, weight="bold").pack(side="left")
+        self.button(header, "Add provider", self._add_provider_dialog)
+        self.label(card, "API keys entered here are stored only in this workspace's private .env file (mode 0600) "
+                   "and are never written to YAML or shown again.", 11, self.muted, justify="left", wraplength=900).pack(anchor="w", pady=(2, 8))
+        self._setup_provider_widgets = {}
+        if not providers:
+            self.label(card, "No providers configured yet. Use Add provider or initialize a workspace.",
+                       12, self.muted).pack(anchor="w")
+        for provider in providers:
+            if not isinstance(provider, dict):
+                continue
+            name = str(provider.get("name") or "")
+            if not name:
+                continue
+            box = tk.Frame(card, bg=self.chip, padx=10, pady=8)
+            box.pack(fill="x", pady=(0, 6))
+            top = tk.Frame(box, bg=self.chip)
+            top.pack(fill="x")
+            self.label(top, name, 13, weight="bold").pack(side="left")
+            if provider.get("local"):
+                status_text, status_color = "Local · no key needed", self.muted
+            elif provider.get("configured"):
+                status_text, status_color = "Configured ✓", self.green
+            else:
+                status_text, status_color = "Missing key", self.amber
+            self.label(top, status_text, 11, status_color, "bold").pack(side="right")
+            grid = tk.Frame(box, bg=self.chip)
+            grid.pack(fill="x", pady=(6, 0))
+            local_var = tk.BooleanVar(value=bool(provider.get("local")))
+            env_var = tk.StringVar(value=str(provider.get("api_key_env") or ""))
+            base_entry = self._entry(grid, provider.get("base_url") or "", width=24)
+            type_entry = self._entry(grid, provider.get("type") or "", width=11)
+            family_entry = self._entry(grid, provider.get("family") or "", width=11)
+            env_entry = self._entry(grid, provider.get("api_key_env") or "", width=16)
+            key_entry = self._entry(grid, "", width=16, show="*")
+            self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
+            self._field_label(grid, "Type").grid(row=0, column=1, sticky="w", padx=(0, 8))
+            self._field_label(grid, "Family").grid(row=0, column=2, sticky="w", padx=(0, 8))
+            self._field_label(grid, "API key env var").grid(row=0, column=3, sticky="w", padx=(0, 8))
+            self._field_label(grid, "API key (saved to private .env)").grid(row=0, column=4, sticky="w")
+            base_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 6))
+            type_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(2, 6))
+            family_entry.grid(row=1, column=2, sticky="ew", padx=(0, 8), pady=(2, 6))
+            env_entry.grid(row=1, column=3, sticky="ew", padx=(0, 8), pady=(2, 6))
+            key_entry.grid(row=1, column=4, sticky="ew", pady=(2, 6))
+            local_check = self._checkbox(box, "Local provider (no API key required)", local_var, wraplength=400)
+            local_check.pack(anchor="w")
+            self._setup_provider_widgets[name] = {
+                "base_url": base_entry, "type": type_entry, "family": family_entry,
+                "api_key_env": env_entry, "local": local_var, "api_key": key_entry,
+            }
+        if providers:
+            self.button(card, "Save providers", self._save_providers, True, side="left", padx=(0, 0))
+
+        # 3. Roles & models
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 8))
+        self.label(card, "Roles & models", 16, weight="bold").pack(anchor="w")
+        self.label(card, "Choose a provider and model for each role. second_opinion candidates are preserved "
+                   "unless you set a provider/model here.", 11, self.muted, justify="left", wraplength=900).pack(anchor="w", pady=(2, 8))
+        self._setup_role_widgets = {}
+        ordered = [name for name in workspace_ui.STANDARD_ROLES if name in roles]
+        ordered += [name for name in roles if name not in ordered]
+        if not ordered:
+            self.label(card, "No roles configured yet. Initialize a workspace to load example roles.", 12, self.muted).pack(anchor="w")
+        for role_name in ordered:
+            role = roles.get(role_name) if isinstance(roles.get(role_name), dict) else {}
+            box = tk.Frame(card, bg=self.chip, padx=10, pady=8)
+            box.pack(fill="x", pady=(0, 6))
+            row = tk.Frame(box, bg=self.chip)
+            row.pack(fill="x")
+            self.label(row, role_name, 13, weight="bold").pack(side="left")
+            if role_name == "second_opinion":
+                candidates = role.get("candidates") if isinstance(role.get("candidates"), list) else []
+                summary = ", ".join(
+                    f"{c.get('provider', '?')}/{c.get('model', '?')}" for c in candidates if isinstance(c, dict)
+                )
+                if summary:
+                    self.label(box, "Candidates: " + summary, 11, self.muted).pack(anchor="w", pady=(2, 0))
+            grid = tk.Frame(box, bg=self.chip)
+            grid.pack(fill="x", pady=(4, 0))
+            provider_var = tk.StringVar(value=str(role.get("provider") or ""))
+            combo = ttk.Combobox(grid, textvariable=provider_var, values=[""] + provider_names,
+                                 state="readonly", width=24, font=(self.family, -12))
+            model_entry = self._entry(grid, role.get("model") or "", width=30)
+            self._field_label(grid, "Provider").grid(row=0, column=0, sticky="w", padx=(0, 10))
+            self._field_label(grid, "Model").grid(row=0, column=1, sticky="w")
+            combo.grid(row=1, column=0, sticky="ew", padx=(0, 10), pady=(2, 0))
+            model_entry.grid(row=1, column=1, sticky="ew", pady=(2, 0))
+            self._setup_role_widgets[role_name] = {"provider": provider_var, "model": model_entry}
+        if ordered:
+            self.button(card, "Save roles", self._save_roles, True, side="left", padx=(0, 0))
+
+        # 4. Rules & platforms
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 8))
+        self.label(card, "Rules & platforms", 16, weight="bold").pack(anchor="w")
+        try:
+            pipeline_doc = workspace_ui.read_pipeline(self.workspace)
+        except ValueError:
+            pipeline_doc = {}
+        try:
+            platforms_doc = workspace_ui.read_platforms(self.workspace)
+        except ValueError:
+            platforms_doc = {}
+        pipe = pipeline_doc.get("pipeline") if isinstance(pipeline_doc.get("pipeline"), dict) else {}
+        discovery = pipeline_doc.get("discovery") if isinstance(pipeline_doc.get("discovery"), dict) else {}
+        concurrency = pipeline_doc.get("concurrency") if isinstance(pipeline_doc.get("concurrency"), dict) else {}
+        lanes_cfg = discovery.get("lanes") if isinstance(discovery.get("lanes"), dict) else {}
+        self._setup_rule_widgets = {}
+        dispatch_var = tk.BooleanVar(value=bool(pipe.get("dispatch_enabled", False)))
+        active_var = tk.BooleanVar(value=bool(pipe.get("allow_active_testing_default", False)))
+        paused_var = tk.BooleanVar(value=bool(pipe.get("cron_paused", True)))
+        self._checkbox(card, "Live dispatch gate — off by default; Start campaign enables this explicitly",
+                       dispatch_var).pack(anchor="w")
+        self._checkbox(card, "Allow active testing by default (off; only enable with fresh scope and grants)",
+                       active_var).pack(anchor="w")
+        self.label(card, "Warning: active testing is off by default. Only enable it with fresh scope and explicit "
+                   "grants; public report submission still requires your approval.", 11, self.amber,
+                   justify="left", wraplength=900).pack(anchor="w", pady=(1, 4))
+        self._checkbox(card, "Pause scheduled cron jobs (safe default)", paused_var).pack(anchor="w")
+        numbers = tk.Frame(card, bg=self.card)
+        numbers.pack(fill="x", pady=(8, 4))
+        scope_entry = self._entry(numbers, str(pipe.get("max_scope_age_hours", 24)), width=8)
+        workers_entry = self._entry(numbers, str(concurrency.get("max_concurrent_workers", 4)), width=8)
+        leads_entry = self._entry(numbers, str(discovery.get("max_leads_per_cycle", 5)), width=8)
+        for col, (caption, widget) in enumerate((
+                ("Max scope age (hours, <=24)", scope_entry),
+                ("Max concurrent workers", workers_entry),
+                ("Max leads per cycle", leads_entry))):
+            self._field_label(numbers, caption).grid(row=0, column=col, sticky="w", padx=(0, 14))
+            widget.grid(row=1, column=col, sticky="w", padx=(0, 14), pady=(2, 0))
+        self._setup_rule_widgets = {
+            "dispatch": dispatch_var, "active_testing": active_var, "cron_paused": paused_var,
+            "scope": scope_entry, "workers": workers_entry, "leads": leads_entry,
+        }
+        self.label(card, "Discovery lanes", 12, self.muted, "bold").pack(anchor="w", pady=(8, 2))
+        lane_wrap = tk.Frame(card, bg=self.card)
+        lane_wrap.pack(fill="x")
+        self._setup_lane_vars = {}
+        for lane in workspace_ui.KNOWN_LANES:
+            lane_var = tk.BooleanVar(value=bool(lanes_cfg.get(lane, lane != "js_mining")))
+            self._setup_lane_vars[lane] = lane_var
+            self._checkbox(lane_wrap, lane, lane_var, wraplength=220).pack(side="left", padx=(0, 10))
+        self.label(card, "Platforms", 12, self.muted, "bold").pack(anchor="w", pady=(8, 2))
+        platform_wrap = tk.Frame(card, bg=self.card)
+        platform_wrap.pack(fill="x")
+        self._setup_platform_vars = {}
+        platform_cfg = platforms_doc.get("platforms") if isinstance(platforms_doc.get("platforms"), dict) else {}
+        platform_names = list(workspace_ui.KNOWN_PLATFORMS)
+        platform_names += [name for name in platform_cfg if name not in platform_names]
+        for platform in platform_names:
+            entry = platform_cfg.get(platform) if isinstance(platform_cfg.get(platform), dict) else {}
+            platform_var = tk.BooleanVar(value=bool(entry.get("enabled", True)))
+            self._setup_platform_vars[platform] = platform_var
+            self._checkbox(platform_wrap, platform, platform_var, wraplength=180).pack(side="left", padx=(0, 8))
+        self.button(card, "Save rules", self._save_rules, True, side="left", padx=(0, 0))
+
+        # 5. Diagnostics
+        card = self._card(inner)
+        card.pack(fill="x", pady=(0, 8))
+        self.label(card, "Configuration diagnostics", 16, weight="bold").pack(anchor="w")
+        failures = editor.get("failures", 0)
+        warnings = editor.get("warnings", 0)
+        self.label(card, f"{failures} failure(s) · {warnings} warning(s)", 12, self.muted).pack(anchor="w", pady=(2, 6))
+        if editor.get("error"):
+            self.label(card, "Workspace: " + str(editor.get("error")), 12, self.red,
+                       justify="left", wraplength=900).pack(anchor="w", pady=1)
+        diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
+        if not diagnostics_rows:
+            self.label(card, "No diagnostics reported.", 12, self.muted).pack(anchor="w")
+        for item in diagnostics_rows:
+            if not isinstance(item, dict):
+                continue
+            level = str(item.get("level") or "warn")
+            color = self.red if level == "fail" else self.amber if level == "warn" else self.green
+            message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
+            self.label(card, message, 12, color, justify="left", wraplength=900).pack(anchor="w", pady=1)
+        missing_env = editor.get("missing_env") if isinstance(editor.get("missing_env"), list) else []
+        if missing_env:
+            self.label(card, "Missing environment variable names (values are never shown): " + ", ".join(str(x) for x in missing_env),
+                       12, self.amber, justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
+        else:
+            self.label(card, "All referenced environment variable names are set or not required.",
+                       12, self.muted).pack(anchor="w", pady=(8, 0))
+
+    def _save_providers(self):
+        import workspace_ui
+        providers_patch = {}
+        secrets_patch = {}
+        for name, widgets in self._setup_provider_widgets.items():
+            try:
+                local = bool(widgets["local"].get())
+                env_name = widgets["api_key_env"].get().strip()
+                providers_patch[name] = {
+                    "base_url": widgets["base_url"].get().strip(),
+                    "type": widgets["type"].get().strip(),
+                    "family": widgets["family"].get().strip(),
+                    "api_key_env": env_name,
+                    "local": local,
+                }
+                key_value = widgets["api_key"].get()
+                if key_value and env_name:
+                    secrets_patch[env_name] = key_value
+                elif key_value and not env_name:
+                    messagebox.showerror("API key env var required",
+                                         f"Enter the environment variable name for the {name} API key "
+                                         "(for example DEEPSEEK_API_KEY).",
+                                         parent=self.root)
+                    return
+            except Exception:
+                continue
+        try:
+            workspace_ui.save_provider_settings(self.workspace, providers_patch, {}, secrets_patch)
+        except ValueError as error:
+            messagebox.showerror("Unable to save providers", str(error), parent=self.root)
+            return
+        except OSError:
+            messagebox.showerror("Unable to save providers", "Workspace files could not be written.", parent=self.root)
+            return
+        self._set_note("Provider settings saved. API keys are stored only in the private workspace .env.")
+        self._fetch_status()
+        self.draw()
+
+    def _save_roles(self):
+        import workspace_ui
+        roles_patch = {}
+        for name, widgets in self._setup_role_widgets.items():
+            try:
+                provider = widgets["provider"].get().strip()
+                model = widgets["model"].get().strip()
+            except Exception:
+                continue
+            patch = {}
+            if provider:
+                patch["provider"] = provider
+            if model:
+                patch["model"] = model
+            if patch:
+                roles_patch[name] = patch
+        try:
+            workspace_ui.save_provider_settings(self.workspace, {}, roles_patch, {})
+        except ValueError as error:
+            messagebox.showerror("Unable to save roles", str(error), parent=self.root)
+            return
+        except OSError:
+            messagebox.showerror("Unable to save roles", "Workspace files could not be written.", parent=self.root)
+            return
+        self._set_note("Role assignments saved.")
+        self._fetch_status()
+        self.draw()
+
+    def _add_provider_dialog(self):
+        import re
+        import workspace_ui
+        dialog = tk.Toplevel(self.root, bg=self.card, padx=20, pady=16)
+        dialog.title("Add provider")
+        dialog.transient(self.root)
+        self.label(dialog, "Add a model provider", 16, weight="bold").pack(anchor="w")
+        self.label(dialog, "API keys entered here are saved only to the private workspace .env, never to YAML.",
+                   11, self.muted).pack(anchor="w", pady=(2, 8))
+        fields = {}
+        for key, caption, default in (
+                ("name", "Provider name", ""),
+                ("type", "Type", "openai_compat"),
+                ("base_url", "Base URL", ""),
+                ("family", "Family", ""),
+                ("api_key_env", "API key env var", "")):
+            self._field_label(dialog, caption).pack(anchor="w", pady=(6, 1))
+            entry = self._entry(dialog, default, width=46)
+            entry.pack(fill="x")
+            fields[key] = entry
+        local_var = tk.BooleanVar(value=False)
+        self._checkbox(dialog, "Local provider (no API key required)", local_var).pack(anchor="w", pady=(8, 0))
+        self._field_label(dialog, "API key (optional; stored only in private .env)").pack(anchor="w", pady=(6, 1))
+        key_entry = self._entry(dialog, "", width=46, show="*")
+        key_entry.pack(fill="x")
+
+        def apply():
+            name = fields["name"].get().strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name):
+                messagebox.showerror("Check provider name",
+                                     "Use letters, digits, underscore, dot or hyphen; start with a letter.",
+                                     parent=dialog)
+                return
+            patch = {
+                "type": fields["type"].get().strip(),
+                "base_url": fields["base_url"].get().strip(),
+                "family": fields["family"].get().strip(),
+                "api_key_env": fields["api_key_env"].get().strip(),
+                "local": bool(local_var.get()),
+            }
+            secrets = {}
+            key_value = key_entry.get()
+            if key_value and patch["api_key_env"]:
+                secrets[patch["api_key_env"]] = key_value
+            try:
+                workspace_ui.save_provider_settings(self.workspace, {name: patch}, {}, secrets)
+            except ValueError as error:
+                messagebox.showerror("Unable to add provider", str(error), parent=dialog)
+                return
+            except OSError:
+                messagebox.showerror("Unable to add provider", "Workspace files could not be written.", parent=dialog)
+                return
+            dialog.destroy()
+            self._set_note("Provider added. Review roles and diagnostics.")
+            self._fetch_status()
+            self.draw()
+
+        buttons = tk.Frame(dialog, bg=self.card)
+        buttons.pack(fill="x", pady=(12, 0))
+        self.button(buttons, "Add provider", apply, True)
+        self.button(buttons, "Cancel", dialog.destroy)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        fields["name"].focus_set()
+        dialog.grab_set()
+
+    def _save_rules(self):
+        import workspace_ui
+        try:
+            pipeline_doc = workspace_ui.read_pipeline(self.workspace)
+        except ValueError:
+            pipeline_doc = {}
+        old_pipe = pipeline_doc.get("pipeline") if isinstance(pipeline_doc.get("pipeline"), dict) else {}
+        old_dispatch = old_pipe.get("dispatch_enabled") is True
+        old_active = old_pipe.get("allow_active_testing_default") is True
+        widgets = self._setup_rule_widgets
+        if not widgets:
+            return
+        try:
+            dispatch = bool(widgets["dispatch"].get())
+            active = bool(widgets["active_testing"].get())
+            cron_paused = bool(widgets["cron_paused"].get())
+            scope_text = widgets["scope"].get().strip()
+            workers_text = widgets["workers"].get().strip()
+            leads_text = widgets["leads"].get().strip()
+            scope = float(scope_text)
+            workers = int(workers_text)
+            leads = int(leads_text)
+        except (ValueError, TypeError):
+            messagebox.showerror("Check rules",
+                                 "Enter numeric values: scope hours (<=24), workers (>=1), leads (>=0).",
+                                 parent=self.root)
+            return
+        if dispatch and not old_dispatch:
+            if not messagebox.askyesno(
+                    "Enable live dispatch gate?",
+                    "Enable live dispatch in config/pipeline.yaml and state/scout_dispatch.enabled?\n\n"
+                    "This allows the campaign to act within fail-closed scope. Public report submission "
+                    "is never autonomous and still requires your approval.",
+                    parent=self.root, default="no"):
+                return
+        if active and not old_active:
+            if not messagebox.askyesno(
+                    "Enable active testing?",
+                    "Allow active testing by default?\n\n"
+                    "This is off by default. Only enable with fresh scope and grants. "
+                    "Public report submission still requires your approval.",
+                    parent=self.root, default="no"):
+                return
+        lanes = {name: bool(var.get()) for name, var in self._setup_lane_vars.items()}
+        platforms = [name for name, var in self._setup_platform_vars.items() if bool(var.get())]
+        try:
+            workspace_ui.save_rules(
+                self.workspace,
+                dispatch_enabled=dispatch,
+                allow_active_testing_default=active,
+                cron_paused=cron_paused,
+                max_scope_age_hours=scope,
+                max_concurrent_workers=workers,
+                discovery_lanes=lanes,
+                max_leads_per_cycle=leads,
+                enabled_platforms=platforms,
+            )
+        except ValueError as error:
+            messagebox.showerror("Unable to save rules", str(error), parent=self.root)
+            return
+        except OSError:
+            messagebox.showerror("Unable to save rules", "Workspace files could not be written.", parent=self.root)
+            return
+        self._set_note("Rules saved. Safe defaults stay off unless you explicitly enable them.")
+        self._fetch_status()
+        self.draw()
+
+    # ------------------------------------------------------------------
+    # Health page
+    # ------------------------------------------------------------------
+
+    def _page_health(self, status):
+        import workspace_ui
+        status = status if isinstance(status, dict) else {}
+        report = status.get("diagnostics") if isinstance(status.get("diagnostics"), dict) else None
+        config = status.get("config") if isinstance(status.get("config"), dict) else {}
+        failures = config.get("failures", (report or {}).get("configuration", {}).get("failures", 0))
+        warnings = config.get("warnings", (report or {}).get("configuration", {}).get("warnings", 0))
+        database = status.get("database") if isinstance(status.get("database"), dict) else {}
+        db_state = database.get("state") or ((report or {}).get("database", {}) or {}).get("state") or "unknown"
+        healthy = status.get("healthy")
+        if healthy is None and report is not None:
+            healthy = report.get("healthy")
+        if healthy is None:
+            healthy = not bool(failures) and status.get("ready") is not False
+        controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
+        providers = status.get("providers") if isinstance(status.get("providers"), list) else []
+        try:
+            spend = float(status.get("daily_spend_usd", 0) or 0)
+        except (TypeError, ValueError):
+            spend = 0.0
+        inner = self._scrollable_page()
+        grid = tk.Frame(inner, bg=self.page)
+        grid.pack(fill="x", pady=(0, 8))
+        cards = [
+            ("Workspace health", "Healthy" if healthy else "Needs attention", self.green if healthy else self.amber),
+            ("Config failures / warnings", f"{failures} / {warnings}", self.red if failures else self.fg),
+            ("Database state", str(db_state), self.fg),
+            ("Dispatch gate / marker", f"{status.get('dispatch_gate', 'Unknown')} / {status.get('dispatch_marker', 'Unknown')}", self.fg),
+            ("Controls", f"dispatch {controls.get('dispatch', 'Unknown')} · schedule {controls.get('scheduled', 'Unknown')} · testing {controls.get('testing', 'Unknown')}", self.fg),
+            ("Providers configured", str(sum(1 for p in providers if isinstance(p, dict) and (p.get("configured") or p.get("local")))) + f" / {len(providers)}", self.fg),
+            ("Daily spend USD", f"${spend:.2f}", self.fg),
+            ("Campaign", "Running" if (isinstance(status.get("campaign"), dict) and status["campaign"].get("running")) else "Stopped", self.green if (isinstance(status.get("campaign"), dict) and status["campaign"].get("running")) else self.fg),
+        ]
+        for index, (name, value, color) in enumerate(cards):
+            row, col = divmod(index, 4)
+            grid.columnconfigure(col, weight=1, uniform="health")
+            cell = tk.Frame(grid, bg=self.card, padx=14, pady=11)
+            cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
+            self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
+            self.label(cell, value, 13, color, "bold", justify="left", wraplength=210).pack(anchor="w", pady=(4, 0))
+        actions = self._card(inner)
+        actions.pack(fill="x", pady=(0, 8))
+        self.label(actions, "Local maintenance and reports", 15, weight="bold").pack(anchor="w")
+        self.label(actions, "The Maintenance page opens a local loopback dashboard for health checks and reports. "
+                   "It is not browser automation.", 12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(2, 8))
+        row = tk.Frame(actions, bg=self.card)
+        row.pack(fill="x")
+        self.button(row, "Maintenance page", self.browser, True, side="left", padx=(0, 8))
+        self.button(row, "Export session JSON", self.save, side="left", padx=(0, 8))
+        self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
+        self.button(row, "Setup guide", self.guide, side="left", padx=(0, 8))
+        diag_card = self._card(inner)
+        diag_card.pack(fill="x", pady=(0, 8))
+        self.label(diag_card, "Diagnostics snapshot", 15, weight="bold").pack(anchor="w", pady=(0, 6))
+        diagnostics_rows = []
+        if isinstance(config.get("diagnostics"), list):
+            diagnostics_rows = config["diagnostics"]
+        elif report is not None:
+            try:
+                editor = workspace_ui.build_provider_editor_state(self.workspace)
+                diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
+            except Exception:
+                diagnostics_rows = []
+        else:
+            try:
+                editor = workspace_ui.build_provider_editor_state(self.workspace)
+                diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
+            except Exception:
+                diagnostics_rows = []
+        if not diagnostics_rows:
+            self.label(diag_card, "No diagnostics reported.", 12, self.muted).pack(anchor="w")
+        for item in diagnostics_rows:
+            if not isinstance(item, dict):
+                continue
+            level = str(item.get("level") or "warn")
+            color = self.red if level == "fail" else self.amber if level == "warn" else self.green
+            message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
+            self.label(diag_card, message, 12, color, justify="left", wraplength=900).pack(anchor="w", pady=1)
+        missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
+        if missing_env:
+            self.label(diag_card, "Missing environment variable names: " + ", ".join(str(x) for x in missing_env),
+                       12, self.amber, justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
+        if status.get("error"):
+            self.label(diag_card, "Status: " + str(status.get("error")), 12, self.amber,
+                       justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
 
 
 def main():
@@ -351,10 +1702,18 @@ def main():
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
-    workspace = ROOT / "demo"
-    workspace.mkdir(mode=0o700)
     root = tk.Tk(className="CyberSnipe")
-    app = Desktop(root, workspace)
+    if args == ["--self-test"]:
+        workspace = ROOT / "demo"
+        workspace.mkdir(mode=0o700, exist_ok=True)
+        app = Desktop(root, workspace, mode="demo")
+    else:
+        try:
+            import workspace_ui
+            workspace = workspace_ui.load_workspace_preference() or workspace_ui.default_workspace()
+        except Exception:
+            workspace = Path.home() / "bounty-workspace"
+        app = Desktop(root, workspace, mode="live")
     try:
         if args == ["--self-test"]:
             root.update()
@@ -375,7 +1734,15 @@ def main():
         else:
             root.mainloop()
     finally:
-        app.cases.book.db.close()
+        app._on_destroy()
+        if app.campaign_thread is not None and app.campaign_thread.is_alive():
+            if app.stop_event is not None:
+                app.stop_event.set()
+            app.campaign_thread.join(timeout=1.0)
+        try:
+            app.cases.book.db.close()
+        except Exception:
+            pass
         if app.server:
             app.server.shutdown()
             app.server.server_close()

@@ -7,33 +7,50 @@ review decisions together, and require owner approval before public reporting.
 The full Python application works with multiple agent tools, including Hermes.
 
 **Testing the desktop beta?** [Open the desktop beta guide](docs/STANDALONE.md#desktop-beta)
-for the distributable full-feature beta. The app opens a local case and health
-dashboard with three sample cases, and runs without a Python installation.
-Pass CLI arguments to the same launcher for the full `bounty-hunter` CLI:
-discovery, intel and platform adapters, the role/LLM pipeline, browser
-automation, sandboxes, model and harness configuration, and approval-gated
-submission paths. Live sync, intel and model calls need network access and
-your own credentials, browser binaries, sandboxes and external tools; public
-submission is never autonomous.
+for the distributable full-feature beta. The app opens a real workspace
+(default `~/bounty-workspace`, with the preference saved in
+`~/.cybersnipe/workspace.json`) and runs without a Python installation. Create
+or select a workspace during onboarding, use **Setup** to configure providers,
+models/roles, rules and discovery lanes and store API keys only in the
+workspace `.env` (mode `0600`), then use **Autonomy** to start an autonomous
+campaign and watch activity, task/finding metrics and **Findings**. **Health**,
+**Cases** and **Maintenance** pages remain available, including the sample case
+workflow. Pass CLI arguments to the same launcher for the full `bounty-hunter`
+CLI, including `campaign` and `campaign-status`: discovery, intel and platform
+adapters, the role/LLM pipeline, browser automation, sandboxes, model and
+harness configuration, and approval-gated submission paths. Live sync, intel
+and model calls need network access and your own credentials, browser binaries,
+sandboxes and external tools; public submission is never autonomous.
 
-**Beta setup at a glance:** The same launcher runs the CLI, for example
-`./CyberSnipe setup --workspace ~/bounty-workspace`, then
-`./CyberSnipe doctor --workspace ~/bounty-workspace`. `setup` copies the safe
-examples into workspace `config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`,
-creates `.env.example` (variable names only) and `prompts/`, and never
-overwrites existing files. Configure model providers and per-role models in
-`config/routing.yaml` (credentials are environment variables named by
-`api_key_env`; never put secrets in YAML), harnesses and external CLIs in
-`config/harnesses.yaml`, sandboxes and the browser engine in
-`config/sandboxes.yaml`, platforms and token env var names in
-`config/platforms.yaml`, and autonomy/safety flags in `config/pipeline.yaml`.
-Autonomy is off by default (`dispatch_enabled: false`, `cron_paused: true`,
-`allow_active_testing_default: false`); live dispatch and active testing
-require explicit review and fresh scope/grants, and public submission is never
-autonomous. The GUI **Maintenance page** button (formerly **Browser view**)
-starts only the local loopback maintenance dashboard; browser automation is a
-separate Lightpanda `browser_job` feature configured by the `browser_lp`
-sandbox profile. The GUI **Setup guide** points to these files. See the
+**Beta setup at a glance:** The GUI workflow is download, open, create or
+select a workspace, configure providers/keys/roles/rules in **Setup**, then
+**Start** an autonomous campaign in **Autonomy**; owner approval is still
+required for any public submission. The same launcher runs the CLI, for example
+`./CyberSnipe setup --workspace ~/bounty-workspace`,
+`./CyberSnipe doctor --workspace ~/bounty-workspace`,
+`./CyberSnipe campaign --workspace ~/bounty-workspace --once` and
+`./CyberSnipe campaign-status --workspace ~/bounty-workspace --json`. `setup`
+copies the safe examples into workspace
+`config/{pipeline,routing,platforms,harnesses,sandboxes}.yaml`, creates
+`.env.example` (variable names only) and `prompts/`, never creates `.env`, and
+never overwrites existing files. Configure model providers and per-role models
+in `config/routing.yaml` (API keys are stored only in the workspace `.env`,
+mode `0600`, or environment variables named by `api_key_env`; never put
+secrets in YAML), harnesses and external CLIs in `config/harnesses.yaml`,
+sandboxes and the browser engine in `config/sandboxes.yaml`, platforms and
+token env var names in `config/platforms.yaml`, and autonomy/safety flags plus
+optional `discovery` lanes/caps in `config/pipeline.yaml`. The workspace
+`.env` is loaded by the GUI and direct CLI (existing environment variables take
+precedence); never commit real values. Autonomy is off by default
+(`dispatch_enabled: false`, `cron_paused: true`,
+`allow_active_testing_default: false`); the campaign is fail-closed and
+requires explicit opt-in (`campaign --enable` or GUI confirmation), live
+dispatch and active testing require explicit review and fresh scope/grants, and
+public submission is never autonomous. The GUI **Maintenance page** button
+(formerly **Browser view**) starts only the local loopback maintenance
+dashboard; browser automation is a separate Lightpanda `browser_job` feature
+configured by the `browser_lp` sandbox profile. The GUI **Setup** page and
+**Setup guide** point to these files. See the
 [desktop beta guide](docs/STANDALONE.md#desktop-beta) and the
 [setup guide](docs/SETUP.md).
 
@@ -94,8 +111,11 @@ isolation options include Bubblewrap and a scope proxy on a Unix socket.
   - Dual-layer scope enforcement: host `scope_proxy` (`0600` AF_UNIX) + CDP `Fetch.requestPaused` header/method/prefix/tracker enforcement + `inspect_and_draft` default.
 - **Layered Per-Job & Per-Model Prompt Overlays (`src/bounty_hunter/core/prompts.py`, `config/prompts/`):**
   - Automatically composes prompts in cache-friendly order: base fail-closed role contract → model-family prompt (`config/prompts/families/<family>.md`, e.g. `deepseek.md`, `llama_cpp.md`) → exact model prompt → per-cron/per-job playbook (`config/prompts/jobs/<job>.md` via `--job` or `BOUNTY_JOB_NAME`) → `$BOUNTY_WORKSPACE/prompts/` local overrides. Preview anytime with `bounty-hunter prompt show`.
+- **Autonomous Campaign Engine & Desktop Product Workflow:**
+  - `campaign` runs scope sync and enabled discovery lanes (Day-0 scope diff, verified source-asset recon, cached AST sweep, fix-bypass, optional advisory/JS lanes) within per-cycle caps, qualifies/ranks leads in `LeadQueue`, enqueues cases/tasks and drains the orchestrator; `campaign-status` reports state and metrics. Source assets require pinned refs (tag/commit) for fail-closed scope.
+  - Desktop GUI onboarding/workspace selection (`~/.cybersnipe/workspace.json`), **Setup** for providers/keys/roles/rules, **Autonomy** Start/Stop with live activity log and task/finding metrics, and **Findings**, **Health**, **Cases** and **Maintenance** pages. Campaigns are fail-closed and require explicit dispatch opt-in; safe defaults stay off and public submission always requires owner approval.
 - **Unified CLI (`bounty-hunter`) & Portable Ops (`ops/systemd/`):**
-  - `setup`, `run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`.
+  - `setup`, `run`, `sync`, `diff`, `tick`, `campaign`, `campaign-status`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`.
   - Exclusive `flock` locking across `sync`/`tick`/`run`, graceful `SIGTERM`/`SIGINT` proxy reaping, durable `0600` `state/alerts.jsonl` + optional HTTPS webhook delivery, and portable systemd user units in `ops/systemd/`, disabled/paused by default.
 
 ---
@@ -185,7 +205,7 @@ A mismatch blocks the CLI and requires review in Safeguards. See the
 | `src/bounty_hunter/sandboxes/` | Standalone `bwrap.py` (`PYTHONSAFEPATH=1`, `/sandbox/helpers:ro`), task profiles (`reviewer_ro` RO/RW split), `WorkspaceManager`, `ContainerSandbox` |
 | `src/bounty_hunter/harnesses/` | `NativeHarness`, `MCPServer`, `HermesHarness`, `OpenCodeHarness`, `ACPHarness`, `GenericCLIHarness` |
 | `src/bounty_hunter/roles/` | All 9 pipeline roles, `PipelineRunner`, and neutral Markdown role prompts (`roles/prompts/`) |
-| `src/bounty_hunter/cli.py` | Unified CLI (`setup`, `run`, `sync`, `diff`, `tick`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`) |
+| `src/bounty_hunter/cli.py` | Unified CLI (`setup`, `run`, `sync`, `diff`, `tick`, `campaign`, `campaign-status`, `verify`, `doctor`, `status`, `board`, `approve`, `prompt show`, `notify flush`) |
 | `adapters/hermes_plugin/` | Thin Hermes `bwrap-sandbox` plugin wrapper delegating to `bounty_hunter.sandboxes.bwrap` |
 | `sandbox_backend/` & `scripts/` | Legacy Hermes compatibility shims and cron/guard utilities |
 | `ops/systemd/` | Portable systemd user units (`%h`, `BOUNTY_WORKSPACE`, safe-by-default) |

@@ -107,6 +107,34 @@ NATIVE_TOOLS: tuple[ToolDef, ...] = (
         },
     ),
     ToolDef(
+        name="finding_draft",
+        description=(
+            "Create or update a durable finding packet under findings/<finding_id>/finding.json "
+            "and copy referenced evidence into the finding's evidence/ directory."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "finding_id": {"type": "string"},
+                "title": {"type": "string"},
+                "asset": {"type": "string"},
+                "scope_entry": {"type": "string"},
+                "severity": {"type": "string"},
+                "summary": {"type": "string"},
+                "confirmed_impact": {"type": "string"},
+                "reproduction_steps": {"type": "array", "items": {"type": "string"}},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                "bounty_eligible": {"type": "boolean"},
+                "poc_command": {"type": "string"},
+                "cwe": {"type": "string"},
+                "duplicate_check": {"type": "object"},
+                "fix_attached": {"type": "boolean"},
+            },
+            "required": ["finding_id"],
+        },
+    ),
+    ToolDef(
         name="verify_fix",
         description="Verify a finding's fix packet (fix.json, fix.patch, fix-test/) with fix_guard.",
         parameters={
@@ -321,6 +349,64 @@ class NativeHarness(AgentHarness):
                 except (ValueError, BudgetError) as exc:
                     return f"error: tier unlock denied: {exc}", True, None
             return f"checklist updated: {hid}={status}{tier_msg}", True, None
+
+        if name == "finding_draft":
+            fid = str(args.get("finding_id") or "").strip()
+            if not fid or "/" in fid or "\\" in fid or ".." in fid:
+                return f"error: invalid finding_id {fid!r}", False, None
+
+            def _list_arg(key: str) -> list[str]:
+                raw = args.get(key)
+                if raw is None:
+                    return []
+                if isinstance(raw, str):
+                    return [raw] if raw.strip() else []
+                if isinstance(raw, (list, tuple)):
+                    return [str(item) for item in raw if str(item).strip()]
+                raise ValueError(f"{key} must be an array of strings")
+
+            try:
+                from bounty_hunter.roles import finding_packet
+
+                record = finding_packet.synthesize_finding(
+                    case_dir,
+                    fid,
+                    case_id=str(args.get("case_id") or case_dir.name),
+                    title=str(args.get("title") or ""),
+                    asset=str(args.get("asset") or ""),
+                    scope_entry=str(args.get("scope_entry") or ""),
+                    severity=str(args.get("severity") or ""),
+                    summary=str(args.get("summary") or ""),
+                    confirmed_impact=str(args.get("confirmed_impact") or ""),
+                    reproduction_steps=_list_arg("reproduction_steps"),
+                    evidence=_list_arg("evidence"),
+                    evidence_refs=_list_arg("evidence_refs"),
+                    bounty_eligible=(
+                        args["bounty_eligible"] if isinstance(args.get("bounty_eligible"), bool) else None
+                    ),
+                    poc_command=str(args.get("poc_command") or ""),
+                    cwe=str(args.get("cwe") or ""),
+                    duplicate_check=(
+                        args.get("duplicate_check")
+                        if isinstance(args.get("duplicate_check"), Mapping)
+                        else None
+                    ),
+                    fix_attached=bool(args.get("fix_attached", False)),
+                )
+            except Exception as exc:  # noqa: BLE001 — tool errors must never crash the harness
+                return f"finding_draft failed: {exc}", False, None
+            return (
+                json.dumps(
+                    {
+                        "finding_id": record.finding_id,
+                        "path": f"findings/{record.finding_id}/finding.json",
+                        "evidence": list(record.evidence),
+                        "bounty_eligible": bool(record.bounty_eligible),
+                    }
+                ),
+                True,
+                None,
+            )
 
         if name == "verify_fix":
             fid = str(args.get("finding_id") or "").strip()

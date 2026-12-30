@@ -4,6 +4,8 @@ import hashlib
 from importlib.util import find_spec
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 from zipfile import ZipFile
@@ -224,3 +226,275 @@ assert "Sample decision" in book.report(key)
 book.db.close()
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
+
+
+def _workspace_ui():
+    from standalone.native import workspace_ui
+    return workspace_ui
+
+
+def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    first = workspace_ui.initialize_workspace(ws)
+    assert first["ok"] is True
+    for rel in ("config/routing.yaml", "config/pipeline.yaml", "config/platforms.yaml",
+                "config/harnesses.yaml", "config/sandboxes.yaml", ".env.example"):
+        assert (ws / rel).is_file(), rel
+    assert (ws / "prompts").is_dir()
+    assert stat.S_IMODE(os.stat(ws / ".env.example").st_mode) == 0o600
+    marker = "# keep this existing configuration\n"
+    routing = ws / "config/routing.yaml"
+    original = routing.read_text(encoding="utf-8")
+    routing.write_text(marker + original, encoding="utf-8")
+    second = workspace_ui.initialize_workspace(ws)
+    assert second["ok"] is True
+    assert "config/routing.yaml" in second["skipped"]
+    assert routing.read_text(encoding="utf-8").startswith(marker)
+    link = tmp_path / "linked-workspace"
+    link.symlink_to(ws, target_is_directory=True)
+    refused = workspace_ui.initialize_workspace(link)
+    assert refused["ok"] is False
+    assert "error" in refused
+    # Config symlinks are refused on read and write, and the target is untouched.
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("providers: {}\nroles: {}\n", encoding="utf-8")
+    routing.unlink()
+    routing.symlink_to(outside)
+    with pytest.raises(ValueError):
+        workspace_ui.read_routing(ws)
+    with pytest.raises(ValueError):
+        workspace_ui.write_routing(ws, {"providers": {}, "roles": {}})
+    assert outside.read_text(encoding="utf-8") == "providers: {}\nroles: {}\n"
+
+
+def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    state = workspace_ui.build_provider_editor_state(ws)
+    providers = {item["name"]: item for item in state["providers"]}
+    assert providers["local_llama_server"]["configured"] is True
+    assert providers["deepseek"]["configured"] is False
+    secret_value = "unit-test-value"
+    updated = workspace_ui.save_provider_settings(
+        ws,
+        {"deepseek": {"base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"}},
+        {"planner": {"provider": "deepseek", "model": "deepseek-reasoner"}},
+        {"DEEPSEEK_API_KEY": secret_value},
+    )
+    env = workspace_ui.read_env_keys(ws)
+    assert env["DEEPSEEK_API_KEY"] == secret_value
+    assert stat.S_IMODE(os.stat(ws / ".env").st_mode) == 0o600
+    routing_text = (ws / "config/routing.yaml").read_text(encoding="utf-8")
+    assert secret_value not in routing_text
+    assert "api_key_env: DEEPSEEK_API_KEY" in routing_text
+    assert secret_value not in json.dumps(updated)
+    updated_providers = {item["name"]: item for item in updated["providers"]}
+    assert updated_providers["deepseek"]["configured"] is True
+    # Update in place while preserving comments and unrelated keys.
+    env_path = ws / ".env"
+    with env_path.open("a", encoding="utf-8") as stream:
+        stream.write("# keep this comment\nOTHER_SETTING=keep\n")
+    workspace_ui.set_env_value(ws, "DEEPSEEK_API_KEY", "updated-value")
+    text = env_path.read_text(encoding="utf-8")
+    assert "# keep this comment" in text
+    assert "OTHER_SETTING=keep" in text
+    assert workspace_ui.read_env_keys(ws)["DEEPSEEK_API_KEY"] == "updated-value"
+    assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o600
+    with pytest.raises(ValueError):
+        workspace_ui.set_env_value(ws, "bad name", "x")
+    with pytest.raises(ValueError):
+        workspace_ui.set_env_value(ws, "GOOD_NAME", "line1\nline2")
+    with pytest.raises(ValueError):
+        workspace_ui.set_env_value(ws, "GOOD_NAME", "bad\x00value")
+    other = tmp_path / "other-env"
+    other.write_text("KEEP=1\n", encoding="utf-8")
+    env_path.unlink()
+    env_path.symlink_to(other)
+    with pytest.raises(ValueError):
+        workspace_ui.set_env_value(ws, "GOOD_NAME", "x")
+    with pytest.raises(ValueError):
+        workspace_ui.read_env_keys(ws)
+    assert other.read_text(encoding="utf-8") == "KEEP=1\n"
+
+
+def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    before = workspace_ui.read_routing(ws)
+    state = workspace_ui.save_provider_settings(
+        ws,
+        {"custom_provider": {"type": "openai_compat", "base_url": "https://example.test/v1",
+                             "family": "custom", "api_key_env": "CUSTOM_API_KEY", "local": False}},
+        {"second_opinion": {"provider": "deepseek", "model": "deepseek-reasoner"},
+         "planner": {"provider": "deepseek", "model": "deepseek-reasoner"}},
+        {},
+    )
+    after = workspace_ui.read_routing(ws)
+    assert after["circuit_breaker"] == before["circuit_breaker"]
+    assert after["cost_caps"] == before["cost_caps"]
+    assert after["roles"]["second_opinion"]["candidates"] == before["roles"]["second_opinion"]["candidates"]
+    assert after["roles"]["second_opinion"]["provider"] == "deepseek"
+    assert after["roles"]["second_opinion"]["model"] == "deepseek-reasoner"
+    assert after["roles"]["planner"]["provider"] == "deepseek"
+    assert after["providers"]["custom_provider"]["base_url"] == "https://example.test/v1"
+    assert "local_llama_server" in after["providers"]
+    assert any(item["name"] == "custom_provider" for item in state["providers"])
+    # Blank provider/model for second_opinion leaves the candidate structure intact.
+    workspace_ui.save_provider_settings(ws, {}, {"second_opinion": {"provider": "", "model": ""}}, {})
+    again = workspace_ui.read_routing(ws)
+    assert again["roles"]["second_opinion"]["candidates"] == before["roles"]["second_opinion"]["candidates"]
+    with pytest.raises(ValueError):
+        workspace_ui.save_provider_settings(ws, {"bad": {"api_key": "value"}}, {}, {})
+    with pytest.raises(ValueError):
+        workspace_ui.write_routing(ws, {"providers": {"bad": {"api_key": "value"}}, "roles": {}})
+
+
+def test_workspace_ui_rules_safe_defaults_and_dispatch_marker(tmp_path):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    pipeline = workspace_ui.read_pipeline(ws)
+    assert pipeline["pipeline"]["dispatch_enabled"] is False
+    assert pipeline["pipeline"]["cron_paused"] is True
+    assert pipeline["pipeline"]["allow_active_testing_default"] is False
+    original_platforms = workspace_ui.read_platforms(ws)
+    result = workspace_ui.save_rules(
+        ws,
+        dispatch_enabled=True,
+        cron_paused=False,
+        max_scope_age_hours=12,
+        max_concurrent_workers=2,
+        discovery_lanes={"js_mining": True, "ast_sweep": False},
+        max_leads_per_cycle=3,
+        enabled_platforms=["hackerone", "bugcrowd"],
+    )
+    assert result["dispatch_enabled"] is True
+    saved = workspace_ui.read_pipeline(ws)
+    assert saved["pipeline"]["dispatch_enabled"] is True
+    assert saved["pipeline"]["cron_paused"] is False
+    assert saved["pipeline"]["allow_active_testing_default"] is False
+    assert saved["pipeline"]["max_scope_age_hours"] == 12
+    assert saved["concurrency"]["max_concurrent_workers"] == 2
+    assert saved["concurrency"]["max_chromium_concurrent"] == 1
+    assert saved["discovery"]["max_leads_per_cycle"] == 3
+    assert saved["discovery"]["lanes"]["js_mining"] is True
+    assert saved["discovery"]["lanes"]["ast_sweep"] is False
+    for section in ("jobs", "notifications", "budget_tiers", "watchdog", "storage"):
+        assert section in saved, section
+    marker = ws / "state/scout_dispatch.enabled"
+    assert marker.read_text(encoding="utf-8").strip() == "enabled"
+    assert stat.S_IMODE(os.stat(marker).st_mode) == 0o600
+    platforms = workspace_ui.read_platforms(ws)
+    assert platforms["payability"] == original_platforms["payability"]
+    assert platforms["mirrors"] == original_platforms["mirrors"]
+    assert platforms["platforms"]["hackerone"]["enabled"] is True
+    assert platforms["platforms"]["bugcrowd"]["enabled"] is True
+    assert platforms["platforms"]["intigriti"]["enabled"] is False
+    assert platforms["platforms"]["hackerone"]["api_token_env"] == "H1_API_TOKEN"
+    workspace_ui.save_rules(ws, dispatch_enabled=False)
+    assert workspace_ui.read_pipeline(ws)["pipeline"]["dispatch_enabled"] is False
+    assert not marker.exists()
+    with pytest.raises(ValueError):
+        workspace_ui.write_pipeline(ws, {"pipeline": {"dispatch_enabled": True}})
+    with pytest.raises(ValueError):
+        workspace_ui.save_rules(ws, max_scope_age_hours=48)
+
+
+def test_workspace_ui_preference_persistence(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("BOUNTY_WORKSPACE", raising=False)
+    assert workspace_ui.default_workspace() == (home / "bounty-workspace").resolve()
+    custom = tmp_path / "custom"
+    monkeypatch.setenv("BOUNTY_WORKSPACE", str(custom))
+    assert workspace_ui.default_workspace() == custom.resolve()
+    assert workspace_ui.load_workspace_preference() is None
+    ws = tmp_path / "chosen"
+    ws.mkdir()
+    workspace_ui.save_workspace_preference(ws)
+    pref_dir = home / ".cybersnipe"
+    pref = pref_dir / "workspace.json"
+    assert stat.S_IMODE(os.stat(pref_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(pref).st_mode) == 0o600
+    assert workspace_ui.load_workspace_preference() == ws.resolve()
+    pref.write_text("{not json", encoding="utf-8")
+    os.chmod(pref, 0o600)
+    assert workspace_ui.load_workspace_preference() is None
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps({"workspace": str(ws)}), encoding="utf-8")
+    os.chmod(target, 0o600)
+    pref.unlink()
+    pref.symlink_to(target)
+    assert workspace_ui.load_workspace_preference() is None
+    with pytest.raises(ValueError):
+        workspace_ui.save_workspace_preference(ws)
+
+
+def test_workspace_ui_status_safe_fallback_and_no_secret_leak(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    missing = workspace_ui.workspace_status(tmp_path / "missing")
+    assert isinstance(missing, dict)
+    assert missing.get("ready") is False
+    assert "error" in missing
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    secret_value = "status-hidden-value"
+    workspace_ui.set_env_value(ws, "DEEPSEEK_API_KEY", secret_value)
+    monkeypatch.setitem(sys.modules, "bounty_hunter.campaign", None)
+    fallback = workspace_ui.workspace_status(ws)
+    assert fallback["fallback"] is True
+    assert "error" not in fallback
+    assert secret_value not in json.dumps(fallback, default=str)
+    assert "config" in fallback and "controls" in fallback
+
+
+def test_guide_text_mentions_live_workflow(tmp_path):
+    stub = tmp_path / "workspace_care"
+    (stub / "core").mkdir(parents=True)
+    (stub / "__init__.py").write_text('__version__ = "0.0.1"\n', encoding="utf-8")
+    (stub / "core/__init__.py").write_text("", encoding="utf-8")
+    (stub / "core/diagnostics.py").write_text("", encoding="utf-8")
+    (stub / "core/history.py").write_text("", encoding="utf-8")
+    (tmp_path / "desktop.py").write_bytes((ROOT / "standalone/native/desktop.py").read_bytes())
+    script = """
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd()))
+import desktop
+guide = desktop.guide_text()
+for term in (
+    'setup --workspace', 'config/routing.yaml', 'config/harnesses.yaml', 'config/sandboxes.yaml',
+    'browser_lp', 'browser_job', 'dispatch_enabled: false', 'Maintenance page', 'never autonomous',
+    'Autonomous', 'campaign', 'API keys', '.env', 'Findings', 'Start autonomous campaign',
+    'campaign --workspace', 'campaign-status', 'doctor',
+):
+    assert term in guide, term
+assert 'Browser view' not in guide
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
+
+
+def test_app_files_includes_native_ui_and_case_sources_excludes_cli_and_adapters():
+    from tools.build_native import app_files, case_sources
+    files = {}
+    for path in (ROOT / "src/bounty_hunter").rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            files[str(path.relative_to(ROOT)).replace(os.sep, "/")] = path.read_bytes()
+    for name in ("pyproject.toml", "standalone/pyproject.toml", "LICENSE",
+                 "vendor/yaml/LICENSE.md", "standalone/native/desktop.py",
+                 "standalone/native/case_view.py", "standalone/native/casebook.py",
+                 "standalone/native/workspace_ui.py", "standalone/native/autonomy_view.py"):
+        files[name] = (ROOT / name).read_bytes()
+    app = app_files(files)
+    for name in ("desktop.py", "case_view.py", "casebook.py", "workspace_ui.py", "autonomy_view.py"):
+        assert name in app
+    cases = case_sources(files)
+    assert "case_view.py" in cases and "casebook.py" in cases
+    assert "workspace_ui.py" not in cases and "desktop.py" not in cases
+    assert not any(name.endswith("cli.py") or "/adapters/" in name or name.endswith("/campaign.py")
+                   for name in cases)

@@ -232,6 +232,28 @@ class LeadQueue:
         case_id = f"case-{lead.lead_id}"
         case_dir = (Path(workspace_root).expanduser().resolve() / case_id)
         case_dir.mkdir(parents=True, exist_ok=True)
+        case_metadata = dict(lead.metadata or {})
+        evidence = dict(lead.evidence or {})
+        if "pinned_refs" not in case_metadata and "pinned_refs" in evidence:
+            case_metadata["pinned_refs"] = evidence["pinned_refs"]
+        if "pinned_ref" not in case_metadata and "pinned_ref" in evidence:
+            case_metadata["pinned_ref"] = evidence["pinned_ref"]
+        case_metadata.update(
+            {
+                "lead_id": lead.lead_id,
+                "lane": lead.lane,
+                "title": lead.title,
+                "trigger_summary": lead.trigger_summary,
+                "target_asset": lead.target_asset,
+                "asset_type": lead.asset_type,
+                "program_key": lead.program_key,
+                "ev_score": lead.ev_score,
+                "freshness_score": lead.freshness_score,
+                "fixability_score": lead.fixability_score,
+                "priority": lead.priority,
+                "evidence": lead.evidence,
+            }
+        )
         store.upsert_case(
             CaseRecord(
                 case_id=case_id,
@@ -239,14 +261,7 @@ class LeadQueue:
                 workspace_path=str(case_dir),
                 scope_hash=str(prog_row["scope_hash"]),
                 status="active",
-                metadata={
-                    "lead_id": lead.lead_id,
-                    "lane": lead.lane,
-                    "title": lead.title,
-                    "trigger_summary": lead.trigger_summary,
-                    "target_asset": lead.target_asset,
-                    "evidence": lead.evidence,
-                },
+                metadata=case_metadata,
             )
         )
         task = fsm.create_task(

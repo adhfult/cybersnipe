@@ -1,0 +1,814 @@
+"""Shared runtime builders for the CLI and autonomous campaign.
+
+These helpers assemble the platform registry, notification dispatcher, task
+runner, and locked store.  They live outside ``cli`` so the campaign engine can
+reuse them without creating a static import cycle.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from bounty_hunter.core.budget_scaler import BudgetScaler
+from bounty_hunter.core.config import LoadedConfig
+from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
+from bounty_hunter.core.models import (
+    ProgramDetail,
+    ProgramSummary,
+    Role,
+    ScopeAsset,
+    TaskRecord,
+    TaskStatus,
+    utc_now,
+)
+from bounty_hunter.core.notifications import NotificationDispatcher, NotificationOutbox
+from bounty_hunter.core.orchestrator import TaskRunner
+from bounty_hunter.core.state_machine import StateMachine
+from bounty_hunter.core.store import Store
+from bounty_hunter.core.watchdog import Watchdog
+from bounty_hunter.llm.router import LLMRouter
+from bounty_hunter.platforms import (
+    BugcrowdAdapter,
+    DirectVendorAdapter,
+    HackenProofAdapter,
+    HackerOneAdapter,
+    HuntrAdapter,
+    ImmunefiAdapter,
+    IntigritiAdapter,
+    ProgramRegistry,
+    YesWeHackAdapter,
+)
+from bounty_hunter.roles import PipelineRunner
+from bounty_hunter.roles.researcher import ResearcherRole
+from bounty_hunter.roles.scout import ScoutRole
+from bounty_hunter.security import fix_guard, proxy_manager
+
+
+def _db_path(ws: Path) -> Path:
+    return ws / "state" / "pipeline.db"
+
+
+def _parse_dt_safe(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        parsed = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _load_program_details_from_store(store: Store) -> dict[str, ProgramDetail]:
+    details: dict[str, ProgramDetail] = {}
+    try:
+        rows = store.conn.execute("SELECT * FROM programs").fetchall()
+    except Exception:
+        return details
+    for row in rows:
+        try:
+            payload = json.loads(row["detail_json"] or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+            asset_rows = store.conn.execute(
+                "SELECT asset_json FROM scope_assets WHERE program_key = ?",
+                (row["program_key"],),
+            ).fetchall()
+            assets: list[ScopeAsset] = []
+            for asset_row in asset_rows:
+                data = json.loads(asset_row["asset_json"] or "{}")
+                if not isinstance(data, dict):
+                    continue
+                assets.append(
+                    ScopeAsset(
+                        platform=str(data.get("platform") or row["platform"]),
+                        program_handle=str(data.get("program_handle") or row["handle"]),
+                        asset_type=str(data.get("asset_type") or "other"),
+                        identifier=str(data.get("identifier") or ""),
+                        origin=str(data.get("origin") or ""),
+                        paths=tuple(data.get("paths") or ()),
+                        excluded_paths=tuple(data.get("excluded_paths") or ()),
+                        ref=str(data.get("ref") or ""),
+                        bounty_eligible=bool(data.get("bounty_eligible", False)),
+                        max_severity=str(data.get("max_severity") or ""),
+                        instruction=str(data.get("instruction") or ""),
+                    )
+                )
+            summary = ProgramSummary(
+                platform=str(row["platform"]),
+                handle=str(row["handle"]),
+                name=str(row["name"] or row["handle"]),
+                program_url=str(row["program_url"] or ""),
+                policy_url=str(row["policy_url"] or ""),
+                submission_state=str(row["submission_state"] or "open"),
+                offers_bounties=bool(row["offers_bounties"]),
+                resolved_report_count=int(row["resolved_report_count"] or 0),
+                max_payout=int(row["max_payout"] or 0),
+                payout_currency=str(row["payout_currency"] or "USD"),
+                has_live_surface=any(a.asset_type == "http" and a.bounty_eligible for a in assets),
+                has_source=any(a.asset_type in ("source", "contract") and a.bounty_eligible for a in assets),
+            )
+            details[str(row["program_key"])] = ProgramDetail(
+                summary=summary,
+                policy_text=str(payload.get("policy_text") or ""),
+                policy_evidence=str(row["policy_evidence"] or ""),
+                cash_paying=bool(row["cash_paying"]),
+                cash_bounty_verified=bool(row["cash_bounty_verified"]),
+                allow_active_testing=bool(row["allow_active_testing"]),
+                accepted_payout_currencies=tuple(
+                    str(c) for c in (payload.get("accepted_payout_currencies") or ("USD",))
+                ),
+                rate_limits=dict(payload.get("rate_limits") or {}),
+                required_headers=dict(payload.get("required_headers") or {}),
+                exclusions=tuple(payload.get("exclusions") or ()),
+                assets=tuple(assets),
+                verified_at=_parse_dt_safe(row["verified_at"]),
+                scope_hash=str(row["scope_hash"] or ""),
+            )
+        except Exception:
+            continue
+    return details
+
+
+def _build_registry(
+    *,
+    fixtures_dir: Optional[Path] = None,
+    config: Optional[LoadedConfig] = None,
+) -> ProgramRegistry:
+    reg = ProgramRegistry()
+    if fixtures_dir is not None:
+        fdir = Path(fixtures_dir)
+        if (fdir / "huntr_catalog.json").is_file():
+            huntr_data = (fdir / "huntr_catalog.json").read_text(encoding="utf-8")
+            reg.register(
+                HuntrAdapter(fetcher=lambda url, **kw: (200, huntr_data) if "huntr.com" in url else (404, "{}")),
+                enabled=True,
+            )
+        if (fdir / "intigriti_programs.json").is_file():
+            ig_data = (fdir / "intigriti_programs.json").read_text(encoding="utf-8")
+            reg.register(
+                IntigritiAdapter(fetcher=lambda url, **kw: (200, ig_data) if "intigriti" in url else (404, "{}")),
+                enabled=True,
+            )
+        if (fdir / "yeswehack_programs.json").is_file():
+            ywh_data = (fdir / "yeswehack_programs.json").read_text(encoding="utf-8")
+            reg.register(
+                YesWeHackAdapter(fetcher=lambda url, **kw: (200, ywh_data) if "yeswehack" in url else (404, "{}")),
+                enabled=True,
+            )
+        if (fdir / "bugcrowd_engagements.json").is_file():
+            bc_data = (fdir / "bugcrowd_engagements.json").read_text(encoding="utf-8")
+            reg.register(
+                BugcrowdAdapter(fetcher=lambda url, **kw: (200, bc_data) if "bugcrowd" in url else (404, "{}")),
+                enabled=True,
+            )
+        return reg
+
+    plats_cfg = (config.platforms.get("platforms") if config else None) or {}
+
+    def _is_enabled(pid: str) -> bool:
+        entry = plats_cfg.get(pid)
+        if isinstance(entry, Mapping):
+            return bool(entry.get("enabled", True))
+        return True
+
+    direct_dir: Optional[Path] = None
+    dv_cfg = plats_cfg.get("direct_vendor")
+    if isinstance(dv_cfg, Mapping) and dv_cfg.get("programs_dir"):
+        raw_dir = Path(str(dv_cfg["programs_dir"]))
+        if not raw_dir.is_absolute() and config is not None:
+            cand = config.workspace / raw_dir
+            direct_dir = cand if cand.is_dir() else (config.config_dir.parent / raw_dir)
+        else:
+            direct_dir = raw_dir
+
+    adapters = (
+        ("hackerone", HackerOneAdapter()),
+        ("bugcrowd", BugcrowdAdapter()),
+        ("intigriti", IntigritiAdapter()),
+        ("yeswehack", YesWeHackAdapter()),
+        ("huntr", HuntrAdapter()),
+        ("immunefi", ImmunefiAdapter()),
+        ("hackenproof", HackenProofAdapter()),
+        ("direct_vendor", DirectVendorAdapter(programs_dir=direct_dir) if direct_dir is not None else DirectVendorAdapter()),
+    )
+    for pid, adapter in adapters:
+        reg.register(adapter, enabled=_is_enabled(pid))
+    return reg
+
+
+def _build_dispatcher(ws: Path, store: Store, config: LoadedConfig) -> NotificationDispatcher:
+    ncfg = config.pipeline.get("notifications") or {}
+    rel_log = str(ncfg.get("alerts_log") or "state/alerts.jsonl").strip()
+    alerts_path = Path(rel_log)
+    if not alerts_path.is_absolute():
+        alerts_path = ws / alerts_path
+    wh_url_env = str(ncfg.get("webhook_url_env") or "BOUNTY_ALERT_WEBHOOK_URL").strip()
+    wh_tok_env = str(ncfg.get("webhook_token_env") or "BOUNTY_ALERT_WEBHOOK_TOKEN").strip()
+    webhook_url = os.environ.get(wh_url_env, "").strip() or None if wh_url_env else None
+    webhook_token = os.environ.get(wh_tok_env, "").strip() if wh_tok_env else ""
+    outbox = NotificationOutbox(store)
+    return NotificationDispatcher(
+        outbox,
+        alerts_log=alerts_path,
+        webhook_url=webhook_url,
+        webhook_token=webhook_token,
+    )
+
+
+def _build_task_runner(
+    ws: Path,
+    store: Store,
+    fsm: StateMachine,
+    config: LoadedConfig,
+    *,
+    job_name: Optional[str] = None,
+    router: Optional[LLMRouter] = None,
+    registry: Optional[ProgramRegistry] = None,
+    proxy_mod: Any = None,
+) -> TaskRunner:
+    """Build a live fail-closed async TaskRunner wired to config, router, proxy manager, and roles."""
+    from bounty_hunter.roles import finding_packet
+
+    resolved_router = router or LLMRouter.from_dict(config.routing, store=store)
+    resolved_registry = registry or _build_registry(config=config)
+    pm = proxy_mod or proxy_manager
+    proxy_state_dir = ws / "state" / "researcher-proxies"
+
+    wd_cfg = config.pipeline.get("watchdog") or {}
+    watchdog = Watchdog(
+        warn_repeats=int(wd_cfg.get("action_loop_warn_repeats", 2)),
+        kill_repeats=int(wd_cfg.get("action_loop_kill_repeats", 3)),
+        max_idle_turns=int(wd_cfg.get("max_idle_turns", 6)),
+        transient_max_retries=int(wd_cfg.get("transient_max_retries", 3)),
+        permanent_max_retries=int(wd_cfg.get("permanent_max_retries", 0)),
+        backoff_base_seconds=float(wd_cfg.get("transient_backoff_base_seconds", 2.0)),
+    )
+    budget_scaler = BudgetScaler(**config.budget_scaler_kwargs())
+    researcher_role = ResearcherRole(
+        router=resolved_router,
+        watchdog=watchdog,
+        budget_scaler=budget_scaler,
+        store=store,
+        fsm=fsm,
+        job_name=job_name,
+        workspace=ws,
+        config=config,
+    )
+    pipeline = PipelineRunner(
+        registry=resolved_registry,
+        router=resolved_router,
+        store=store,
+        researcher=researcher_role,
+        job_name=job_name,
+        workspace=ws,
+        config=config,
+    )
+
+    def _find_role_task(case_id: str, role: Role) -> Optional[TaskRecord]:
+        try:
+            for candidate in store.list_tasks(case_id=case_id):
+                if candidate.role == role:
+                    return candidate
+        except Exception:
+            return None
+        return None
+
+    def _queue_task(
+        case_id: str,
+        case_dir: Path,
+        role: Role,
+        *,
+        parent_id: Optional[str],
+        priority: int = 0,
+        ev_score: float = 0.0,
+    ) -> Optional[TaskRecord]:
+        try:
+            task_id = f"task-{case_id}-{role.value}"
+            key = f"{role.value}:{case_id}"
+            created = fsm.create_task(
+                task_id=task_id,
+                case_id=case_id,
+                role=role,
+                workspace_path=str(case_dir),
+                parent_id=parent_id,
+                priority=int(priority or 0),
+                ev_score=float(ev_score or 0.0),
+                idempotency_key=key,
+            )
+            if created.status == TaskStatus.PENDING:
+                created = fsm.transition(created.task_id, TaskStatus.QUEUED)
+            return created
+        except Exception:
+            return None
+
+    def _first_finding_dir(case_dir: Path) -> Optional[Path]:
+        findings_dir = case_dir / "findings"
+        try:
+            if findings_dir.is_symlink() or not findings_dir.is_dir():
+                return None
+            dirs = sorted(
+                [p for p in findings_dir.iterdir() if p.is_dir() and not p.is_symlink()],
+                key=lambda p: p.name,
+            )
+        except OSError:
+            return None
+        if not dirs:
+            return None
+        for candidate in dirs:
+            fjson = candidate / "finding.json"
+            if fjson.is_file() and not fjson.is_symlink():
+                return candidate
+        return dirs[0]
+
+    def _read_finding_json(finding_dir: Path) -> dict[str, Any]:
+        path = finding_dir / "finding.json"
+        if path.is_symlink() or not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _case_target_asset(
+        metadata: Mapping[str, Any],
+        finding: Any = None,
+    ) -> str:
+        for candidate in (metadata.get("target_asset"), getattr(finding, "asset", "") if finding else ""):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return ""
+
+    def _resolve_pinned_ref(
+        case_dir: Path,
+        metadata: Mapping[str, Any],
+        target_asset: str = "",
+        finding: Any = None,
+    ) -> str:
+        direct = str(metadata.get("pinned_ref") or "").strip()
+        if direct:
+            return direct
+        candidates = [target_asset]
+        if finding is not None:
+            asset = getattr(finding, "asset", "")
+            if isinstance(asset, str) and asset.strip():
+                candidates.append(asset.strip())
+        pins = metadata.get("pinned_refs")
+        if isinstance(pins, Mapping):
+            for candidate in candidates:
+                if candidate and str(pins.get(candidate) or "").strip():
+                    return str(pins.get(candidate)).strip()
+            lowered = {str(k).strip().lower(): str(v).strip() for k, v in pins.items() if str(v).strip()}
+            for candidate in candidates:
+                if candidate and candidate.lower() in lowered:
+                    return lowered[candidate.lower()]
+        scope_path = case_dir / "scope.json"
+        if scope_path.is_file() and not scope_path.is_symlink():
+            try:
+                scope = json.loads(scope_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                scope = {}
+            if isinstance(scope, Mapping):
+                source_assets = [a for a in (scope.get("source_assets") or ()) if isinstance(a, Mapping)]
+                for asset in source_assets:
+                    url = str(asset.get("url") or asset.get("identifier") or "").strip()
+                    ref = str(asset.get("ref") or "").strip()
+                    if not ref or not url:
+                        continue
+                    if not candidates or any(c and c == url for c in candidates):
+                        return ref
+                if len(source_assets) == 1:
+                    ref = str(source_assets[0].get("ref") or "").strip()
+                    if ref:
+                        return ref
+        return ""
+
+    def _resolve_repo_dir(
+        ws_root: Path,
+        case_dir: Path,
+        metadata: Mapping[str, Any],
+        target_asset: str = "",
+        finding: Any = None,
+    ) -> Optional[Path]:
+        raw_dir = metadata.get("repo_dir")
+        if isinstance(raw_dir, str) and raw_dir.strip():
+            cand = Path(raw_dir.strip()).expanduser()
+            if not cand.is_absolute():
+                cand = case_dir / cand
+            try:
+                if cand.is_dir() and not cand.is_symlink():
+                    return cand.resolve()
+            except OSError:
+                pass
+        from bounty_hunter.platforms.base import normalize_repo_slug
+
+        repo_raw = str(metadata.get("repo") or "").strip()
+        slug = normalize_repo_slug(repo_raw) or repo_raw
+        if not slug:
+            slug = normalize_repo_slug(target_asset)
+        if not slug and finding is not None:
+            slug = normalize_repo_slug(str(getattr(finding, "asset", "") or ""))
+        if not slug:
+            return None
+        try:
+            from bounty_hunter.discovery.ast_sweep import RepoCacheManager
+
+            cand = RepoCacheManager(ws_root / "state" / "repo-cache").repo_dir(slug)
+        except Exception:
+            return None
+        try:
+            if cand.is_dir() and not cand.is_symlink():
+                return cand.resolve()
+        except OSError:
+            pass
+        return None
+
+    def _lead_from_case(case: Any, metadata: Mapping[str, Any]) -> Any:
+        from bounty_hunter.discovery.lead_queue import DiscoveryLead
+
+        def _num(key: str, default: float) -> float:
+            raw = metadata.get(key, default)
+            if isinstance(raw, bool):
+                return default
+            try:
+                return float(raw)
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        def _int(key: str, default: int) -> int:
+            raw = metadata.get(key, default)
+            if isinstance(raw, bool):
+                return default
+            try:
+                return int(raw)
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        lead_id = str(metadata.get("lead_id") or "").strip()
+        if not lead_id:
+            lead_id = case.case_id[5:] if str(case.case_id).startswith("case-") else str(case.case_id)
+        title = str(metadata.get("title") or "").strip() or f"Lead {lead_id}"
+        trigger = str(metadata.get("trigger_summary") or "").strip() or title
+        created_at = utc_now()
+        raw_created = metadata.get("created_at")
+        if isinstance(raw_created, str) and raw_created.strip():
+            try:
+                parsed = datetime.fromisoformat(raw_created.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                created_at = parsed
+            except ValueError:
+                pass
+        evidence = metadata.get("evidence")
+        return DiscoveryLead(
+            lead_id=lead_id,
+            program_key=str(metadata.get("program_key") or case.program_key or ""),
+            lane=str(metadata.get("lane") or "scope_recon"),
+            title=title,
+            trigger_summary=trigger,
+            target_asset=str(metadata.get("target_asset") or ""),
+            asset_type=str(metadata.get("asset_type") or "source"),
+            ev_score=_num("ev_score", 0.0),
+            freshness_score=_num("freshness_score", 0.0),
+            fixability_score=_num("fixability_score", 1.0),
+            priority=_int("priority", 50),
+            evidence=dict(evidence) if isinstance(evidence, Mapping) else {},
+            metadata={},
+            created_at=created_at,
+        )
+
+    async def _run_task(task: TaskRecord) -> TaskStatus:
+        try:
+            case = store.get_case(task.case_id)
+            if case is None:
+                return TaskStatus.FAILED
+            case_dir = Path(case.workspace_path).resolve()
+            case_dir.mkdir(parents=True, exist_ok=True)
+            metadata = dict(case.metadata or {})
+            outbox = NotificationOutbox(store)
+
+            if task.role == Role.SCOUT:
+                run_kwargs: dict[str, Any] = {}
+                program_key = str(metadata.get("program_key") or "").strip()
+                target_asset = str(metadata.get("target_asset") or "").strip()
+                pins: dict[str, str] = {}
+                raw_pins = metadata.get("pinned_refs")
+                if isinstance(raw_pins, Mapping):
+                    pins = {
+                        str(k): str(v)
+                        for k, v in raw_pins.items()
+                        if str(k).strip() and str(v).strip()
+                    }
+                pinned_ref = str(metadata.get("pinned_ref") or "").strip()
+                if pinned_ref and target_asset:
+                    pins.setdefault(target_asset, pinned_ref)
+                if program_key:
+                    run_kwargs["program_key"] = program_key
+                if target_asset:
+                    run_kwargs["target_asset"] = target_asset
+                if pins:
+                    run_kwargs["pinned_refs"] = pins
+                if run_kwargs:
+                    res = await pipeline.scout.run(task.case_id, case_dir, **run_kwargs)
+                else:
+                    res = await pipeline.scout.run(task.case_id, case_dir)
+                if res.selected is not None:
+                    has_lead_metadata = bool(str(metadata.get("lead_id") or "").strip())
+                    next_role = Role.LEAD_ANALYST if has_lead_metadata else Role.PLANNER
+                    queued = _queue_task(
+                        task.case_id,
+                        case_dir,
+                        next_role,
+                        parent_id=task.task_id,
+                        priority=task.priority,
+                        ev_score=task.ev_score,
+                    )
+                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                if res.handoff_path is not None:
+                    return TaskStatus.DONE
+                return TaskStatus.FAILED
+
+            if task.role == Role.LEAD_ANALYST:
+                details = _load_program_details_from_store(store)
+                program_key = str(metadata.get("program_key") or case.program_key or "")
+                detail = details.get(program_key)
+                if detail is None:
+                    return TaskStatus.FAILED
+                lead = _lead_from_case(case, metadata)
+                analysis = await pipeline.lead_analyst.analyze_lead(
+                    lead,
+                    program=detail,
+                    case_id=task.case_id,
+                    task_id=task.task_id,
+                )
+                if not getattr(analysis, "accepted", False):
+                    return TaskStatus.FAILED
+                queued = _queue_task(
+                    task.case_id,
+                    case_dir,
+                    Role.PLANNER,
+                    parent_id=task.task_id,
+                    priority=task.priority,
+                    ev_score=task.ev_score,
+                )
+                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+
+            if task.role == Role.PLANNER:
+                pipeline.planner.cache_dir = ws / "state" / "plans"
+                await pipeline.planner.plan(case_dir, case_id=task.case_id, task_id=task.task_id)
+                scout_task = _find_role_task(task.case_id, Role.SCOUT)
+                if scout_task is None:
+                    return TaskStatus.FAILED
+                queued = _queue_task(
+                    task.case_id,
+                    case_dir,
+                    Role.RESEARCHER,
+                    parent_id=scout_task.task_id,
+                    priority=task.priority,
+                    ev_score=task.ev_score,
+                )
+                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+
+            if task.role == Role.RESEARCHER:
+                proxy_started = False
+                try:
+                    scope_cand = case_dir / "researcher-scope.json"
+                    if not scope_cand.is_file():
+                        scope_cand = case_dir / "scope.json"
+                    if scope_cand.is_file():
+                        ok_proxy, _msg = pm.ensure_proxy(
+                            case_dir, scope_path=scope_cand, state_dir=proxy_state_dir
+                        )
+                        if not ok_proxy:
+                            return TaskStatus.BLOCKED
+                        proxy_started = True
+                    res = await pipeline.researcher.run(task.case_id, case_dir, task_id=task.task_id)
+                    if res.finding_confirmed:
+                        fdir = finding_packet.finding_dir_for(case_dir, "F-001")
+                        if not (fdir / "finding.json").is_file():
+                            finding_packet.synthesize_finding(
+                                case_dir,
+                                "F-001",
+                                case_id=task.case_id,
+                                evidence_refs=list(res.evidence_refs or ()),
+                            )
+                        queued = _queue_task(
+                            task.case_id,
+                            case_dir,
+                            Role.FIXER,
+                            parent_id=task.task_id,
+                            priority=task.priority,
+                            ev_score=task.ev_score,
+                        )
+                        if queued is None:
+                            return TaskStatus.FAILED
+                        return TaskStatus.TRIAGE
+                    if res.status == "blocked":
+                        return TaskStatus.BLOCKED
+                    if res.status == "needs_pivot":
+                        return TaskStatus.NEEDS_PIVOT
+                    return TaskStatus.FAILED
+                finally:
+                    if proxy_started:
+                        pm.stop_proxy(case_dir, state_dir=proxy_state_dir)
+
+            if task.role == Role.FIXER:
+                fdir = _first_finding_dir(case_dir)
+                if fdir is None:
+                    return TaskStatus.FAILED
+                finding = finding_packet.load_finding(case_dir, fdir.name)
+                if finding is None:
+                    return TaskStatus.FAILED
+                target_asset = _case_target_asset(metadata, finding)
+                pinned_ref = _resolve_pinned_ref(case_dir, metadata, target_asset, finding)
+                repo_dir = _resolve_repo_dir(ws, case_dir, metadata, target_asset, finding)
+                if repo_dir is not None and pinned_ref:
+                    await pipeline.fixer.run(
+                        fdir,
+                        repo_dir=repo_dir,
+                        finding_id=fdir.name,
+                        pinned_ref=pinned_ref,
+                        vulnerability_summary=finding.summary or finding.title,
+                        case_id=task.case_id,
+                        task_id=task.task_id,
+                    )
+                queued = _queue_task(
+                    task.case_id,
+                    case_dir,
+                    Role.REPORT_WRITER,
+                    parent_id=task.task_id,
+                    priority=task.priority,
+                    ev_score=task.ev_score,
+                )
+                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+
+            if task.role == Role.REPORT_WRITER:
+                fdir = _first_finding_dir(case_dir)
+                if fdir is None:
+                    return TaskStatus.FAILED
+                finding = finding_packet.load_finding(case_dir, fdir.name)
+                if finding is None:
+                    return TaskStatus.FAILED
+                details = _load_program_details_from_store(store)
+                detail = details.get(case.program_key)
+                if detail is None:
+                    return TaskStatus.FAILED
+                raw_finding = _read_finding_json(fdir)
+                fix_record = None
+                if (fdir / fix_guard.FIX_NAME).exists():
+                    fix_record = fix_guard.verify_fix(fdir)
+                await pipeline.report_writer.run(
+                    case_dir,
+                    fdir,
+                    detail=detail,
+                    finding=finding,
+                    fix_record=fix_record,
+                    cwe=str(raw_finding.get("cwe") or ""),
+                    task_id=task.task_id,
+                )
+                researcher_task = _find_role_task(task.case_id, Role.RESEARCHER)
+                if researcher_task is None:
+                    return TaskStatus.FAILED
+                queued = _queue_task(
+                    task.case_id,
+                    case_dir,
+                    Role.REVIEWER,
+                    parent_id=researcher_task.task_id,
+                    priority=task.priority,
+                    ev_score=task.ev_score,
+                )
+                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+
+            if task.role == Role.REVIEWER:
+                fdir = _first_finding_dir(case_dir)
+                if fdir is None:
+                    return TaskStatus.BLOCKED
+                raw_finding = _read_finding_json(fdir)
+                researcher_family = str(metadata.get("researcher_family") or "").strip()
+                if not researcher_family:
+                    roles_map = getattr(resolved_router, "roles", None)
+                    route = roles_map.get("researcher") if isinstance(roles_map, Mapping) else None
+                    if route is not None:
+                        researcher_family = str(getattr(route, "family", "") or "").strip()
+                        if not researcher_family:
+                            providers_map = getattr(resolved_router, "providers", {})
+                            provider = (
+                                providers_map.get(getattr(route, "provider", ""))
+                                if isinstance(providers_map, Mapping)
+                                else None
+                            )
+                            researcher_family = str(getattr(provider, "family", "") or "").strip()
+                if not researcher_family:
+                    researcher_family = "unknown"
+                poc_command = str(raw_finding.get("poc_command") or metadata.get("poc_command") or "").strip() or None
+                finding = finding_packet.load_finding(case_dir, fdir.name)
+                target_asset = _case_target_asset(metadata, finding)
+                repo_dir = _resolve_repo_dir(ws, case_dir, metadata, target_asset, finding)
+                rev = await pipeline.reviewer.run(
+                    case_dir,
+                    fdir,
+                    case_id=task.case_id,
+                    finding_id=fdir.name,
+                    researcher_family=researcher_family,
+                    poc_command=poc_command,
+                    repo_dir=repo_dir,
+                    task_id=task.task_id,
+                )
+                if rev.verdict == "pass":
+                    outbox.enqueue(
+                        "review_passed",
+                        f"review_passed:{task.case_id}:{fdir.name}",
+                        {"case_id": task.case_id, "finding_id": fdir.name, "verdict": "pass"},
+                    )
+                    queued = _queue_task(
+                        task.case_id,
+                        case_dir,
+                        Role.SECOND_OPINION,
+                        parent_id=task.task_id,
+                        priority=task.priority,
+                        ev_score=task.ev_score,
+                    )
+                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.BLOCKED
+
+            if task.role == Role.SECOND_OPINION:
+                fdir = _first_finding_dir(case_dir)
+                if fdir is None:
+                    return TaskStatus.BLOCKED
+                reviewer_family = ""
+                review_path = fdir / "review.json"
+                if review_path.is_file() and not review_path.is_symlink():
+                    try:
+                        review_data = json.loads(review_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        review_data = {}
+                    if isinstance(review_data, Mapping):
+                        reviewer_family = str(review_data.get("reviewer_family") or "").strip()
+                if not reviewer_family:
+                    return TaskStatus.BLOCKED
+                try:
+                    sec = await pipeline.second_opinion.run(
+                        case_dir,
+                        fdir,
+                        reviewer_family=reviewer_family,
+                        case_id=task.case_id,
+                        task_id=task.task_id,
+                    )
+                except Exception:
+                    return TaskStatus.BLOCKED
+                if not getattr(sec, "concurring_families", None):
+                    return TaskStatus.BLOCKED
+                reviewer_task = _find_role_task(task.case_id, Role.REVIEWER)
+                if reviewer_task is None:
+                    return TaskStatus.BLOCKED
+                queued = _queue_task(
+                    task.case_id,
+                    case_dir,
+                    Role.SUBMITTER,
+                    parent_id=reviewer_task.task_id,
+                    priority=task.priority,
+                    ev_score=task.ev_score,
+                )
+                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+
+            if task.role == Role.SUBMITTER:
+                # Never infer a recipient or choose the first finding for the owner.
+                outbox.enqueue(
+                    "submission_blocker",
+                    f"owner_approval:{task.case_id}:{task.task_id}",
+                    {
+                        "code": "owner_approval",
+                        "case_id": task.case_id,
+                        "message": "Manual review required. Verify the exact finding locally.",
+                    },
+                )
+                return TaskStatus.BLOCKED
+
+            return TaskStatus.FAILED
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return TaskStatus.FAILED
+
+    return _run_task
+
+
+@contextmanager
+def _locked_store(ws: Path, name: str):
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(WorkspaceLock(ws, name))
+        except LockContentionError as exc:
+            print(f"SKIP: {exc}", file=sys.stderr)
+            yield None
+            return
+        with closing(Store(_db_path(ws))) as store:
+            yield store
