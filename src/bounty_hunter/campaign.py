@@ -1031,8 +1031,18 @@ def campaign_status(ws) -> dict[str, Any]:
     platforms_enabled: list[str] = []
     for name, entry in platforms_cfg.items():
         if isinstance(entry, Mapping):
-            if entry.get("enabled", True):
+            enabled = bool(entry.get("enabled", True))
+            if enabled:
                 platforms_enabled.append(str(name))
+            if not enabled:
+                continue
+            free_sources = entry.get("free_sources")
+            if isinstance(free_sources, str):
+                has_free_sources = bool(free_sources.strip())
+            else:
+                has_free_sources = bool(free_sources)
+            if has_free_sources:
+                continue
             for key in ("api_token_env", "pat_env"):
                 env_name = str(entry.get(key) or "").strip()
                 if env_name and not str(combined.get(env_name, "")).strip():

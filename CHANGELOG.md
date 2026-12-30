@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Revamp the README around autonomous bug-bounty research, discovery lanes,
+  the multi-role pipeline, sandbox/scope safety and owner-gated submission.
+- Copy packaged `config/prompts/**` overlays into workspaces during CLI and
+  desktop setup without overwriting existing files, and validate prompt paths
+  against packaged defaults.
+- Recognize workspace `.env` keys during configuration validation and
+  diagnostics, stop reporting optional platform tokens when free sources are
+  configured, and count direct `second_opinion` provider/model assignments
+  alongside candidates while preserving the two-distinct-family requirement.
+  Expose second-opinion candidates and actionable readiness blockers in the
+  desktop app.
 - Offer original CyberSnipe work under MIT or Apache-2.0, preserve earlier
   MIT notices and document [third-party terms](docs/THIRD_PARTY_NOTICES.md).
 - Add a desktop tour, offline example, [contributor guide](CONTRIBUTING.md)

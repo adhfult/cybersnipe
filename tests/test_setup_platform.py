@@ -14,6 +14,13 @@ from standalone.native import workspace_ui
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE_SECTIONS = ("pipeline", "routing", "platforms", "harnesses", "sandboxes")
+PROMPT_FILES = [
+    "config/prompts/families/deepseek.md",
+    "config/prompts/families/llama_cpp.md",
+    "config/prompts/jobs/day0_sniper.md",
+    "config/prompts/jobs/fix_bypass_miner.md",
+    "config/prompts/jobs/scout_hourly.md",
+]
 
 
 def _block_cli(monkeypatch):
@@ -181,7 +188,7 @@ def test_initialize_workspace_falls_back_when_cli_import_is_blocked(tmp_path, mo
         "cron_paused": True,
         "allow_active_testing_default": False,
     }
-    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"]
+    expected = [f"config/{name}.yaml" for name in EXAMPLE_SECTIONS] + [".env.example"] + PROMPT_FILES
     assert payload["created"] == expected
     assert payload["planned"] == expected
     assert payload["skipped"] == []
@@ -195,8 +202,17 @@ def test_initialize_workspace_falls_back_when_cli_import_is_blocked(tmp_path, mo
         assert dest.read_bytes() == src.read_bytes()
         if os.name == "posix":
             assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o600
+    for rel in PROMPT_FILES:
+        dest = ws / rel
+        src = REPO_ROOT / rel
+        assert dest.read_bytes() == src.read_bytes()
+        if os.name == "posix":
+            assert stat.S_IMODE(os.lstat(dest).st_mode) == 0o600
     if os.name == "posix":
         assert stat.S_IMODE(os.lstat(ws / "config").st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(ws / "config" / "prompts").st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(ws / "config" / "prompts" / "families").st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(ws / "config" / "prompts" / "jobs").st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(ws / "prompts").st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(ws / ".env.example").st_mode) == 0o600
 
@@ -213,13 +229,18 @@ def test_initialize_workspace_falls_back_when_cli_import_is_blocked(tmp_path, mo
     marker = "# keep this existing configuration\n"
     original = routing.read_text(encoding="utf-8")
     routing.write_text(marker + original, encoding="utf-8")
+    prompt = ws / "config" / "prompts" / "jobs" / "scout_hourly.md"
+    edited_prompt = prompt.read_text(encoding="utf-8") + "\n<!-- local prompt edit -->\n"
+    prompt.write_text(edited_prompt, encoding="utf-8")
     second = workspace_ui.initialize_workspace(ws)
     assert second["ok"] is True
     assert second["created"] == []
     assert second["planned"] == []
-    assert len(second["skipped"]) == 6
+    assert len(second["skipped"]) == 11
     assert "config/routing.yaml" in second["skipped"]
+    assert "config/prompts/jobs/scout_hourly.md" in second["skipped"]
     assert routing.read_text(encoding="utf-8") == marker + original
+    assert prompt.read_text(encoding="utf-8") == edited_prompt
 
 
 def test_fallback_refuses_symlinks_and_non_regular_destinations(tmp_path, monkeypatch):
@@ -254,6 +275,36 @@ def test_fallback_refuses_symlinks_and_non_regular_destinations(tmp_path, monkey
     refused = workspace_ui.initialize_workspace(link)
     assert refused["ok"] is False
     assert refused["error"]
+
+
+def test_fallback_refuses_symlink_prompt_directories_and_files(tmp_path, monkeypatch):
+    _block_cli(monkeypatch)
+    ws = tmp_path / "workspace"
+    (ws / "config").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ws / "config" / "prompts").symlink_to(outside, target_is_directory=True)
+    payload = workspace_ui.initialize_workspace(ws)
+    assert payload["ok"] is False
+    assert "symlink" in payload["error"]
+    assert list(outside.iterdir()) == []
+    assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / ".env.example").exists()
+    assert not (ws / "prompts").exists()
+
+    (ws / "config" / "prompts").unlink()
+    (ws / "config" / "prompts" / "jobs").mkdir(parents=True)
+    target = tmp_path / "outside.md"
+    target.write_text("untouched", encoding="utf-8")
+    (ws / "config" / "prompts" / "jobs" / "scout_hourly.md").symlink_to(target)
+    payload = workspace_ui.initialize_workspace(ws)
+    assert payload["ok"] is False
+    assert payload["error"]
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / "config" / "prompts" / "families" / "deepseek.md").exists()
+    assert not (ws / ".env.example").exists()
+    assert not (ws / "prompts").exists()
 
 
 def test_fallback_env_names_without_yaml_module(tmp_path, monkeypatch):
@@ -297,6 +348,7 @@ def test_fallback_works_from_copied_packaged_layout(tmp_path, monkeypatch):
         assert (ws / "config" / f"{name}.yaml").is_file()
     assert (ws / ".env.example").is_file()
     assert (ws / "prompts").is_dir()
+    assert not (ws / "config" / "prompts").exists()
 
 
 def test_windows_mode_preference_checks_are_gated_to_posix(tmp_path, monkeypatch):

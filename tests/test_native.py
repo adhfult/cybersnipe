@@ -506,6 +506,93 @@ def test_desktop_initialization_starts_without_providers(tmp_path):
     state = ui.build_provider_editor_state(ws)
     assert not state["providers"]
     assert not _autonomy_view().readiness(state)["ready"]
+    readiness = _autonomy_view().readiness(ui.workspace_status(ws))
+    assert not readiness["ready"]
+    assert any("Add at least one model provider" in line for line in readiness["blockers"])
+    assert any("Assign model roles" in line for line in readiness["blockers"])
+    assert any("second_opinion" in line for line in readiness["blockers"])
+    assert not any("Fix 1 configuration failure(s)" in line for line in readiness["blockers"])
+
+
+def test_desktop_workspace_reaches_readiness_with_two_model_families(tmp_path, monkeypatch):
+    ui = _workspace_ui()
+    autonomy = _autonomy_view()
+    for env_name in (
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "H1_API_TOKEN",
+        "BUGCROWD_API_TOKEN",
+        "INTIGRITI_PAT",
+        "YESWEHACK_PAT",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    ws = tmp_path / "desktop"
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+
+    state = ui.save_provider_settings(
+        ws,
+        {
+            "deepseek": {
+                "type": "openai_compat",
+                "base_url": "https://api.deepseek.com/v1",
+                "family": "deepseek",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "local": False,
+            },
+            "openrouter": {
+                "type": "openai_compat",
+                "base_url": "https://openrouter.ai/api/v1",
+                "family": "openrouter",
+                "api_key_env": "OPENROUTER_API_KEY",
+                "local": False,
+            },
+        },
+        {
+            "scout": {"provider": "deepseek", "model": "deepseek-chat"},
+            "second_opinion": {"provider": "deepseek", "model": "deepseek-reasoner"},
+        },
+        {"DEEPSEEK_API_KEY": "fake-deepseek", "OPENROUTER_API_KEY": "fake-openrouter"},
+    )
+    routing = ui.read_routing(ws)
+    assert routing["roles"]["second_opinion"]["candidates"] == [
+        {"provider": "deepseek", "model": "deepseek-reasoner"},
+    ]
+    # A single model family still fails closed.
+    assert state["failures"] >= 1
+    assert not autonomy.readiness(ui.workspace_status(ws))["ready"]
+
+    # Assign a second family through the same candidates structure the Setup page saves.
+    state = ui.save_provider_settings(
+        ws,
+        {},
+        {
+            "second_opinion": {
+                "provider": "deepseek",
+                "model": "deepseek-reasoner",
+                "candidates": [
+                    {"provider": "deepseek", "model": "deepseek-reasoner"},
+                    {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+                ],
+            }
+        },
+        {},
+    )
+    routing = ui.read_routing(ws)
+    assert routing["roles"]["second_opinion"]["candidates"] == [
+        {"provider": "deepseek", "model": "deepseek-reasoner"},
+        {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+    ]
+    assert state["failures"] == 0, state["diagnostics"]
+    assert state["missing_env"] == []
+    status = ui.workspace_status(ws)
+    assert status["config"]["failures"] == 0, status.get("diagnostics")
+    assert status["missing_env"] == []
+    assert status["ready"] is True
+    readiness = autonomy.readiness(status)
+    assert readiness["ready"] is True
+    assert readiness["blockers"] == []
 
 
 def test_clear_only_untouched_example_and_preserve_private_settings(tmp_path):
@@ -538,7 +625,12 @@ def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
     first = workspace_ui.initialize_workspace(ws)
     assert first["ok"] is True
     for rel in ("config/routing.yaml", "config/pipeline.yaml", "config/platforms.yaml",
-                "config/harnesses.yaml", "config/sandboxes.yaml", ".env.example"):
+                "config/harnesses.yaml", "config/sandboxes.yaml", ".env.example",
+                "config/prompts/families/deepseek.md",
+                "config/prompts/families/llama_cpp.md",
+                "config/prompts/jobs/day0_sniper.md",
+                "config/prompts/jobs/fix_bypass_miner.md",
+                "config/prompts/jobs/scout_hourly.md"):
         assert (ws / rel).is_file(), rel
     assert (ws / "prompts").is_dir()
     assert stat.S_IMODE(os.stat(ws / ".env.example").st_mode) == 0o600
@@ -546,10 +638,15 @@ def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
     routing = ws / "config/routing.yaml"
     original = routing.read_text(encoding="utf-8")
     routing.write_text(marker + original, encoding="utf-8")
+    prompt = ws / "config" / "prompts" / "jobs" / "scout_hourly.md"
+    prompt_original = prompt.read_text(encoding="utf-8")
+    prompt.write_text(prompt_original + "\n<!-- local prompt edit -->\n", encoding="utf-8")
     second = workspace_ui.initialize_workspace(ws)
     assert second["ok"] is True
     assert "config/routing.yaml" in second["skipped"]
+    assert "config/prompts/jobs/scout_hourly.md" in second["skipped"]
     assert routing.read_text(encoding="utf-8").startswith(marker)
+    assert prompt.read_text(encoding="utf-8").endswith("<!-- local prompt edit -->\n")
     link = tmp_path / "linked-workspace"
     link.symlink_to(ws, target_is_directory=True)
     refused = workspace_ui.initialize_workspace(link)
@@ -731,7 +828,10 @@ def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
     after = workspace_ui.read_routing(ws)
     assert after["circuit_breaker"] == before["circuit_breaker"]
     assert after["cost_caps"] == before["cost_caps"]
-    assert after["roles"]["second_opinion"]["candidates"] == before["roles"]["second_opinion"]["candidates"]
+    assert after["roles"]["second_opinion"]["candidates"] == [
+        {"provider": "deepseek", "model": "deepseek-reasoner"},
+        {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+    ]
     assert after["roles"]["second_opinion"]["provider"] == "deepseek"
     assert after["roles"]["second_opinion"]["model"] == "deepseek-reasoner"
     assert after["roles"]["planner"]["provider"] == "deepseek"
@@ -747,10 +847,10 @@ def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
         "routerplus",
         "openai_compat",
     }
-    # Blank provider/model for second_opinion leaves the candidate structure intact.
+    # Blank provider/model for second_opinion leaves the merged candidate structure intact.
     workspace_ui.save_provider_settings(ws, {}, {"second_opinion": {"provider": "", "model": ""}}, {})
     again = workspace_ui.read_routing(ws)
-    assert again["roles"]["second_opinion"]["candidates"] == before["roles"]["second_opinion"]["candidates"]
+    assert again["roles"]["second_opinion"]["candidates"] == after["roles"]["second_opinion"]["candidates"]
     with pytest.raises(ValueError):
         workspace_ui.save_provider_settings(ws, {"bad": {"api_key": "value"}}, {}, {})
     with pytest.raises(ValueError):
@@ -808,6 +908,40 @@ def test_workspace_ui_provider_editor_referenced_flags_and_missing_env(tmp_path,
     # Missing keys only matter for providers actually referenced by roles.
     assert "DEEPSEEK_API_KEY" in state["missing_env"]
     assert "UNUSED_CLOUD_API_KEY" not in state["missing_env"]
+    # Platform tokens are optional while free sources cover the platform.
+    for env_name in ("H1_API_TOKEN", "BUGCROWD_API_TOKEN", "INTIGRITI_PAT", "YESWEHACK_PAT"):
+        assert env_name not in state["missing_env"]
+
+
+def test_workspace_ui_platform_missing_env_respects_free_sources_and_enabled(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    for env_name in ("H1_API_TOKEN", "BUGCROWD_API_TOKEN", "INTIGRITI_PAT", "YESWEHACK_PAT"):
+        monkeypatch.delenv(env_name, raising=False)
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    for env_name in (
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+    ):
+        workspace_ui.set_env_value(ws, env_name, "fake-value")
+    # All shipped platforms are enabled and have free_sources: tokens are optional.
+    state = workspace_ui.build_provider_editor_state(ws)
+    assert state["missing_env"] == []
+
+    platforms = workspace_ui.read_platforms(ws)
+    platforms["platforms"]["hackerone"]["free_sources"] = []
+    platforms["platforms"]["bugcrowd"]["enabled"] = False
+    platforms["platforms"]["bugcrowd"]["free_sources"] = []
+    workspace_ui.write_platforms(ws, {"platforms": platforms["platforms"]})
+    state = workspace_ui.build_provider_editor_state(ws)
+    assert "H1_API_TOKEN" in state["missing_env"]
+    assert "BUGCROWD_API_TOKEN" not in state["missing_env"]
+
+    workspace_ui.set_env_value(ws, "H1_API_TOKEN", "fake-h1")
+    state = workspace_ui.build_provider_editor_state(ws)
+    assert state["missing_env"] == []
 
 
 def test_workspace_ui_fallback_status_ignores_unreferenced_missing_key_providers(tmp_path, monkeypatch):

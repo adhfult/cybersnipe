@@ -46,12 +46,14 @@ or, after an editable `pip install -e .`,
 
 `setup` copies safe config examples into the workspace `config/`
 (`pipeline.yaml`, `routing.yaml`, `platforms.yaml`, `harnesses.yaml`,
-`sandboxes.yaml`), creates `.env.example` with variable names only and
-`prompts/`. It never creates `.env`, never overwrites existing files, supports
-`--dry-run` and `--json`, writes no secrets, leaves dispatch and active testing
-off, and does not create `state/`. The workspace `.env` is loaded by the GUI
-and direct CLI (existing environment variables take precedence), and systemd
-units also load it via `EnvironmentFile`; never commit real values.
+`sandboxes.yaml`), copies the packaged prompt overlays into
+`config/prompts/` (`jobs/*.md`, `families/*.md`), creates `.env.example` with
+variable names only and `prompts/`. It never creates `.env`, never overwrites
+existing files, supports `--dry-run` and `--json`, writes no secrets, leaves
+dispatch and active testing off, and does not create `state/`. The workspace
+`.env` is loaded by the GUI and direct CLI (existing environment variables take
+precedence), and systemd units also load it via `EnvironmentFile`; never commit
+real values.
 
 Where settings live in the workspace:
 
@@ -86,8 +88,10 @@ Where settings live in the workspace:
   CLI load the workspace `.env` (existing environment variables take
   precedence), and systemd units in `ops/systemd/` load
   `~/bounty-workspace/.env` via `EnvironmentFile`; never commit real values.
-- `prompts/` or `config/prompts/`: optional local prompt overlays; `prompt show`
-  previews composed prompts.
+- `prompts/` or `config/prompts/`: prompt overlays. `setup` seeds
+  `config/prompts/` from the packaged overlays and keeps any existing files;
+  add or edit local overlays there or in `prompts/`; `prompt show` previews
+  composed prompts.
 
 The desktop **Maintenance page** button starts only the local loopback
 maintenance dashboard on `127.0.0.1` with username `maintenance`; it is not
