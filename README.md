@@ -37,8 +37,12 @@ workflow. Pass CLI arguments to the same launcher for the full `bounty-hunter`
 CLI, including `campaign` and `campaign-status`: discovery, intel and platform
 adapters, the role/LLM pipeline, browser automation, sandboxes, model and
 harness configuration, and approval-gated submission paths. Live sync, intel
-and model calls need network access and your own credentials, browser binaries,
-sandboxes and external tools; public submission is never autonomous.
+and model calls need network access and your own credentials; full Chromium/Edge,
+OS sandboxes and external tools remain operator-supplied. Linux x64 and macOS
+Intel/Apple Silicon desktop builds bundle the Lightpanda 1.0.11 browser
+runtime, while Windows x64 and ARM64 desktop builds bundle Chromium Headless
+Shell 159.0.8154.112 (Chrome for Testing; Windows ARM64 uses the x64 build via
+Windows emulation). Public submission is never autonomous.
 
 **Beta setup at a glance:** The GUI workflow is download, open, create or
 select a workspace, configure providers/keys/roles/rules in **Setup** (**Add
@@ -73,8 +77,12 @@ requires explicit opt-in (`campaign --enable` or GUI confirmation), live
 dispatch and active testing require explicit review and fresh scope/grants, and
 public submission is never autonomous. The GUI **Maintenance page** button
 (formerly **Browser view**) starts only the local loopback maintenance
-dashboard; browser automation is a separate Lightpanda `browser_job` feature
-configured by the `browser_lp` sandbox profile. The GUI **Setup** page and
+dashboard; browser automation is a separate Lightpanda 1.0.11 / Chromium
+Headless Shell `browser_job` feature configured by the `browser_lp` sandbox
+profile (Lightpanda 1.0.11 is bundled on Linux x64 and macOS desktop builds;
+Chromium Headless Shell 159.0.8154.112 is bundled on Windows x64 and ARM64
+desktop builds, using the x64 build via Windows emulation on ARM64; full
+Chromium/Edge remains operator-supplied). The GUI **Setup** page and
 **Setup guide** point to these files. See the
 [desktop beta guide](docs/STANDALONE.md#desktop-beta) and the
 [setup guide](docs/SETUP.md).
@@ -132,7 +140,7 @@ isolation options include Bubblewrap and a scope proxy on a Unix socket.
   - Layer 1 rolling action-loop detector (`warn@2`, `kill@3`), Layer 2 mechanical stagnation monitor (`max_idle_turns=6`), Layer 3 typed error matrix (0 retries on permanent policy/env denials), plus concise context-pruned pivoting via `checklist.json` -> `ledger.md`.
 - **Browser Plane (`src/bounty_hunter/browser/`):**
   - Pure-stdlib RFC 6455 async CDP client over `AF_UNIX` and `127.0.0.1` TCP.
-  - `LightpandaEngine` (`1.0.3` `--unix-socket` primary), `LightHttpEngine` (zero-JS fast path), and on-demand RAM-capped `ChromiumEngine` (`Semaphore(1)`, `MemoryMax=650M`, immediate kill on exit).
+  - `LightpandaEngine` (`1.0.11` `--unix-socket` primary; bundled in Linux x64 and macOS desktop builds, external on Windows), `LightHttpEngine` (zero-JS fast path), and on-demand RAM-capped `ChromiumEngine` (`Semaphore(1)`, `MemoryMax=650M`, immediate kill on exit; also used as the fallback when Lightpanda is unavailable, with Windows x64 and ARM64 desktop builds bundling Chromium Headless Shell 159.0.8154.112 while full Chromium/Edge remains operator-supplied). Lightpanda is AGPL-3.0; see [docs/licenses/Lightpanda.md](docs/licenses/Lightpanda.md). Chromium Headless Shell is BSD-3-Clause with third-party notices; see [docs/licenses/ChromiumHeadlessShell.md](docs/licenses/ChromiumHeadlessShell.md).
   - Dual-layer scope enforcement: host `scope_proxy` (`0600` AF_UNIX) + CDP `Fetch.requestPaused` header/method/prefix/tracker enforcement + `inspect_and_draft` default.
 - **Layered Per-Job & Per-Model Prompt Overlays (`src/bounty_hunter/core/prompts.py`, `config/prompts/`):**
   - Automatically composes prompts in cache-friendly order: base fail-closed role contract → model-family prompt (`config/prompts/families/<family>.md`, e.g. `deepseek.md`, `llama_cpp.md`) → exact model prompt → per-cron/per-job playbook (`config/prompts/jobs/<job>.md` via `--job` or `BOUNTY_JOB_NAME`) → `$BOUNTY_WORKSPACE/prompts/` local overrides. Preview anytime with `bounty-hunter prompt show`.
@@ -238,3 +246,8 @@ A mismatch blocks the CLI and requires review in Safeguards. See the
 | `PIPELINE.md` | Normative multi-platform pipeline safety & evidence contract |
 | `docs/ARCHITECTURE.md` | Detailed v3 component map, security invariants, and commissioning checklist |
 | `docs/SETUP.md` | Step-by-step Hermes & WSL2/Windows installer walkthrough |
+
+## Third-Party Licenses
+
+- **Lightpanda 1.0.11** (bundled in Linux x64 and macOS Intel/Apple Silicon desktop builds): GNU Affero General Public License v3.0. The full license text is included at [docs/licenses/Lightpanda.md](docs/licenses/Lightpanda.md) and packaged as `notices/Lightpanda.txt` (shown in the desktop **Licenses** page). Corresponding source: <https://github.com/lightpanda-io/browser/tree/1.0.11>.
+- **Chromium Headless Shell 159.0.8154.112** (bundled in Windows x64 and ARM64 desktop builds from Chrome for Testing; Windows ARM64 uses the x64 build via Windows emulation): BSD-3-Clause license with third-party notices. Short attribution is in [docs/licenses/ChromiumHeadlessShell.md](docs/licenses/ChromiumHeadlessShell.md); the full license and third-party notices from the pinned archive are packaged as `notices/ChromiumHeadlessShell.txt` (shown in the desktop **Licenses** page). Source: <https://github.com/GoogleChromeLabs/chrome-for-testing> and <https://googlechromelabs.github.io/chrome-for-testing/>. Full Chromium/Edge is not bundled.

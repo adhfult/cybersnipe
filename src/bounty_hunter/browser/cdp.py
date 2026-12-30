@@ -204,7 +204,7 @@ class CDPClient:
                 asyncio.open_unix_connection(str(socket_path)),
                 timeout=timeout,
             )
-        except OSError as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             raise CDPConnectionError(f"failed to connect CDP unix socket {socket_path}: {exc}") from exc
         return await cls._handshake(reader, writer, host_header="localhost", path=path, timeout=timeout)
 
@@ -224,7 +224,7 @@ class CDPClient:
                 asyncio.open_connection(host, int(port)),
                 timeout=timeout,
             )
-        except OSError as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             raise CDPConnectionError(f"failed to connect CDP TCP {host}:{port}: {exc}") from exc
         return await cls._handshake(
             reader,
@@ -233,6 +233,14 @@ class CDPClient:
             path=path,
             timeout=timeout,
         )
+
+    @staticmethod
+    async def _close_writer(writer: asyncio.StreamWriter) -> None:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
 
     @classmethod
     async def _handshake(
@@ -267,12 +275,14 @@ class CDPClient:
             expected = _ws_accept_digest(key)
             if headers.get("sec-websocket-accept") != expected:
                 raise CDPConnectionError("Sec-WebSocket-Accept digest mismatch")
-        except Exception:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+        except CDPConnectionError:
+            await cls._close_writer(writer)
+            raise
+        except (OSError, asyncio.TimeoutError) as exc:
+            await cls._close_writer(writer)
+            raise CDPConnectionError(f"CDP WebSocket handshake failed: {exc}") from exc
+        except BaseException:
+            await cls._close_writer(writer)
             raise
 
         client = cls(reader, writer, initial_buffer=leftover)

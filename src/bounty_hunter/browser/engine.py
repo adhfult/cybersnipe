@@ -1,4 +1,4 @@
-"""Pluggable browser engines: Lightpanda 1.0.3 (default), LightHttp, and RAM-capped Chromium."""
+"""Pluggable browser engines: Lightpanda 1.0.11 (default), LightHttp, and RAM-capped Chromium."""
 
 from __future__ import annotations
 
@@ -54,6 +54,7 @@ CHROMIUM_MINIMAL_FLAGS: tuple[str, ...] = (
     "--mute-audio",
     "--no-first-run",
     "--no-default-browser-check",
+    "--password-store=basic",
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -239,22 +240,89 @@ def extract_html_text(html: str) -> tuple[str, str]:
     return title, text
 
 
+def _is_executable_file(path: Path) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        if os.name == "nt":
+            return True
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _lightpanda_binary_name() -> str:
+    return "lightpanda.exe" if os.name == "nt" else "lightpanda"
+
+
 def find_lightpanda_binary(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).is_file():
-        return str(explicit)
-    local_bin = Path.home() / ".local" / "bin" / "lightpanda"
-    if local_bin.is_file():
+    """Locate the Lightpanda binary: explicit, bundled runtime, ``~/.local/bin``, then PATH."""
+    if explicit:
+        explicit_path = Path(explicit)
+        if _is_executable_file(explicit_path):
+            return str(explicit)
+
+    bundled_dir = os.environ.get("CYBERSNIPE_BUNDLED_BIN")
+    if bundled_dir:
+        bundled_bin = Path(bundled_dir) / _lightpanda_binary_name()
+        if _is_executable_file(bundled_bin):
+            return str(bundled_bin)
+
+    local_bin = Path.home() / ".local" / "bin" / _lightpanda_binary_name()
+    if _is_executable_file(local_bin):
         return str(local_bin)
+
     return shutil.which("lightpanda")
 
 
 def find_chromium_binary(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).is_file():
-        return str(explicit)
-    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+    """Locate Chromium/Headless Shell: explicit, bundled env, bundled bin, PATH, then Windows installs."""
+    if explicit:
+        explicit_path = Path(explicit)
+        if _is_executable_file(explicit_path):
+            return str(explicit)
+
+    bundled_chromium = os.environ.get("CYBERSNIPE_BUNDLED_CHROMIUM")
+    if bundled_chromium:
+        bundled_chromium_path = Path(bundled_chromium)
+        if _is_executable_file(bundled_chromium_path):
+            return str(bundled_chromium)
+
+    bundled_dir = os.environ.get("CYBERSNIPE_BUNDLED_BIN")
+    if bundled_dir:
+        bundled_name = "chrome-headless-shell.exe" if os.name == "nt" else "chrome-headless-shell"
+        bundled_bin = Path(bundled_dir) / bundled_name
+        if _is_executable_file(bundled_bin):
+            return str(bundled_bin)
+
+    for name in (
+        "chrome-headless-shell",
+        "chrome-headless-shell.exe",
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "msedge",
+    ):
         found = shutil.which(name)
         if found:
             return found
+
+    if os.name == "nt":
+        roots: list[Path] = []
+        for env_name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+            root = os.environ.get(env_name)
+            if root:
+                roots.append(Path(root))
+        for root in roots:
+            for rel in (
+                ("Microsoft", "Edge", "Application", "msedge.exe"),
+                ("Google", "Chrome", "Application", "chrome.exe"),
+            ):
+                candidate = root.joinpath(*rel)
+                if _is_executable_file(candidate):
+                    return str(candidate)
     return None
 
 
@@ -616,6 +684,8 @@ class _CDPBrowserBase(BrowserEngine):
 class LightpandaEngine(_CDPBrowserBase):
     """Default lightweight JS browser engine backed by ``lightpanda serve --unix-socket``."""
 
+    DEFAULT_STARTUP_TIMEOUT = 5.0
+
     def __init__(
         self,
         *,
@@ -629,6 +699,7 @@ class LightpandaEngine(_CDPBrowserBase):
         allow_loopback_http: bool = False,
         allowed_loopback_ports: Sequence[int] = (),
         ca_cert: Optional[Path | str] = None,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT,
     ) -> None:
         self.case_name = case_name
         self.state_dir = Path(state_dir) if state_dir is not None else None
@@ -640,6 +711,7 @@ class LightpandaEngine(_CDPBrowserBase):
         self.allow_loopback_http = bool(allow_loopback_http)
         self.allowed_loopback_ports = tuple(int(p) for p in allowed_loopback_ports)
         self.ca_cert = Path(ca_cert) if ca_cert is not None else None
+        self.startup_timeout = max(0.0, float(startup_timeout))
         self.cdp_socket: Optional[Path] = None
         self._temp_state: Optional[tempfile.TemporaryDirectory[str]] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -652,7 +724,10 @@ class LightpandaEngine(_CDPBrowserBase):
     def build_launch_argv(self, cdp_sock: Path) -> list[str]:
         binary = find_lightpanda_binary(self._explicit_bin)
         if not binary:
-            raise EngineUnavailableError("lightpanda binary not found (~/.local/bin/lightpanda or PATH)")
+            raise EngineUnavailableError(
+                "lightpanda binary not found (bundled runtime via CYBERSNIPE_BUNDLED_BIN, "
+                "~/.local/bin/lightpanda, or PATH)"
+            )
         argv = [
             binary,
             "serve",
@@ -677,59 +752,104 @@ class LightpandaEngine(_CDPBrowserBase):
             argv.extend(["--block-cidrs", "-127.0.0.1/32"])
         return argv
 
+    def _stderr_tail(self, limit: int = 400) -> str:
+        proc = self._proc
+        stderr = getattr(proc, "stderr", None) if proc is not None else None
+        if stderr is None:
+            return ""
+        try:
+            data = stderr.read()
+        except (OSError, ValueError):
+            return ""
+        if isinstance(data, bytes):
+            return data.decode("utf-8", "replace")[-limit:]
+        return str(data)[-limit:]
+
     async def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None and self._client is not None:
             return
+        if self._proc is not None or self._client is not None or self._temp_state is not None:
+            await self.stop()
         if not self.proxy_url and not self.allow_loopback_http:
             raise EngineUnavailableError(
                 "LightpandaEngine requires a validated loopback proxy_url (Layer 1 scope_proxy)"
             )
-        if self.state_dir is None:
-            self._temp_state = tempfile.TemporaryDirectory(prefix="lp-cdp-")
-            state = Path(self._temp_state.name)
-        else:
-            state = self.state_dir
-        cdp_sock = proxy_manager.cdp_socket_for(self.case_name, state)
-        if len(str(cdp_sock).encode("utf-8")) > proxy_manager.MAX_UNIX_SOCKET_PATH:
-            raise EngineError(f"CDP socket path exceeds {proxy_manager.MAX_UNIX_SOCKET_PATH} bytes: {cdp_sock}")
-        cdp_sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.chmod(cdp_sock.parent, 0o700)
-        except OSError:
-            if os.name == "posix":
-                raise
-        proxy_manager._clear_socket_dir(cdp_sock)
-        if cdp_sock.exists():
-            cdp_sock.unlink()
-        self.cdp_socket = cdp_sock
+            if self.state_dir is None:
+                self._temp_state = tempfile.TemporaryDirectory(prefix="lp-cdp-")
+                state = Path(self._temp_state.name)
+            else:
+                state = self.state_dir
+            cdp_sock = proxy_manager.cdp_socket_for(self.case_name, state)
+            if len(str(cdp_sock).encode("utf-8")) > proxy_manager.MAX_UNIX_SOCKET_PATH:
+                raise EngineError(f"CDP socket path exceeds {proxy_manager.MAX_UNIX_SOCKET_PATH} bytes: {cdp_sock}")
+            cdp_sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(cdp_sock.parent, 0o700)
+            except OSError:
+                if os.name == "posix":
+                    raise
+            proxy_manager._clear_socket_dir(cdp_sock)
+            if cdp_sock.exists():
+                cdp_sock.unlink()
+            self.cdp_socket = cdp_sock
 
-        argv = self.build_launch_argv(cdp_sock)
-        env = os.environ.copy()
-        env["LIGHTPANDA_DISABLE_TELEMETRY"] = "true"
-        popen_kwargs: dict[str, Any] = {}
-        if os.name == "posix":
-            popen_kwargs["start_new_session"] = True
-        self._proc = subprocess.Popen(
-            argv,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            **popen_kwargs,
-        )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if proxy_manager._is_socket(cdp_sock):
-                break
+            argv = self.build_launch_argv(cdp_sock)
+            env = os.environ.copy()
+            env["LIGHTPANDA_DISABLE_TELEMETRY"] = "true"
+            popen_kwargs: dict[str, Any] = {}
+            if os.name == "posix":
+                popen_kwargs["start_new_session"] = True
+            self._proc = subprocess.Popen(
+                argv,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **popen_kwargs,
+            )
+            deadline = time.monotonic() + self.startup_timeout
+            last_connect_error: Optional[BaseException] = None
+            backoff = 0.03
+            while True:
+                if self._proc.poll() is not None:
+                    err = self._stderr_tail()
+                    raise EngineUnavailableError(f"lightpanda exited early: {err}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if proxy_manager._is_socket(cdp_sock):
+                    try:
+                        client = await CDPClient.connect_unix(
+                            cdp_sock,
+                            timeout=max(0.001, min(remaining, self.startup_timeout)),
+                        )
+                    except (CDPConnectionError, OSError, asyncio.TimeoutError) as exc:
+                        last_connect_error = exc
+                        if self._proc.poll() is not None:
+                            err = self._stderr_tail()
+                            raise EngineUnavailableError(f"lightpanda exited early: {err}") from exc
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        await asyncio.sleep(min(backoff, remaining))
+                        backoff = min(backoff * 1.5, 0.1)
+                        continue
+                    self._client = client
+                    return
+                await asyncio.sleep(min(0.03, max(0.0, deadline - time.monotonic())))
             if self._proc.poll() is not None:
-                err = self._proc.stderr.read().decode("utf-8", "replace")[-400:] if self._proc.stderr else ""
-                await self.stop()
+                err = self._stderr_tail()
                 raise EngineUnavailableError(f"lightpanda exited early: {err}")
-            await asyncio.sleep(0.03)
-        if not proxy_manager._is_socket(cdp_sock):
-            await self.stop()
+            if last_connect_error is not None:
+                raise EngineUnavailableError(
+                    f"lightpanda CDP connection failed at {cdp_sock} within "
+                    f"{self.startup_timeout:.1f}s: {last_connect_error}"
+                ) from last_connect_error
             raise EngineUnavailableError(f"lightpanda did not bind CDP socket at {cdp_sock}")
-        self._client = await CDPClient.connect_unix(cdp_sock, timeout=5.0)
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
         if self._client is not None:
@@ -825,12 +945,14 @@ class ChromiumEngine(_CDPBrowserBase):
     """RAM-hardened on-demand Chromium fallback ONLY for visual or HTML5 parser parity."""
 
     semaphore = CHROMIUM_SEMAPHORE
+    CDP_CONNECT_TIMEOUT = 5.0
 
     def __init__(
         self,
         *,
         require_visual: bool = False,
         require_chromium_parser: bool = False,
+        fallback: bool = False,
         chromium_bin: Optional[str] = None,
         proxy_url: Optional[str] = None,
         use_systemd_scope: bool = True,
@@ -838,12 +960,14 @@ class ChromiumEngine(_CDPBrowserBase):
         allow_loopback_http: bool = False,
         allowed_loopback_ports: Sequence[int] = (),
     ) -> None:
-        if not (require_visual or require_chromium_parser):
+        if not (require_visual or require_chromium_parser or fallback):
             raise ValueError(
-                "ChromiumEngine is an on-demand fallback ONLY for require_visual=True or require_chromium_parser=True"
+                "ChromiumEngine is an on-demand fallback ONLY for require_visual=True, "
+                "require_chromium_parser=True, or fallback=True"
             )
         self.require_visual = bool(require_visual)
         self.require_chromium_parser = bool(require_chromium_parser)
+        self.fallback = bool(fallback)
         self._explicit_bin = chromium_bin
         self.proxy_url = validate_loopback_proxy_url(proxy_url)
         self.use_systemd_scope = bool(use_systemd_scope)
@@ -861,7 +985,10 @@ class ChromiumEngine(_CDPBrowserBase):
     def build_launch_argv(self, profile_dir: Path) -> list[str]:
         binary = find_chromium_binary(self._explicit_bin)
         if not binary:
-            raise EngineUnavailableError("chromium / google-chrome binary not found")
+            raise EngineUnavailableError(
+                "chromium / headless-shell binary not found (bundled Chromium Headless Shell via "
+                "CYBERSNIPE_BUNDLED_CHROMIUM, PATH, or Chrome/Edge)"
+            )
         argv = [
             binary,
             *CHROMIUM_MINIMAL_FLAGS,
@@ -928,10 +1055,48 @@ class ChromiumEngine(_CDPBrowserBase):
             kwargs["preexec_fn"] = preexec
         elif os.name == "posix":
             kwargs["start_new_session"] = True
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if creationflags:
+                kwargs["creationflags"] = creationflags
         self._proc = subprocess.Popen(launch_argv, **kwargs)
 
         ws_url = await self._wait_for_devtools_ws(profile, timeout=8.0)
-        self._client = await CDPClient.connect(ws_url, timeout=5.0)
+        connect_timeout = max(0.0, float(self.CDP_CONNECT_TIMEOUT))
+        deadline = time.monotonic() + connect_timeout
+        last_connect_error: Optional[BaseException] = None
+        backoff = 0.05
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                self._client = await CDPClient.connect(
+                    ws_url, timeout=max(0.001, min(remaining, connect_timeout))
+                )
+                return
+            except (CDPConnectionError, OSError, asyncio.TimeoutError) as exc:
+                last_connect_error = exc
+                if self._proc is not None and self._proc.poll() is not None:
+                    err = (
+                        self._proc.stderr.read().decode("utf-8", "replace")[-400:]
+                        if self._proc.stderr
+                        else ""
+                    )
+                    await self.stop()
+                    raise EngineUnavailableError(f"chromium exited early: {err}") from exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(backoff, remaining))
+                backoff = min(backoff * 1.5, 0.2)
+        await self.stop()
+        if last_connect_error is not None:
+            raise EngineUnavailableError(
+                f"chromium CDP connection failed at {ws_url} within "
+                f"{connect_timeout:.1f}s: {last_connect_error}"
+            ) from last_connect_error
+        raise EngineUnavailableError(f"chromium did not accept CDP connection at {ws_url}")
 
     async def _wait_for_devtools_ws(self, profile: Path, *, timeout: float) -> str:
         port_file = profile / "DevToolsActivePort"
@@ -1063,6 +1228,13 @@ def select_engine(
         )
     if zero_js:
         return LightHttpEngine(proxy_socket=proxy_socket, proxy_url=validated_proxy)
+    if find_lightpanda_binary() is None and find_chromium_binary() is not None:
+        return ChromiumEngine(
+            fallback=True,
+            proxy_url=validated_proxy,
+            allow_loopback_http=allow_loopback_http,
+            allowed_loopback_ports=allowed_loopback_ports,
+        )
     return LightpandaEngine(
         case_name=case_name,
         state_dir=state_dir,

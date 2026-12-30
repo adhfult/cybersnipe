@@ -6,9 +6,13 @@ The desktop beta is a distributable, full-feature beta. By default it opens a
 real workspace (default `~/bounty-workspace`; the selected workspace is saved
 in `~/.cybersnipe/workspace.json`) with onboarding to create or select one. It
 bundles Python, SQLite, Tk, fonts, PyYAML and the full CyberSnipe application
-code. A tester needs no terminal, Python installation, administrator access,
-Hermes profile, API key or local server/AI model to use the local dashboard and
-sample workflow.
+code. Linux x64 and macOS Intel/Apple Silicon desktop builds also bundle the
+pinned Lightpanda 1.0.11 browser runtime, while Windows x64 and ARM64 desktop
+builds bundle Chromium Headless Shell 159.0.8154.112 (Chrome for Testing;
+Windows ARM64 uses the x64 build via Windows emulation). Full Chromium/Edge
+remains external. A tester needs
+no terminal, Python installation, administrator access, Hermes profile, API key
+or local server/AI model to use the local dashboard and sample workflow.
 
 ### Desktop controls
 
@@ -280,7 +284,10 @@ SHA256SUMS
 | Linux x86-64, glibc and X11 or XWayland | `CyberSnipe-Beta-Linux-x64.tar.gz` | Extract with the archive manager and open CyberSnipe |
 
 Use a private computer with enough free temporary space for the runtime
-(allow 200 MB). Keep the original download separate from personal data.
+(allow extra space beyond the download for the extracted Python runtime, the
+bundled Lightpanda binary on Linux and macOS, or Chromium Headless Shell on
+Windows). Keep the original download
+separate from personal data.
 Verify the downloads against `SHA256SUMS` with
 `(cd dist/desktop-full && sha256sum -c SHA256SUMS)` or use the checksum from
 the sender. These beta builds have no trusted publisher signature or Apple
@@ -335,13 +342,28 @@ the sample workflow remain available by default.
   readiness.
 - Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
   unpinned source assets fail closed.
-- Browser binaries (`Lightpanda` or `Chromium`) and external tools such as
-  `semgrep`, `ast-grep`, `nuclei`, `ffuf`, `gitleaks`, `katana`, `httpx`,
-  `slither`, `foundry` and `ripgrep`.
+- Browser automation on Linux x64 and macOS Intel/Apple Silicon desktop builds
+  has Lightpanda 1.0.11 bundled in the extracted runtime at `bin/lightpanda`.
+  Windows x64 and ARM64 desktop builds bundle Chromium Headless Shell
+  159.0.8154.112 (Chrome for Testing; Windows ARM64 uses the x64 build via
+  Windows emulation) at
+  `browser/chrome-headless-shell/chrome-headless-shell.exe`. Full Chromium/Edge
+  and other external browsers remain operator-supplied.
+- External tools such as `semgrep`, `ast-grep`, `nuclei`, `ffuf`, `gitleaks`,
+  `katana`, `httpx`, `slither`, `foundry` and `ripgrep`.
 - OS sandbox facilities (`bwrap` or containers) for isolated execution.
 
-The beta bundles Python, SQLite, Tk, fonts, PyYAML and application code, but
-not these external tools, credentials, browser binaries or live targets.
+The beta bundles Python, SQLite, Tk, fonts, PyYAML and application code, plus
+the pinned Lightpanda 1.0.11 browser binary on Linux x64 and macOS Intel/Apple
+Silicon desktop builds (AGPL-3.0; source
+<https://github.com/lightpanda-io/browser/tree/1.0.11>, license text in
+[Lightpanda.md](licenses/Lightpanda.md)) and Chromium Headless Shell
+159.0.8154.112 on Windows x64 and ARM64 desktop builds (Chrome for Testing;
+BSD-3-Clause with third-party notices; short attribution in
+[ChromiumHeadlessShell.md](licenses/ChromiumHeadlessShell.md), full notices
+packaged as `notices/ChromiumHeadlessShell.txt`; Windows ARM64 uses the x64
+build via Windows emulation). It does not bundle full Chromium/Edge, the other
+external tools, credentials or live targets.
 
 **Windows CLI console note:** The Windows launcher is a GUI-subsystem binary
 using `pythonw.exe` with `-H=windowsgui`. For CLI commands and `--self-test` it
@@ -396,11 +418,21 @@ download and extracted app. Keep or delete saved exports separately.
 Browser automation is a separate CLI and worker feature. The Lightpanda engine
 is configured by the `browser_lp` profile in `config/sandboxes.yaml`
 (`browser_engine: lightpanda`) and exposed as the `browser_job` tool in
-`config/harnesses.yaml`. The Lightpanda binary is expected at
-`~/.local/bin/lightpanda` or on `PATH`; Chromium is an on-demand fallback only
-for visual or parser needs. Binaries are external and not bundled. Browser
-jobs are dual-layer scope-enforced and fail closed; active testing still
-requires fresh scope and a grant.
+`config/harnesses.yaml`. On Linux x64 and macOS desktop builds, the pinned
+Lightpanda 1.0.11 binary is bundled at `bin/lightpanda` in the extracted
+runtime. The launcher sets `CYBERSNIPE_BUNDLED_BIN` to the extracted runtime's
+`bin` directory and prepends that directory to `PATH`. Binary lookup order is
+an explicit path, `CYBERSNIPE_BUNDLED_BIN/lightpanda`,
+`~/.local/bin/lightpanda`, then `PATH`. Windows x64 and ARM64 desktop builds
+bundle Chromium Headless Shell 159.0.8154.112 (Chrome for Testing; Windows
+ARM64 uses the x64 build via Windows emulation) at
+`browser/chrome-headless-shell/chrome-headless-shell.exe` in the extracted
+runtime, and the launcher sets `CYBERSNIPE_BUNDLED_CHROMIUM` to that path.
+When Lightpanda is unavailable (including all Windows builds), `browser_job`
+falls back to Chromium, which on Windows is the bundled Chromium Headless Shell.
+Full Chromium/Edge remains an on-demand fallback only for visual or parser needs
+and is external/operator-supplied. Browser jobs are dual-layer scope-enforced
+and fail closed; active testing still requires fresh scope and a grant.
 
 ### Rebuild the five downloads
 
@@ -418,15 +450,23 @@ python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/des
 (cd dist/desktop-full && sha256sum -c SHA256SUMS)
 ```
 
-Choose a cache outside the checkout for shared builds. Omit `--fetch` for
-offline rebuilds from populated archives. A digest mismatch fails the build.
+Choose a cache outside the checkout for shared builds. `--fetch` also fetches
+the pinned Lightpanda binaries and license for Linux/macOS targets and the
+pinned Chromium Headless Shell archive for Windows targets listed in
+`standalone/native/runtimes.json`; offline rebuilds from populated cache files
+need those files too. Windows builds have no Lightpanda asset because there is
+no official Windows release; both Windows x64 and ARM64 targets use the pinned
+win64 Chromium Headless Shell archive (ARM64 via Windows emulation). A digest
+mismatch fails the build.
 Use a fresh output folder and optionally select targets with `--target`
 (`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
 sources from the release manifest. The output directory must contain the five
 `CyberSnipe-Beta-*` artifacts and `SHA256SUMS`.
 The launcher checks the embedded payload digest before extracting it to a
 fresh temporary directory and starting the isolated interpreter.
-Bundled licenses are available through **Licenses**.
+Bundled licenses, including the Lightpanda AGPL-3.0 notice on Linux and macOS
+and the Chromium Headless Shell BSD-3-Clause and third-party notices on
+Windows, are available through **Licenses**.
 
 On each target desktop, exercise launch, workspace onboarding, the Setup,
 Autonomy, Findings and Maintenance pages, the case and health dashboard, case

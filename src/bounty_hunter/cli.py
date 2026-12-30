@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from bounty_hunter.browser.engine import find_lightpanda_binary
+from bounty_hunter.browser.engine import find_chromium_binary, find_lightpanda_binary
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
 from bounty_hunter.core.config_io import load_yaml_file
@@ -397,7 +397,7 @@ def _setup_next_steps(ws: Path) -> list[str]:
         f"Preview commands: ./CyberSnipe sync, status, board, prompt show (use --workspace {ws}).",
         "Autonomy stays off until explicitly enabled: dispatch_enabled=false, cron_paused=true, allow_active_testing_default=false.",
         "Public report submission is never autonomous; independent review and explicit owner approval are required.",
-        "Browser automation is separate from the GUI Maintenance page; Lightpanda/Chromium binaries are external.",
+        "Browser automation is separate from the GUI Maintenance page; desktop builds bundle Lightpanda on Linux/macOS and Chromium Headless Shell on Windows; full Chromium is external.",
     ]
 
 
@@ -522,6 +522,15 @@ def _run_doctor(args: argparse.Namespace) -> int:
         checks.append({"name": "lightpanda", "status": "ok" if ok else "warn", "detail": f"{lp_bin}: {ver}"})
     else:
         checks.append({"name": "lightpanda", "status": "warn", "detail": "lightpanda binary not found"})
+
+    chromium_bin = find_chromium_binary()
+    if chromium_bin:
+        ok, ver = _run_version_probe([chromium_bin, "--version"])
+        checks.append(
+            {"name": "chromium", "status": "ok" if ok else "warn", "detail": f"{chromium_bin}: {ver}"}
+        )
+    else:
+        checks.append({"name": "chromium", "status": "warn", "detail": "chromium/headless-shell binary not found"})
 
     ast_bin = shutil.which("ast-grep")
     sg_bin = shutil.which("sg")

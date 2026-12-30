@@ -81,7 +81,8 @@ func copyFile(root *os.Root, entry *zip.File, name string) error {
 	}
 	defer src.Close()
 	mode := os.FileMode(0600)
-	if entry.Name == "python/bin/python3.13" || entry.Name == "python/pythonw.exe" {
+	if entry.Name == "python/bin/python3.13" || entry.Name == "python/pythonw.exe" ||
+		strings.HasPrefix(entry.Name, "bin/") || strings.HasSuffix(strings.ToLower(entry.Name), ".exe") {
 		mode = 0700
 	}
 	dst, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
@@ -134,19 +135,56 @@ func run(cli, check bool, args []string) (int, error) {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 	}
+	bundledBin := filepath.Join(dir, "bin")
+	var existingPath []string
 	for _, pair := range os.Environ() {
-		key, _, _ := strings.Cut(strings.ToUpper(pair), "=")
-		if strings.HasPrefix(key, "FONTCONFIG_") || strings.HasPrefix(key, "TCL") || strings.HasPrefix(key, "TK_") || strings.HasPrefix(key, "PYTHON") {
+		key, value, _ := strings.Cut(pair, "=")
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "FONTCONFIG_") || strings.HasPrefix(upper, "TCL") || strings.HasPrefix(upper, "TK_") || strings.HasPrefix(upper, "PYTHON") {
+			continue
+		}
+		if upper == "PATH" {
+			if value != "" {
+				existingPath = append(existingPath, value)
+			}
 			continue
 		}
 		cmd.Env = append(cmd.Env, pair)
 	}
+	dedupeKey := func(value string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToLower(value)
+		}
+		return value
+	}
+	pathParts := []string{bundledBin}
+	seenPath := map[string]bool{dedupeKey(bundledBin): true}
+	for _, value := range existingPath {
+		for _, part := range filepath.SplitList(value) {
+			if part == "" {
+				continue
+			}
+			key := dedupeKey(part)
+			if seenPath[key] {
+				continue
+			}
+			seenPath[key] = true
+			pathParts = append(pathParts, part)
+		}
+	}
+	childPath := strings.Join(pathParts, string(os.PathListSeparator))
 	packagedPath := filepath.Join(dir, "vendor") + string(os.PathListSeparator) + filepath.Join(dir, "src") + string(os.PathListSeparator) + dir
 	cmd.Env = append(cmd.Env,
 		"TCL_LIBRARY="+filepath.Join(python, tcl),
 		"TK_LIBRARY="+filepath.Join(python, tk),
 		"PYTHONPATH="+packagedPath,
+		"CYBERSNIPE_BUNDLED_BIN="+bundledBin,
+		"PATH="+childPath,
 	)
+	bundledChromium := filepath.Join(dir, "browser", "chrome-headless-shell", "chrome-headless-shell.exe")
+	if info, statErr := os.Lstat(bundledChromium); statErr == nil && info.Mode().IsRegular() {
+		cmd.Env = append(cmd.Env, "CYBERSNIPE_BUNDLED_CHROMIUM="+bundledChromium)
+	}
 	if runtime.GOOS == "linux" {
 		cmd.Env = append(cmd.Env, "FONTCONFIG_FILE="+filepath.Join(dir, "fonts.conf"))
 	}

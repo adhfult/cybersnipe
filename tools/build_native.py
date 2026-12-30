@@ -14,7 +14,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
 from urllib.parse import urlsplit
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+from zipfile import BadZipFile, LargeZipFile, ZipFile, ZipInfo, ZIP_DEFLATED
 
 from tools.build_admin import sources
 from tools.export_bundle import ROOT, release_files
@@ -34,9 +34,76 @@ def checked(cache, name, item, fetch):
     if fetch and not path.exists():
         subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
                         "--proto", "=https", "--retry", "2", "-o", path, item["url"]], check=True)
-    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
+    if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]:
         raise ValueError(f"Invalid archive {name}")
     return path
+
+
+LIGHTPANDA_TARGETS = {"linux", "mac", "macarm"}
+CHROMIUM_TARGETS = {"win64", "winarm"}
+CHROMIUM_CACHE = "chromium-headless-shell-win64.zip"
+CHROMIUM_TOP = "chrome-headless-shell-win64"
+
+
+def chromium_member(name):
+    """Return the path below the pinned Chromium archive top directory."""
+    raw = name[:-1] if name.endswith("/") else name
+    path = PurePosixPath(raw)
+    if (not raw or raw.startswith("/") or str(path) != raw or ":" in raw or "\\" in raw
+            or ".." in path.parts or "." in path.parts or not path.parts
+            or path.parts[0] != CHROMIUM_TOP or len(path.parts) < 2):
+        raise ValueError("unsafe Chromium member")
+    return "/".join(path.parts[1:])
+
+
+def chromium_extras(cache, target, entry, fetch):
+    pin = entry.get("chromium_headless_shell") if isinstance(entry, dict) else None
+    fields = ("version", "url", "sha256", "license_member", "license_sha256")
+    if not isinstance(pin, dict) or not all(isinstance(pin.get(field), str) and pin[field] for field in fields):
+        raise ValueError(f"Missing Chromium Headless Shell pin for {target}")
+    archive_path = checked(cache, CHROMIUM_CACHE, pin, fetch)
+    extras = {}
+    try:
+        with ZipFile(archive_path) as archive:
+            seen = set()
+            for info in sorted(archive.infolist(), key=lambda item: item.filename):
+                if info.is_dir():
+                    chromium_member(info.filename)
+                    continue
+                rel = chromium_member(info.filename)
+                if rel in seen:
+                    raise ValueError("duplicate Chromium member")
+                seen.add(rel)
+                data = archive.read(info)
+                mode = 0o755 if rel.lower().endswith(".exe") else 0o600
+                extras[f"browser/chrome-headless-shell/{rel}"] = (data, mode)
+            try:
+                license_data = archive.read(pin["license_member"])
+            except KeyError:
+                raise ValueError(f"Missing Chromium Headless Shell license for {target}") from None
+    except (BadZipFile, LargeZipFile, OSError, RuntimeError, EOFError) as exc:
+        raise ValueError(f"Invalid Chromium Headless Shell archive for {target}") from exc
+    if hashlib.sha256(license_data).hexdigest() != pin["license_sha256"]:
+        raise ValueError(f"Invalid Chromium Headless Shell license for {target}")
+    extras["notices/ChromiumHeadlessShell.txt"] = (license_data, 0o600)
+    return extras
+
+
+def runtime_extras(cache, target, entry, fetch):
+    """Return pinned extra payload members for a target as {name: (bytes, mode)}."""
+    if target in CHROMIUM_TARGETS:
+        return chromium_extras(cache, target, entry, fetch)
+    if target not in LIGHTPANDA_TARGETS:
+        return {}
+    pin = entry.get("lightpanda") if isinstance(entry, dict) else None
+    if not pin or not pin.get("license"):
+        raise ValueError(f"Missing Lightpanda pin for {target}")
+    binary = checked(cache, f"lightpanda-{target}", pin, fetch)
+    license_file = checked(cache, "lightpanda-LICENSE", pin["license"], fetch)
+    return {
+        "bin/lightpanda": (binary.read_bytes(), 0o755),
+        "notices/Lightpanda.txt": (license_file.read_bytes(), 0o600),
+    }
 
 
 def runtime_file(name):
@@ -169,13 +236,15 @@ def runtime_licenses(notices):
     return b"\n".join(data.rstrip(b"\n") for _, data in chunks) + b"\n"
 
 
-def payload(path, runtime, notices, app):
+def payload(path, runtime, notices, app, extras=None):
     with ZipFile(path, "x") as out, tarfile.open(runtime, "r:gz") as archive:
         for info in archive:
             if info.isfile() and runtime_file(info.name):
                 member(out, info.name, archive.extractfile(info).read())
         for name, data in app.items():
             member(out, name, data)
+        for name, (data, mode) in (extras or {}).items():
+            member(out, name, data, mode)
         licenses = runtime_licenses(notices)
         member(out, "notices/Runtime.txt", licenses)
         required = ("python/pythonw.exe", "python/DLLs/_tkinter.pyd", "python/DLLs/_sqlite3.pyd") if (
@@ -222,7 +291,7 @@ def app_files(files):
     return app
 
 
-def build_target(folder, target, files, runtime, notices, app, logo, version, output, go_root):
+def build_target(folder, target, files, runtime, notices, app, logo, version, output, go_root, extras=None):
     system, arch, suffix = TARGETS[target]
     if system == "windows":
         winres = shutil.which("go-winres")
@@ -231,7 +300,7 @@ def build_target(folder, target, files, runtime, notices, app, logo, version, ou
     folder.mkdir()
     if system == "linux":
         app = {**app, **linux_fonts(files["src/bounty_hunter/geist.woff2"])}
-    digest = payload(folder / "payload.zip", runtime, notices, app)
+    digest = payload(folder / "payload.zip", runtime, notices, app, extras)
     for name in ("main.go", f"alert_{system}.go", "console_windows.go", "console_other.go"):
         (folder / name).write_bytes(files[NATIVE + name])
     # Give Go a stable module name. Without one the binary can include the build directory.
@@ -315,7 +384,8 @@ def main():
         for target in args.target or TARGETS:
             runtime = checked(cache, target+".tar.gz", lock[target], args.fetch)
             notices = checked(cache, target+".tar.zst", lock[target]["licenses"], args.fetch)
-            result = build_target(tmp_path / target, target, files, runtime, notices, app, logo, version, output, go_root)
+            extras = runtime_extras(cache, target, lock[target], args.fetch)
+            result = build_target(tmp_path / target, target, files, runtime, notices, app, logo, version, output, go_root, extras)
             print(result.strip(), flush=True)
             checks.append(result)
         (output/"SHA256SUMS").write_text("".join(checks))
