@@ -69,20 +69,6 @@ from pathlib import Path
 import json, sys
 sys.path.insert(0, str(Path.cwd()))
 import desktop
-guide = desktop.guide_text()
-for term in (
-    'setup --workspace',
-    'config/routing.yaml',
-    'config/harnesses.yaml',
-    'config/sandboxes.yaml',
-    'browser_lp',
-    'browser_job',
-    'dispatch_enabled: false',
-    'Maintenance page',
-    'never autonomous',
-):
-    assert term in guide, term
-assert 'Browser view' not in guide
 root = Path('private-demo').resolve()
 root.mkdir()
 first = desktop.measure(root)
@@ -752,7 +738,7 @@ def test_workspace_ui_status_safe_fallback_and_no_secret_leak(tmp_path, monkeypa
     assert "config" in fallback and "controls" in fallback
 
 
-def test_guide_text_mentions_live_workflow(tmp_path):
+def test_setup_guide_is_short_and_covers_workspace_privacy(tmp_path):
     stub = tmp_path / "workspace_care"
     (stub / "core").mkdir(parents=True)
     (stub / "__init__.py").write_text('__version__ = "0.0.1"\n', encoding="utf-8")
@@ -766,14 +752,14 @@ import sys
 sys.path.insert(0, str(Path.cwd()))
 import desktop
 guide = desktop.guide_text()
-for term in (
-    'setup --workspace', 'config/routing.yaml', 'config/harnesses.yaml', 'config/sandboxes.yaml',
-    'browser_lp', 'browser_job', 'dispatch_enabled: false', 'Maintenance page', 'never autonomous',
-    'Autonomous', 'campaign', 'API keys', '.env', 'Findings', 'Start autonomous campaign',
-    'campaign --workspace', 'campaign-status', 'doctor',
-):
+assert [tab for tab, _, _ in desktop.GUIDE] == ["Basics", "Privacy", "Tools"]
+assert all(1 <= len(sections) <= 3 for _, _, sections in desktop.GUIDE)
+assert len(guide.split()) <= 165
+assert "--workspace" not in guide
+for term in ("Choose a private folder", "Create workspace", "Choose folder", "API keys",
+             ".env", "public submission", "independent review", "Maintenance page",
+             "Save your changes", "Escape"):
     assert term in guide, term
-assert 'Browser view' not in guide
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script], cwd=tmp_path, check=True)
 
@@ -787,15 +773,35 @@ def test_app_files_includes_native_ui_and_case_sources_excludes_cli_and_adapters
     for name in ("pyproject.toml", "standalone/pyproject.toml", "LICENSE",
                  "vendor/yaml/LICENSE.md", "standalone/native/desktop.py",
                  "standalone/native/case_view.py", "standalone/native/casebook.py",
-                 "standalone/native/case_dialogs.py",
+                 "standalone/native/case_dialogs.py", "standalone/native/surface.py",
                  "standalone/native/workspace_ui.py", "standalone/native/autonomy_view.py"):
         files[name] = (ROOT / name).read_bytes()
     app = app_files(files)
-    for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py",
+    for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py", "surface.py",
                  "workspace_ui.py", "autonomy_view.py"):
         assert name in app
     cases = case_sources(files)
-    assert "case_view.py" in cases and "casebook.py" in cases
+    assert {"case_view.py", "casebook.py", "surface.py"} <= cases.keys()
     assert "workspace_ui.py" not in cases and "desktop.py" not in cases
     assert not any(name.endswith("bounty_hunter/cli.py") or "/adapters/" in name
                    or name.endswith("/campaign.py") for name in cases)
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_desktop_shell_identity_and_reduced_motion(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from standalone.native import surface
+
+    set_id = Mock(return_value=0)
+    shell = SimpleNamespace(SetCurrentProcessExplicitAppUserModelID=set_id)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(shell32=shell), raising=False)
+    monkeypatch.setattr(surface, "sys", SimpleNamespace(platform="win32"))
+    assert surface.identify()
+    set_id.assert_called_once_with("io.github.adhfult.cybersnipe.beta")
+    assert set_id.argtypes == [ctypes.c_wchar_p]
+    set_id.return_value = -1
+    assert not surface.identify()
+    monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
+    assert not surface.motion_enabled()

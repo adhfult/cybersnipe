@@ -162,7 +162,7 @@ class Cases:
             (0, "Compare two files", "Choose expected and observed values. Use flat JSON or one name = value per line in text files."),
             (1, "From the terminal", "Try the CLI with a sample. Open the saved JSON here to review it or check it again in a script."),
         ):
-            card = tk.Frame(body, bg=ui.card, padx=22, pady=22)
+            card = ui.card_frame(body, padx=22, pady=22)
             card.grid(row=0, column=column, sticky="nsew", padx=(0, 7) if column == 0 else (7, 0))
             ui.label(card, heading, 19, weight="bold").pack(anchor="w")
             ui.label(card, caption, 14, ui.muted, wraplength=350, justify="left").pack(anchor="w", pady=(8, 16))
@@ -202,7 +202,7 @@ class Cases:
         if self.active is None:
             self.welcome(body)
             return
-        left = tk.Frame(body, bg=ui.card, width=278, padx=12, pady=14)
+        left = ui.card_frame(body, width=278, padx=12, pady=14)
         left.pack_propagate(False)
         left.pack(side="left", fill="y", padx=(0, 14))
         ui.label(left, "Search title, scope or tags", 13, ui.muted).pack(anchor="w", pady=(0, 4))
@@ -226,7 +226,7 @@ class Cases:
         scroll.pack(side="right", fill="y")
         queue.configure(yscrollcommand=scroll.set)
         queue.pack(fill="both", expand=True)
-        view = tk.Frame(body, bg=ui.card)
+        view = tk.Frame(body, bg=ui.page)
         view.pack(fill="both", expand=True)
         records = [self.book.db.get_case(key) for key in self.book.ids]
         visible = []
@@ -291,7 +291,7 @@ class Cases:
         ui = self.ui
         case = self.book.db.get_case(self.active)
         fields = case.metadata["fields"]
-        card = tk.Frame(parent, bg=ui.card, padx=18, pady=15)
+        card = ui.card_frame(parent, padx=18, pady=15)
         card.pack(fill="both", expand=True)
         title = tk.Frame(card, bg=ui.card)
         title.pack(fill="x")
@@ -316,7 +316,7 @@ class Cases:
         ui.button(actions, "Save case", self.write)
         text = tk.Text(card, bg=ui.card, fg=ui.fg, font=(ui.family, -14), wrap="word", width=1, height=1,
                        borderwidth=0, highlightthickness=0, spacing3=3)
-        bar = tk.Scrollbar(card, command=text.yview)
+        bar = ttk.Scrollbar(card, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)

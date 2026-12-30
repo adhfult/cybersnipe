@@ -11,71 +11,29 @@ tk = filedialog = font = messagebox = simpledialog = ttk = None
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
 
+
+GUIDE = (
+    ("Basics", "Your workspace", (
+        ("Choose a private folder", "Keep your workspace on this computer, away from shared or synced folders."),
+        ("Create or reopen", "Select Create workspace to add missing files. Use Choose folder to reopen an existing workspace."),
+        ("Check the location", "Check the folder name beside CyberSnipe. Opening it starts no jobs."),
+    )),
+    ("Privacy", "Keep sensitive data local", (
+        ("API keys", "Keep .env private. Exclude it from screenshots, exports and shared folders."),
+        ("Evidence", "Use sanitized examples in Cases. Exported reports and projects are plain text. Check their contents before sharing."),
+        ("Decisions", "Any public submission requires independent review and your explicit approval."),
+    )),
+    ("Tools", "Find your way around", (
+        ("Health", "View diagnostics for the selected workspace. The Maintenance page opens locally in your browser."),
+        ("Cases", "Choose Guide for an offline example. Save your changes before closing."),
+        ("Shortcuts", "Tab moves between controls. Enter selects, F5 refreshes status and Escape closes this guide."),
+    )),
+)
+
+
 def guide_text():
-    return """CYBERSNIPE SETUP GUIDE
-
-1. CLI FROM THE SAME LAUNCHER
-The desktop launcher also runs the full command-line interface. Pass CLI arguments to the same launcher:
-  ./CyberSnipe --help
-  ./CyberSnipe setup --workspace ~/bounty-workspace
-  ./CyberSnipe doctor --workspace ~/bounty-workspace
-  ./CyberSnipe status --json
-  ./CyberSnipe campaign --workspace ~/bounty-workspace --once
-  ./CyberSnipe campaign-status --workspace ~/bounty-workspace
-  ./CyberSnipe sync
-  ./CyberSnipe diff
-  ./CyberSnipe tick
-  ./CyberSnipe run
-  ./CyberSnipe board
-  ./CyberSnipe prompt show
-  ./CyberSnipe approve
-  ./CyberSnipe verify
-  ./CyberSnipe notify flush
-On Windows, pass arguments to the CyberSnipe .exe from a console window. The launcher attaches and redirects output when a console is available; started without a console, CLI output has nowhere to appear. Use WSL, Linux or macOS for an interactive terminal, or redirect output to a file or pipe.
-
-2. WORKSPACE SETUP
-Run setup --workspace ~/bounty-workspace to prepare a private workspace. It copies safe example configuration files to:
-  config/pipeline.yaml
-  config/routing.yaml
-  config/platforms.yaml
-  config/harnesses.yaml
-  config/sandboxes.yaml
-It also creates .env.example (variable names only, no secrets) and prompts/. Existing files are never overwritten. Use --dry-run to preview changes and --json for machine-readable output.
-In the desktop app, open or create a workspace from onboarding or the Setup page. Setup -> Workspace can create or initialize a workspace and remember the choice on this computer.
-Never put secrets in YAML. Credentials are environment variables named by config fields such as api_key_env. In the desktop Setup page, API keys you enter are stored only in the private workspace .env file (mode 0600); they are never written to YAML or displayed again. Direct CLI commands and systemd units also load the workspace .env file; variables already set in your environment take precedence.
-
-3. PROVIDERS AND MODELS
-Edit config/routing.yaml, or use Setup -> Providers & API keys and Roles & models in the desktop app. Under providers, each provider sets type, base_url, api_key_env, family and local. Under roles, assign a provider and model to each role, including escalation and second_opinion roles (second_opinion requires at least two provider families). API keys entered in Setup go only to the private .env file.
-Add provider includes presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and a custom OpenAI-compatible endpoint. Selecting a preset fills the provider name, type, base URL, family and API key env var; every field stays editable. API key env var fields suggest known variable names, and keys are stored only in the private workspace .env file, never in YAML.
-Local llama.cpp (local_llama_server) is optional and needs no API key; no local server or local model is required. Cloud providers read the environment variable named by api_key_env. Preview composed prompts with:
-  ./CyberSnipe prompt show
-
-4. EXTERNAL CLIs AND HARNESSES
-Edit config/harnesses.yaml. Harnesses include native (the default) and optional hermes, opencode, acp_t3 and generic_cli, configured with command and args. The mcp_server tools include browser_job. External binaries and accounts are operator-supplied and disabled by default; install and enable them explicitly.
-
-5. SANDBOXES AND TOOLS
-Edit config/sandboxes.yaml for sandbox profiles and toolchains. Use bwrap or container isolation for execution. Optional tools such as semgrep, ast-grep, gitleaks, foundry, slither, nuclei, ffuf, katana, httpx and ripgrep are operator-supplied; ./CyberSnipe doctor reports what is missing.
-
-6. AUTONOMY AND SAFE DEFAULTS
-The desktop Autonomy page has Start autonomous campaign, Stop campaign, and Run one cycle. Autonomous reconnaissance and research discover, qualify, research, fix and prepare reports, and show live activity, metrics and Findings. The campaign starts only after an explicit Start/confirmation or explicit enable; it is never enabled automatically on launch.
-run is the orchestrator loop. tick is a one-shot queue, reconcile and notifications pass. sync and diff refresh and compare scopes. Optional schedules are available as systemd units in ops/systemd/ or legacy Hermes schedules.
-CLI campaign commands:
-  ./CyberSnipe campaign --workspace ~/bounty-workspace --once
-  ./CyberSnipe campaign-status --workspace ~/bounty-workspace
-  ./CyberSnipe doctor --workspace ~/bounty-workspace
-Safe defaults in config/pipeline.yaml:
-  dispatch_enabled: false
-  cron_paused: true
-  allow_active_testing_default: false
-Autonomy is OFF until you explicitly change configuration or press Start and review the docs. No live targets or credentials are bundled. Public report submission is never autonomous: it requires independent review and explicit per-report owner approval. The Findings page shows report readiness, review verdicts, second opinions and draft status, and always marks owner approval as required.
-
-7. BROWSER AND MAINTENANCE PAGE
-The Maintenance page button starts only a local loopback maintenance dashboard (username maintenance, with the password you choose) for health checks and reports. It is not browser automation.
-Browser automation uses the config/sandboxes.yaml profile browser_lp with browser_engine: lightpanda and the config/harnesses.yaml tool browser_job. Install Lightpanda (~/.local/bin/lightpanda or on PATH) or Chromium for visual/parser fallback. Browser runs are scope-enforced and fail closed; browser binaries are external and not bundled.
-
-8. DOCUMENTATION
-See docs/STANDALONE.md, docs/SETUP.md and README.md.
-"""
+    return "\n\n".join(title + "\n" + "\n".join(f"{heading} — {body}" for heading, body in sections)
+                         for _, title, sections in GUIDE)
 
 
 def _load_tk():
@@ -232,6 +190,13 @@ class Desktop:
     def __init__(self, root, workspace, mode=None):
         _load_tk()
         from case_view import Cases
+        import surface
+        self.surface = surface
+        self.motion = surface.motion_enabled()
+        self.scroll = surface.Scroll(root, self.motion)
+        self.style = ttk.Style(root)
+        if "clam" in self.style.theme_names():
+            self.style.theme_use("clam")
         self.root = root
         if workspace is None:
             try:
@@ -255,14 +220,18 @@ class Desktop:
         self.health_failed = False
         self.view = "home"
         self.light = False
-        self.family = font.nametofont("TkDefaultFont").actual("family")
+        self.family = surface.typography(root)
         try:
             self.mono = font.nametofont("TkFixedFont").actual("family")
         except Exception:
             self.mono = self.family
-        root.title("CyberSnipe  ·  Autonomous bug-bounty workspace")
-        root.geometry("1120x760")
-        root.minsize(960, 640)
+        root.title("CyberSnipe")
+        root.iconname("CyberSnipe")
+        root.tk.call("tk", "appname", "CyberSnipe")
+        width = min(1152, root.winfo_screenwidth() - 32)
+        height = min(790, root.winfo_screenheight() - 84)
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, 960), min(height, 630))
         self.icon = self._image("icon.png")
         try:
             self.logo = self.icon.subsample(2)
@@ -305,7 +274,7 @@ class Desktop:
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>", self._on_destroy, add="+")
         if self.mode == "demo":
-            self.refresh()
+            self.draw()
         else:
             self._fetch_status()
             self.draw()
@@ -356,14 +325,10 @@ class Desktop:
             pass
 
     def _apply_theme(self):
-        if self.light:
-            self.page, self.card, self.soft, self.edge = "#edf2fa", "#ffffff", "#dfe9fc", "#cfdbef"
-            self.fg, self.muted, self.green, self.blue = "#122441", "#516585", "#007760", "#225ace"
-            self.amber, self.red, self.chip = "#945200", "#b3261e", "#eef4ff"
-        else:
-            self.page, self.card, self.soft, self.edge = "#0b0e14", "#151b26", "#232e42", "#303d54"
-            self.fg, self.muted, self.green, self.blue = "#f1f5ff", "#a4b5ce", "#57e3bd", "#8cbaff"
-            self.amber, self.red, self.chip = "#ffbf77", "#ff8b8b", "#1b2638"
+        self.surface.theme(self)
+
+    def card_frame(self, parent, **kw):
+        return self.surface.card(parent, self.card, **kw)
 
     def _set_note(self, text):
         self._note_text = text
@@ -451,7 +416,7 @@ class Desktop:
         window.geometry(f"{min(710, window.winfo_screenwidth()-48)}x{min(510, window.winfo_screenheight()-110)}")
         text = tk.Text(window, wrap="word", padx=18, pady=14, width=1, height=1,
                        bg=self.card, fg=self.fg, borderwidth=0, font=(self.family, -13))
-        bar = tk.Scrollbar(window, command=text.yview)
+        bar = ttk.Scrollbar(window, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
@@ -471,29 +436,16 @@ class Desktop:
         guide(self.cases)
 
     def guide(self):
-        self._plain_window("CyberSnipe  ·  Setup guide", guide_text())
+        self.surface.help_window(self, GUIDE)
 
     def label(self, parent, text, size=13, color=None, weight="normal", **kw):
+        size = max(12, size)
         return tk.Label(parent, text=text, font=(self.family, -size, weight), fg=color or self.fg,
                         bg=parent.cget("background"), borderwidth=0, padx=0, pady=0, **kw)
 
     def button(self, parent, title, action, primary=False, *, side="right", padx=(8, 0),
                fill=None, enabled=True):
-        if not enabled:
-            btn = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg=self.muted,
-                           bg=self.soft, padx=15, pady=8)
-            if side is not None:
-                btn.pack(side=side, padx=padx, fill=fill)
-            return btn
-        base = "#3874e9" if primary else self.soft
-        hover = "#295fcc" if primary else self.edge
-        btn = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg="white" if primary else self.fg,
-                       bg=base, padx=12, pady=8, cursor="hand2", takefocus=True, highlightthickness=2,
-                       highlightcolor=self.blue, highlightbackground=parent.cget("background"))
-        btn.bind("<Enter>", lambda _: btn.configure(bg=hover))
-        btn.bind("<Leave>", lambda _: btn.configure(bg=base))
-        for event in ("<Button-1>", "<Return>", "<space>"):
-            btn.bind(event, lambda _: action())
+        btn = self.surface.Pill(self, parent, title, action, primary, enabled)
         if side is not None:
             btn.pack(side=side, padx=padx, fill=fill)
         return btn
@@ -530,7 +482,7 @@ class Desktop:
              "Open a saved project or compare supplied evidence. Start with Guide for a worked example.",
              f"Resume cases ({count})" if count else "Open cases"),
         )):
-            card = tk.Frame(body, bg=self.card, padx=22, pady=22)
+            card = self.card_frame(body, padx=22, pady=22)
             card.grid(row=0, column=i, sticky="nsew", padx=(0, 7) if i == 0 else (7, 0))
             self.label(card, label, 12, self.blue, "bold").pack(anchor="w")
             self.label(card, heading, 21, weight="bold").pack(anchor="w", pady=(12, 8))
@@ -559,9 +511,7 @@ class Desktop:
         self.panel.configure(bg=self.page)
         top = tk.Frame(self.panel, bg=self.page)
         top.pack(fill="x", padx=22, pady=12)
-        self.label(top, "", image=self.logo).pack(side="left")
-        self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
-        self.label(top, "BETA", 11, self.blue, "bold").pack(side="left")
+        self.surface.brand(self, top)
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
         if self.view == "home":
             self.button(top, "Licenses", self.notices)
@@ -590,8 +540,9 @@ class Desktop:
         self.button(footer, "Licenses", self.notices)
         self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, "Close to discard this session. Saved reports remain.", 12, self.muted)
-        self.note.pack(side="left")
         self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
+        self.note.configure(wraplength=560, justify="left")
+        self.note.pack(side="left")
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=24)
         self.settings(body)
@@ -610,13 +561,13 @@ class Desktop:
         ]
         for i, (name, value) in enumerate(data):
             row.columnconfigure(i, weight=1, uniform="metric")
-            cell = tk.Frame(row, bg=self.card, padx=16, pady=13)
+            cell = self.card_frame(row, padx=16, pady=13)
             cell.grid(row=0, column=i, sticky="ew", padx=(10 if i else 0, 0))
             self.label(cell, name, 13, self.muted).pack(anchor="w")
             self.label(cell, value, 20, weight="bold").pack(anchor="w", pady=(5, 0))
 
     def settings(self, body):
-        card = tk.Frame(body, bg=self.card, padx=18, pady=14)
+        card = self.card_frame(body, padx=18, pady=14)
         card.pack(side="right", fill="y", padx=(14, 0))
         self.label(card, "Safeguards", 16, weight="bold").pack(anchor="w", pady=(0, 10))
         for key, name in (("dispatch", "Dispatch"), ("scheduled", "Schedule"), ("testing", "Active testing")):
@@ -631,14 +582,14 @@ class Desktop:
                    justify="left").pack(anchor="w", pady=(5, 0))
 
     def history(self, body):
-        card = tk.Frame(body, bg=self.card, padx=18, pady=14)
+        card = self.card_frame(body, padx=18, pady=14)
         card.pack(fill="both", expand=True)
         self.label(card, "Recent checks", 16, weight="bold").pack(anchor="w")
         self.label(card, "Latest 100 in this session  ·  Local time", 12, self.muted).pack(anchor="w", pady=(3, 9))
         rows = tk.Listbox(card, height=1, bg=self.card, borderwidth=0, highlightthickness=0,
                           selectbackground=self.soft, selectforeground=self.fg, activestyle="none",
                           fg=self.fg, font=(self.family, -14), exportselection=False)
-        bar = tk.Scrollbar(card, command=rows.yview)
+        bar = ttk.Scrollbar(card, command=rows.yview)
         rows.configure(yscrollcommand=bar.set)
         for run in self.runs:
             clock = datetime.fromisoformat(run["utc"]).astimezone().strftime("%H:%M:%S")
@@ -798,27 +749,24 @@ class Desktop:
             return
         top = tk.Frame(self.panel, bg=self.page)
         top.pack(fill="x", padx=22, pady=(12, 4))
-        self.label(top, "", image=self.logo).pack(side="left")
-        self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 10))
-        workspace_name = self.workspace.name or str(self.workspace)
-        if len(workspace_name) > 28:
-            workspace_name = workspace_name[:27] + "…"
-        self.label(top, workspace_name, 13, self.blue, "bold").pack(side="left")
-        workspace_path = str(self.workspace)
-        if len(workspace_path) > 46:
-            workspace_path = "…" + workspace_path[-45:]
-        self.label(top, "  ·  " + workspace_path, 11, self.muted).pack(side="left")
+        self.surface.brand(self, top)
         self.button(top, "Setup guide", self.guide)
         self.button(top, "Refresh", self.refresh)
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+        name = self.workspace.name or str(self.workspace)
+        self.label(top, "  /   " + (name if len(name) <= 26 else name[:24] + "…"), 13,
+                   self.muted).pack(side="left", padx=10)
         nav = tk.Frame(self.panel, bg=self.page)
-        nav.pack(fill="x", padx=22, pady=(2, 8))
+        nav.pack(fill="x", padx=22, pady=(6, 12))
         for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
                            ("health", "Health"), ("cases", "Cases")):
             self._nav_item(nav, key, title)
         if self.page_name == "cases":
             self.cases.visible = True
-            self.cases.draw(top)
+            actions = tk.Frame(self.panel, bg=self.page)
+            actions.pack(fill="x", padx=22, pady=(0, 8))
+            self.button(actions, "Guide", self.quick_start)
+            self.cases.draw(actions)
             return
         self.cases.visible = False
         self._live_footer()
@@ -837,14 +785,9 @@ class Desktop:
             self._last_status_sig = None
 
     def _nav_item(self, parent, key, title):
-        active = self.page_name == key
-        bg = self.blue if active else self.card
-        fg = "white" if active else self.fg
-        item = tk.Label(parent, text=title, font=(self.family, -13, "bold"), fg=fg, bg=bg,
-                        padx=16, pady=7, cursor="hand2")
-        item.pack(side="left", padx=(0, 6))
-        item.bind("<Button-1>", lambda _: self._show_page(key))
-        item.bind("<Return>", lambda _: self._show_page(key))
+        item = self.surface.Pill(self, parent, title, lambda: self._show_page(key),
+                                 self.page_name == key, compact=True)
+        item.pack(side="left", padx=(0, 7))
         return item
 
     def _show_page(self, name):
@@ -861,41 +804,12 @@ class Desktop:
         self.button(footer, "Licenses", self.notices)
         self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, self._note_text or "Public submission always requires your approval.", 12, self.muted)
-        self.note.pack(side="left")
         self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
+        self.note.configure(wraplength=560, justify="left")
+        self.note.pack(side="left")
 
     def _draw_onboarding(self):
-        top = tk.Frame(self.panel, bg=self.page)
-        top.pack(fill="x", padx=22, pady=12)
-        self.label(top, "", image=self.logo).pack(side="left")
-        self.label(top, "CyberSnipe", 20, weight="bold").pack(side="left", padx=(8, 12))
-        self.label(top, "PRIVATE BETA", 11, self.blue, "bold").pack(side="left")
-        self.button(top, "Setup guide", self.guide)
-        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
-        body = tk.Frame(self.panel, bg=self.page)
-        body.pack(fill="both", expand=True, padx=40, pady=30)
-        card = tk.Frame(body, bg=self.card, padx=30, pady=26)
-        card.pack(fill="x")
-        self.label(card, "Open or create a workspace", 26, weight="bold").pack(anchor="w")
-        self.label(card, "CyberSnipe keeps configuration and evidence in a local workspace you choose.",
-                   13, self.muted).pack(anchor="w", pady=(6, 14))
-        self.label(card, "Workspace", 12, self.muted, "bold").pack(anchor="w")
-        self.label(card, str(self.workspace), 14, self.fg).pack(anchor="w", pady=(2, 6))
-        self.label(card,
-                   "Creating a workspace copies safe example configs, .env.example and prompts/ "
-                   "without overwriting existing files. API keys are stored only in the private .env file.",
-                   12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(0, 14))
-        if self._onboarding_error:
-            self.label(card, self._onboarding_error, 12, self.red, justify="left", wraplength=880).pack(anchor="w", pady=(0, 10))
-        buttons = tk.Frame(card, bg=self.card)
-        buttons.pack(fill="x")
-        self.button(buttons, "Create workspace", self._initialize_current, True, side="left", padx=(0, 8))
-        self.button(buttons, "Choose folder", self._choose_folder, side="left", padx=(0, 8))
-        self.button(buttons, "Setup guide", self.guide, side="left", padx=(0, 8))
-        self.label(card,
-                   "Safe defaults stay off until you explicitly configure and start a campaign. "
-                   "Public submission is never autonomous.",
-                   12, self.muted, justify="left", wraplength=880).pack(anchor="w", pady=(16, 0))
+        self.surface.onboarding(self)
 
     # ------------------------------------------------------------------
     # Workspace switching and campaign control
@@ -1128,7 +1042,7 @@ class Desktop:
     # ------------------------------------------------------------------
 
     def _card(self, parent, **kw):
-        return tk.Frame(parent, bg=self.card, padx=18, pady=14, **kw)
+        return self.card_frame(parent, padx=18, pady=14, **kw)
 
     def _campaign_state(self, status, ready):
         import autonomy_view
@@ -1219,7 +1133,7 @@ class Desktop:
         for index, (name, value, color, detail) in enumerate(cards):
             row, col = divmod(index, 4)
             grid.columnconfigure(col, weight=1, uniform="metric")
-            cell = tk.Frame(grid, bg=self.card, padx=14, pady=10)
+            cell = self.card_frame(grid, padx=14, pady=10)
             cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
             self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
             self.label(cell, value, 15, color, "bold").pack(anchor="w", pady=(3, 0))
@@ -1242,7 +1156,7 @@ class Desktop:
         log = tk.Text(log_wrap, height=10, bg=self.soft, fg=self.fg, insertbackground=self.fg,
                       borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -11),
                       padx=8, pady=6)
-        bar = tk.Scrollbar(log_wrap, command=log.yview)
+        bar = ttk.Scrollbar(log_wrap, command=log.yview)
         log.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         log.pack(fill="both", expand=True)
@@ -1324,7 +1238,7 @@ class Desktop:
         listing = tk.Listbox(list_wrap, width=48, height=18, selectbackground=self.soft, selectforeground=self.blue,
                              exportselection=False, fg=self.fg, bg=self.card, activestyle="none",
                              font=(self.family, -12), borderwidth=0, highlightthickness=0)
-        scroll = tk.Scrollbar(list_wrap, command=listing.yview)
+        scroll = ttk.Scrollbar(list_wrap, command=listing.yview)
         listing.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         listing.pack(fill="both", expand=True)
@@ -1384,7 +1298,7 @@ class Desktop:
         outer = tk.Frame(self.panel, bg=self.page)
         outer.pack(fill="both", expand=True, padx=22, pady=(0, 8))
         canvas = tk.Canvas(outer, bg=self.page, highlightthickness=0)
-        scroll = tk.Scrollbar(outer, command=canvas.yview)
+        scroll = ttk.Scrollbar(outer, command=canvas.yview)
         canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
@@ -1397,23 +1311,9 @@ class Desktop:
         def configure_canvas(event):
             canvas.itemconfigure(window, width=event.width)
 
-        def wheel(event):
-            if getattr(event, "num", None) == 4:
-                canvas.yview_scroll(-3, "units")
-            elif getattr(event, "num", None) == 5:
-                canvas.yview_scroll(3, "units")
-            else:
-                delta = getattr(event, "delta", 0)
-                canvas.yview_scroll(-1 if delta > 0 else 1, "units")
-
         inner.bind("<Configure>", configure_inner)
         canvas.bind("<Configure>", configure_canvas)
-        inner.bind("<Enter>", lambda _: (canvas.bind_all("<MouseWheel>", wheel),
-                                         canvas.bind_all("<Button-4>", wheel),
-                                         canvas.bind_all("<Button-5>", wheel)))
-        inner.bind("<Leave>", lambda _: (canvas.unbind_all("<MouseWheel>"),
-                                         canvas.unbind_all("<Button-4>"),
-                                         canvas.unbind_all("<Button-5>")))
+        self.scroll.attach(canvas)
         return inner
 
     def _field_label(self, parent, text):
@@ -2119,7 +2019,7 @@ class Desktop:
         for index, (name, value, color) in enumerate(cards):
             row, col = divmod(index, 4)
             grid.columnconfigure(col, weight=1, uniform="health")
-            cell = tk.Frame(grid, bg=self.card, padx=14, pady=11)
+            cell = self.card_frame(grid, padx=14, pady=11)
             cell.grid(row=row, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0), pady=(0 if row == 0 else 8, 0))
             self.label(cell, name, 11, self.muted, "bold").pack(anchor="w")
             self.label(cell, value, 13, color, "bold", justify="left", wraplength=210).pack(anchor="w", pady=(4, 0))
@@ -2190,11 +2090,13 @@ def main():
             print("CyberSnipe CLI unavailable: " + _error_text(error, "unknown error"), file=sys.stderr)
             raise SystemExit(1) from None
         raise SystemExit(cli_main(args))
+    import surface
+    surface.identify()
     _load_tk()
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
-    root = tk.Tk(className="CyberSnipe")
+    root = tk.Tk(baseName="cybersnipe", className="CyberSnipe")
     if args == ["--self-test"]:
         workspace = ROOT / "demo"
         workspace.mkdir(mode=0o700, exist_ok=True)

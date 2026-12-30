@@ -11,14 +11,14 @@ from bounty_hunter.local_cases import clean, controls, private_write, read_colum
 class Sheet:
     """Keep navigation outside the scroll region, including on short displays."""
 
-    def __init__(self, ui, title):
+    def __init__(self, ui, title, *, height=574):
         self.ui = ui
         self.wrapped = []
         win = self.win = tk.Toplevel(ui.root, bg=ui.card)
         win.title(title)
         win.transient(ui.root)
         width = min(648, win.winfo_screenwidth() - 36)
-        height = min(574, win.winfo_screenheight() - 108)
+        height = min(height, win.winfo_screenheight() - 108)
         win.minsize(min(width, 390), min(height, 310))
         x = max(0, min(ui.root.winfo_rootx() + (ui.root.winfo_width()-width)//2, win.winfo_screenwidth()-width))
         y = max(30, min(ui.root.winfo_rooty() + (ui.root.winfo_height()-height)//2, win.winfo_screenheight()-height-50))
@@ -29,7 +29,7 @@ class Sheet:
         self.nav.pack(fill="x")
         canvas = self.canvas = tk.Canvas(win, highlightthickness=0, bg=ui.card)
         bar = ttk.Scrollbar(win, command=canvas.yview)
-        canvas.configure(yscrollcommand=bar.set, yscrollincrement=12)
+        canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         canvas.pack(fill="both", expand=True)
         self.body = tk.Frame(canvas, bg=ui.card, padx=22, pady=15)
@@ -38,14 +38,10 @@ class Sheet:
         self.body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         for key, amount in (("<Prior>", -1), ("<Next>", 1)):
             win.bind(key, lambda _, n=amount: canvas.yview_scroll(n, "pages"))
-        for key in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            win.bind(key, self.wheel)
+        self.scroll = ui.surface.Scroll(win, ui.motion)
+        self.scroll.attach(canvas)
         win.bind("<Escape>", lambda _: win.destroy())
         win.grab_set()
-
-    def wheel(self, event):
-        direction = -1 if event.num == 4 or event.delta > 0 else 1
-        self.canvas.yview_scroll(3 * direction, "units")
 
     def resize(self, event):
         self.canvas.itemconfigure(self.panel, width=event.width)
@@ -57,6 +53,7 @@ class Sheet:
         for parent in (self.body, self.nav, self.footer):
             for widget in parent.winfo_children():
                 widget.destroy()
+        self.scroll.cancel()
         self.canvas.yview_moveto(0)
 
     def text(self, value, *, title=False, accent=False):

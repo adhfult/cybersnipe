@@ -10,6 +10,17 @@ code. A tester needs no terminal, Python installation, administrator access,
 Hermes profile, API key or local server/AI model to use the local dashboard and
 sample workflow.
 
+### Desktop controls
+
+**Setup guide** has three short sections covering the workspace, privacy and
+desktop tools. Use Tab and Enter to navigate and Escape to close the guide.
+The desktop follows the Windows animation setting. On any platform,
+`CYBERSNIPE_REDUCED_MOTION=1` disables animated transitions.
+
+The window uses CyberSnipe’s name and icon. On Windows it registers a dedicated
+taskbar identity before opening the first window. The bundled Python runtime
+can still appear in Task Manager.
+
 ### Product workflow
 
 1. Download the beta for your platform from the table below and open it.
