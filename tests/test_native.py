@@ -64,6 +64,8 @@ def test_desktop_demo_data_boundary(tmp_path):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
     (tmp_path / "desktop.py").write_bytes(files["standalone/native/desktop.py"])
+    (tmp_path / "bounty_hunter").mkdir(exist_ok=True)
+    (tmp_path / "bounty_hunter/local_cases.py").write_bytes(files["src/bounty_hunter/local_cases.py"])
     script = """
 from pathlib import Path
 import json, sys
@@ -856,3 +858,155 @@ def test_landscape_resizes_and_cancels_motion_on_navigation():
         assert root.tk.call("after", "info") == jobs
     finally:
         root.destroy()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_form_draft_tracks_only_edited_fields_and_clears_one_section():
+    import tkinter as tk
+    from standalone.native.surface import FormDraft
+
+    interp = tk.Tcl()
+    draft = FormDraft()
+    first = ("first", "example", "text")
+    second = ("second", "example", "checkbox")
+    title = tk.StringVar(interp, "old")
+    flag = tk.BooleanVar(interp, False)
+    draft.attach(first, title, lambda: None)
+    draft.attach(second, flag, lambda: None)
+    title.set("")
+    flag.set(True)
+    assert draft.edits == {first: "", second: True}
+    draft.saved("first")
+    draft.detach()
+    title.set("stale widget")
+    assert draft.edits == {second: True}
+    title = tk.StringVar(interp, "fresh")
+    flag = tk.BooleanVar(interp, False)
+    draft.attach(first, title, lambda: None)
+    draft.attach(second, flag, lambda: None)
+    assert title.get() == "fresh" and flag.get() is True
+    flag.set(False)
+    assert not draft.edits
+    draft.detach()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tmp_path, monkeypatch):
+    import tkinter as tk
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    monkeypatch.syspath_prepend(str(ROOT / "standalone/native"))
+    import desktop
+    from tkinter import filedialog, messagebox
+
+    marker = "PRIVATE-FIXTURE-DO-NOT-EXPORT"
+    workspace = tmp_path / marker
+    fake = SimpleNamespace(
+        workspace_initialized=lambda _: True,
+        workspace_status=lambda _: {"config": {"warnings": 2, "failures": 0, "diagnostics": [marker]},
+                                    "error": marker, "log_tail": [marker]},
+        build_provider_editor_state=lambda _: {"providers": [{"name": "sample"}], "roles": {}},
+        read_pipeline=lambda _: {}, read_platforms=lambda _: {})
+    monkeypatch.setitem(sys.modules, "workspace_ui", fake)
+    monkeypatch.setattr(desktop.Desktop, "_schedule_refresh", lambda self: None)
+    monkeypatch.setattr(messagebox, "askyesno", Mock(return_value=False))
+    monkeypatch.setattr(messagebox, "showerror", Mock())
+    monkeypatch.setattr(messagebox, "showinfo", Mock())
+    monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
+    errors = []
+    root.report_callback_exception = lambda *args: errors.append(args)
+
+    def find(parent, title):
+        for child in parent.winfo_children():
+            if isinstance(child, tk.Label) and child.cget("text") == title:
+                return child
+            found = find(child, title)
+            if found is not None:
+                return found
+
+    try:
+        app = desktop.Desktop(root, workspace, mode="live")
+        app._show_page("setup")
+        root.update()
+        secret = app._setup_provider_widgets["sample"]["api_key"]
+        secret.insert(0, marker)
+        field = next(w for w in app._setup_rule_widgets.values() if isinstance(w, tk.Entry))
+        field.insert("end", "9")
+        edited = field.get()
+        for action in (app.switch, app.refresh, lambda: app._show_page("health"), lambda: app._show_page("setup")):
+            action()
+            root.update()
+            assert not errors
+            if app.page_name == "setup":
+                secret = app._setup_provider_widgets["sample"]["api_key"]
+                assert secret.get() == marker and secret.cget("show") == "*"
+                assert next(w for w in app._setup_rule_widgets.values() if isinstance(w, tk.Entry)).get() == edited
+        assert not app._can_leave_workspace()
+        app._set_workspace(tmp_path / "other", save_preference=False)
+        assert app.workspace == workspace and app._draft.edits
+        app.close()
+        assert not app.destroyed
+        app.about(diagnostics=True)
+        root.update()
+        dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        target = tmp_path / "diagnostic.json"
+        monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **kw: str(target))
+        find(dialog, "Save diagnostics").action()
+        text = target.read_text()
+        assert marker not in text and str(tmp_path) not in text
+        report = json.loads(text)
+        assert report["configuration_warnings"] == 2
+        assert report["configuration_failures"] == 0
+        assert set(report) == {"format", "version", "desktop_build", "os", "runtime_bits", "python",
+                               "tk", "theme", "configuration_failures", "configuration_warnings"}
+        assert desktop.support_report({"config": {"failures": marker}}, False)["configuration_failures"] is None
+        app.about()
+        root.update()
+        dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        find(dialog, "Feedback").action()
+        root.update()
+        import case_dialogs
+        payload = json.loads(case_dialogs.feedback_text("Desktop", "Step", "Expected", "Actual"))
+        assert set(payload) == {"format", "area", "steps", "expected", "actual"}
+        case_dialogs._save_report(SimpleNamespace(win=dialog, ui=app), "feedback", "example")
+        assert target.read_text() == text and dialog.winfo_exists()
+        messagebox.showerror.assert_called_once()
+        dialog.destroy()
+        fake.read_pipeline = Mock(side_effect=ValueError(marker))
+        app.refresh()
+        assert not app._setup_rule_widgets and app._draft.edits
+        fake.read_pipeline = lambda _: {}
+        app.refresh()
+        assert app._setup_provider_widgets["sample"]["api_key"].get() == marker
+        messagebox.askyesno.return_value = True
+        app._discard_setup()
+        assert not app._draft.edits
+        assert not app._setup_provider_widgets["sample"]["api_key"].get()
+        assert not errors
+    finally:
+        root.destroy()
+
+
+def test_interrupted_exports_leave_no_partial_file(tmp_path, monkeypatch):
+    from bounty_hunter.local_cases import private_write
+    from standalone.native.workspace_ui import _atomic_write_private
+
+    target = tmp_path / "export.json"
+    original = tmp_path / "settings"
+    original.write_bytes(b"original")
+
+    def interrupted(_fd):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr(os, "fsync", interrupted)
+    with pytest.raises(OSError):
+        private_write(target, "partial")
+    with pytest.raises(OSError):
+        _atomic_write_private(original, b"changed")
+    assert original.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [original]
