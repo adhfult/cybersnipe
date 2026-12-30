@@ -179,21 +179,82 @@ def _setup_destination_present(path: Path, rel: str) -> bool:
     return True
 
 
+def _setup_example_roots() -> list[Path]:
+    """Trusted roots that may hold config/*.example.yaml (never CWD or parents)."""
+    roots: list[Path] = []
+    for root in (default_repo_root(), Path(__file__).resolve().parents[1]):
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _setup_example_dir() -> Path:
+    searched: list[str] = []
+    for root in _setup_example_roots():
+        config = root / "config"
+        searched.append(str(config))
+        try:
+            st = os.lstat(config)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _SetupError("cannot inspect example configs") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise _SetupError("example config directory must not be a symlink")
+        if stat.S_ISDIR(st.st_mode):
+            return config
+    raise _SetupError(
+        "missing example configs; searched: "
+        + ", ".join(searched)
+        + " (run setup from the packaged app or a source checkout)"
+    )
+
+
+def _setup_read_regular_bytes(path: Path, label: str, limit: int = 2 * 1024 * 1024) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise _SetupError(f"unreadable example config: {label}") from exc
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size > limit:
+            raise _SetupError(f"example config is not a regular file: {label}")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            data = stream.read(limit + 1)
+    except _SetupError:
+        raise
+    except OSError as exc:
+        raise _SetupError(f"unreadable example config: {label}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(data) > limit:
+        raise _SetupError(f"example config is too large: {label}")
+    return data
+
+
 def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
-    repo_root = default_repo_root()
+    config_dir = _setup_example_dir()
     examples: dict[str, tuple[Path, bytes]] = {}
     for name in _EXAMPLE_SECTIONS:
-        src = repo_root / "config" / f"{name}.example.yaml"
+        src = config_dir / f"{name}.example.yaml"
         try:
             st = os.lstat(src)
         except OSError as exc:
-            raise _SetupError(f"missing example config: {name}.example.yaml") from exc
+            raise _SetupError(f"missing example config: {name}.example.yaml in {config_dir}") from exc
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise _SetupError(f"example config is not a regular file: {name}.example.yaml")
-        try:
-            examples[name] = (src, src.read_bytes())
-        except OSError as exc:
-            raise _SetupError(f"unreadable example config: {name}.example.yaml") from exc
+        examples[name] = (src, _setup_read_regular_bytes(src, f"{name}.example.yaml"))
     return examples
 
 
@@ -235,8 +296,9 @@ def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
 def _setup_env_template(names: Sequence[str]) -> bytes:
     lines = [
         "# CyberSnipe environment variables (template).",
-        "# Copy to .env (on POSIX: cp .env.example .env && chmod 600 .env) for the",
-        "# systemd units, or export these variables in your shell for direct CLI use.",
+        "# Copy to .env and keep it private (on POSIX: cp .env.example .env && chmod 600 .env;",
+        "# on Windows restrict access to your user). The desktop app, direct CLI, and systemd",
+        "# units load it; alternatively export these variables in your shell for direct CLI use.",
         "# Keep real values local only; never commit real credentials or put secrets in YAML.",
         "# Each line below is intentionally empty.",
         "",
@@ -260,11 +322,18 @@ def _setup_create_dir(path: Path, label: str, *, parents: bool = False) -> None:
     try:
         os.chmod(path, 0o700)
     except OSError as exc:
-        raise _SetupError(f"cannot secure {label} permissions") from exc
+        if os.name == "posix":
+            raise _SetupError(f"cannot secure {label} permissions") from exc
 
 
 def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(str(path), flags, 0o600)
     except FileExistsError:
@@ -273,9 +342,14 @@ def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
         raise _SetupError(f"cannot create destination: {rel}") from None
     except OSError as exc:
         raise _SetupError(f"cannot create destination: {rel}") from exc
+    failed = False
     try:
         if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                if os.name == "posix":
+                    raise
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
@@ -283,15 +357,27 @@ def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
                 raise OSError("short write")
             view = view[written:]
     except OSError as exc:
+        failed = True
         raise _SetupError(f"cannot write destination: {rel}") from exc
+    except BaseException:
+        failed = True
+        raise
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if failed:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
     return True
 
 
 def _setup_next_steps(ws: Path) -> list[str]:
     return [
-        "Copy .env.example to .env (chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
+        "Copy .env.example to .env and keep it private (on POSIX: chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
         "Edit config/routing.yaml for providers/models; api_key_env variables are listed in .env.example.",
         "Edit config/harnesses.yaml for external CLI harnesses.",
         "Edit config/sandboxes.yaml for sandboxes and the browser_lp profile.",
@@ -305,8 +391,8 @@ def _setup_next_steps(ws: Path) -> list[str]:
 
 def _run_setup(args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
-    ws = _setup_workspace(getattr(args, "workspace", None))
     try:
+        ws = _setup_workspace(getattr(args, "workspace", None))
         examples = _setup_read_examples()
         env_names = _setup_env_names(examples)
         env_template = _setup_env_template(env_names)
@@ -474,12 +560,15 @@ def _run_doctor(args: argparse.Namespace) -> int:
     perm_note = f"workspace={ws} ({'exists' if ws_exists else 'not initialized'})"
     perm_status = "ok"
     if proxy_dir.is_dir():
-        mode = stat.S_IMODE(os.lstat(proxy_dir).st_mode)
-        if mode & 0o077:
-            perm_status = "warn"
-            perm_note += f"; proxy dir {proxy_dir} mode {oct(mode)} should be 0o700"
+        if os.name == "posix":
+            mode = stat.S_IMODE(os.lstat(proxy_dir).st_mode)
+            if mode & 0o077:
+                perm_status = "warn"
+                perm_note += f"; proxy dir {proxy_dir} mode {oct(mode)} should be 0o700"
+            else:
+                perm_note += f"; proxy dir mode {oct(mode)} ok"
         else:
-            perm_note += f"; proxy dir mode {oct(mode)} ok"
+            perm_note += f"; proxy dir {proxy_dir} exists (POSIX mode bits not enforced on this platform)"
     checks.append({"name": "workspace_and_proxy", "status": perm_status, "detail": perm_note})
 
     llama_url = _discover_llama_health_url(args.llama_url, workspace=ws)

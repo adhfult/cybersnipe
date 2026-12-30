@@ -112,11 +112,46 @@ def _is_socket(path: Path) -> bool:
 def _alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except (OSError, ValueError):
+            return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return False
+            handle = windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                windll.kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
+    return False
+
+
+def _signal_process(pid: int, *, force: bool = False) -> None:
+    if pid <= 0:
+        return
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
     try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ValueError):
-        return False
+        os.kill(pid, sig)
+    except (AttributeError, OSError, ValueError):
+        pass
 
 
 def _clear_socket_dir(sock: Path) -> None:
@@ -197,11 +232,8 @@ def ensure_proxy(
         if pid and _alive(pid) and verify_exclusive_socket_dir(sock):
             return True, f"{cdir.name}: already serving (pid {pid})"
         if pid and _alive(pid):
-            try:
-                os.kill(pid, signal.SIGTERM)
-                time.sleep(0.2)
-            except OSError:
-                pass
+            _signal_process(pid)
+            time.sleep(0.2)
         try:
             pidfile.unlink()
         except OSError:
@@ -240,6 +272,9 @@ def ensure_proxy(
 
     err_path = state / f"{_safe_name(cdir.name)}.stderr.log"
     cwd = cdir.parent.parent if cdir.parent.name == "cases" else cdir
+    popen_kwargs: dict[str, object] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     try:
         with err_path.open("wb") as err_fh:
             proc = subprocess.Popen(
@@ -249,7 +284,7 @@ def ensure_proxy(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=err_fh,
-                start_new_session=True,
+                **popen_kwargs,
             )
     except OSError as exc:
         return False, f"{cdir.name}: spawn failed: {exc}"
@@ -334,7 +369,12 @@ def health_check(
         return False, f"{cdir.name}: proxy pid {pid} is not alive"
     if not verify_exclusive_socket_dir(sock):
         return False, f"{cdir.name}: socket dir is not exclusive or socket missing at {sock}"
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if not hasattr(socket, "AF_UNIX"):
+        return False, f"{cdir.name}: AF_UNIX sockets are not supported on this platform"
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (AttributeError, OSError) as exc:
+        return False, f"{cdir.name}: cannot open AF_UNIX socket: {exc}"
     s.settimeout(timeout)
     try:
         s.connect(str(sock))
@@ -363,10 +403,7 @@ def stop_proxy(
         except (OSError, ValueError):
             pid = 0
     if pid and _alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        _signal_process(pid)
         proc = _SPAWNED_PROCS.pop(str(pidfile), None)
         if proc is not None:
             try:
@@ -377,10 +414,7 @@ def stop_proxy(
         while _alive(pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         if _alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            _signal_process(pid, force=True)
             if proc is not None:
                 try:
                     proc.wait(timeout=1.0)
@@ -426,10 +460,7 @@ def reap_stale_proxies(
         if name in keep_set and pid and _alive(pid):
             continue
         if pid and _alive(pid):
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+            _signal_process(pid)
         proc = _SPAWNED_PROCS.pop(str(pidfile), None)
         if proc is not None:
             try:

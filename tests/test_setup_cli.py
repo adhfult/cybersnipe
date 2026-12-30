@@ -3,9 +3,12 @@
 import json
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 from bounty_hunter import cli
+from bounty_hunter.core import settings
 from bounty_hunter.core.config import load_workspace_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -167,3 +170,187 @@ def test_setup_human_output_mentions_next_steps_and_safe_defaults(tmp_path, caps
     assert "Public report submission is never autonomous" in out
     assert "Maintenance page" in out
     assert "Lightpanda" in out
+
+
+class _WindowsLikeOS:
+    """Delegate to the real os module while reporting Windows-like behavior."""
+
+    def __init__(self, real, *, fail_chmod=False, fail_write=False):
+        self._real = real
+        self._fail_chmod = fail_chmod
+        self._fail_write = fail_write
+
+    @property
+    def name(self):
+        return "nt"
+
+    def chmod(self, *args, **kwargs):
+        if self._fail_chmod:
+            raise OSError("mode bits unsupported")
+        return self._real.chmod(*args, **kwargs)
+
+    def fchmod(self, *args, **kwargs):
+        if self._fail_chmod:
+            raise OSError("mode bits unsupported")
+        return self._real.fchmod(*args, **kwargs)
+
+    def write(self, *args, **kwargs):
+        if self._fail_write:
+            raise OSError("disk full")
+        return self._real.write(*args, **kwargs)
+
+    def __getattr__(self, attr):
+        return getattr(self._real, attr)
+
+
+def test_setup_uses_copied_packaged_layout_examples(tmp_path, monkeypatch, capsys):
+    app = tmp_path / "app"
+    (app / "config").mkdir(parents=True)
+    (app / "src" / "bounty_hunter" / "core").mkdir(parents=True)
+    (app / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    for name in EXAMPLE_SECTIONS:
+        data = (REPO_ROOT / "config" / f"{name}.example.yaml").read_bytes()
+        if name == "routing":
+            data += b"# packaged layout copy\n"
+        (app / "config" / f"{name}.example.yaml").write_bytes(data)
+    monkeypatch.setattr(settings, "__file__", str(app / "src" / "bounty_hunter" / "core" / "settings.py"))
+    assert settings.default_repo_root() == app
+
+    ws = tmp_path / "workspace"
+    rc, out, err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert len(payload["created"]) == 6
+    assert (ws / "config" / "routing.yaml").read_bytes().endswith(b"# packaged layout copy\n")
+    for name in EXAMPLE_SECTIONS:
+        assert (ws / "config" / f"{name}.yaml").is_file()
+    assert (ws / ".env.example").is_file()
+    assert (ws / "prompts").is_dir()
+
+
+def test_setup_missing_examples_reports_searched_paths_and_ignores_cwd(tmp_path, monkeypatch, capsys):
+    install = tmp_path / "site"
+    package = install / "bounty_hunter"
+    (package / "core").mkdir(parents=True)
+    monkeypatch.setattr(settings, "__file__", str(package / "core" / "settings.py"))
+    cwd = tmp_path / "cwd"
+    (cwd / "config").mkdir(parents=True)
+    for name in EXAMPLE_SECTIONS:
+        (cwd / "config" / f"{name}.example.yaml").write_text("pipeline: {}\n", encoding="utf-8")
+    monkeypatch.chdir(cwd)
+
+    ws = tmp_path / "workspace"
+    rc, out, _err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert "missing example configs" in payload["error"]
+    assert str(package / "config") in payload["error"]
+    assert str(cwd / "config") not in payload["error"]
+    assert not ws.exists()
+
+
+def test_setup_tolerates_unsupported_chmod_on_non_posix(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "os", _WindowsLikeOS(os, fail_chmod=True))
+    ws = tmp_path / "workspace"
+    rc, out, err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert len(payload["created"]) == 6
+    assert (ws / "config" / "routing.yaml").is_file()
+    assert (ws / ".env.example").is_file()
+
+
+def test_setup_keeps_posix_chmod_failure_strict(tmp_path, monkeypatch, capsys):
+    class _PosixOS(_WindowsLikeOS):
+        @property
+        def name(self):
+            return "posix"
+
+    posix_like = _PosixOS(os, fail_chmod=True)
+    monkeypatch.setattr(cli, "os", posix_like)
+    ws = tmp_path / "workspace"
+    rc, out, _err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert "permissions" in payload["error"]
+    assert not (ws / "config" / "pipeline.yaml").exists()
+
+
+def test_setup_cleans_up_partial_file_after_write_failure(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "os", _WindowsLikeOS(os, fail_write=True))
+    ws = tmp_path / "workspace"
+    rc, out, _err = _run_setup(capsys, "--workspace", str(ws), "--json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert "cannot write destination: config/pipeline.yaml" in payload["error"]
+    assert not (ws / "config" / "pipeline.yaml").exists()
+    assert not (ws / ".env.example").exists()
+
+
+def test_doctor_skips_posix_proxy_mode_check_on_non_posix(tmp_path, monkeypatch, capsys):
+    ws = tmp_path / "workspace"
+    proxy_dir = ws / "state" / "researcher-proxies"
+    proxy_dir.mkdir(parents=True)
+    os.chmod(proxy_dir, 0o755)
+    monkeypatch.setattr(cli, "os", _WindowsLikeOS(os))
+    rc = cli.main(["doctor", "--workspace", str(ws), "--json"])
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    checks = {c["name"]: c for c in payload["checks"]}
+    assert checks["workspace_and_proxy"]["status"] == "ok"
+    assert "should be 0o700" not in checks["workspace_and_proxy"]["detail"]
+
+
+def test_cli_imports_in_windows_like_environment(tmp_path):
+    script = """
+import builtins
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / "vendor"), str(root / "src")]
+msvcrt = types.ModuleType("msvcrt")
+msvcrt.LK_NBLCK = 0
+msvcrt.LK_UNLCK = 0
+msvcrt.locking = lambda *args, **kwargs: None
+sys.modules["msvcrt"] = msvcrt
+real_import = builtins.__import__
+blocked = {"resource", "fcntl", "termios", "pwd", "grp", "tty", "pty"}
+
+def guarded(name, *args, **kwargs):
+    if name.split(".")[0] in blocked:
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = guarded
+import bounty_hunter.cli as cli
+from bounty_hunter.browser import engine
+from bounty_hunter.core import (
+    checkpoint_chain,
+    checkpoints,
+    config_io,
+    diagnostics,
+    env,
+    plans,
+    provenance,
+    settings,
+)
+from bounty_hunter.core.locking import WorkspaceLock
+from bounty_hunter.sandboxes import bwrap, workspace
+from bounty_hunter.security import proxy_manager
+assert cli.build_parser() is not None
+assert WorkspaceLock(root / "ws", "demo").path.name == "demo.lock"
+assert engine.resource is None
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", script, str(REPO_ROOT)],
+        cwd=tmp_path,
+        check=True,
+    )

@@ -181,6 +181,13 @@ def _is_within(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
+def _chmod_mode(path: Path, mode: int) -> None:
+    """Apply POSIX mode bits strictly; mode bits are not enforced on Windows."""
+    if os.name != "posix":
+        return
+    os.chmod(path, mode)
+
+
 def check_bind_source(path: Path | str, protected: Iterable[Path | str], *, must_exist: bool = True) -> Path:
     """Validate a writable or readable bind source; return its absolute path or raise SandboxPolicyError.
 
@@ -558,7 +565,11 @@ class StandaloneBaseEnvironment(abc.ABC):
             try:
                 st = os.lstat(host_cwd_file)
                 if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_size <= 4096:
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_BINARY", 0)
+                    )
                     fd = os.open(host_cwd_file, flags)
                     try:
                         raw_cwd = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
@@ -809,7 +820,7 @@ class _BubblewrapMixin:
             raise SandboxPolicyError(f"proxy socket missing: {path}: {exc}") from None
         if not stat.S_ISSOCK(st.st_mode):
             raise SandboxPolicyError(f"proxy socket is not a socket: {path}")
-        if st.st_uid != os.getuid():
+        if os.name == "posix" and st.st_uid != os.getuid():
             raise SandboxPolicyError(f"proxy socket is not owned by us: {path}")
         try:
             siblings = [e for e in os.listdir(path.parent) if e != path.name]
@@ -832,10 +843,10 @@ class _BubblewrapMixin:
         st = os.lstat(task_dir)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise SandboxPolicyError(f"task directory is not a real directory: {task_dir}")
-        if st.st_uid != os.getuid():
+        if os.name == "posix" and st.st_uid != os.getuid():
             raise SandboxPolicyError(f"task directory is not owned by us: {task_dir}")
         if stat.S_IMODE(st.st_mode) != 0o700:
-            os.chmod(task_dir, 0o700)
+            _chmod_mode(task_dir, 0o700)
 
     def _assert_intact(self) -> None:
         if self._cleaned or self.host_task_dir is None:
@@ -847,11 +858,11 @@ class _BubblewrapMixin:
                 self._validate_proxy_socket(self._proxy_socket)
             except SandboxPolicyError as exc:
                 raise SandboxIsolationError(str(exc)) from None
-        uid = os.getuid()
+        uid = os.getuid() if os.name == "posix" else None
         try:
             if self.host_tmp is not None:
                 self.host_tmp.mkdir(parents=True, exist_ok=True)
-                os.chmod(self.host_tmp, 0o700)
+                _chmod_mode(self.host_tmp, 0o700)
         except OSError:
             pass
         for d in (self._state_root, self.host_task_dir, self.host_workspace, self.host_home, self.host_tmp):
@@ -859,7 +870,7 @@ class _BubblewrapMixin:
                 st = os.lstat(d)  # type: ignore[arg-type]
             except OSError as exc:
                 raise SandboxIsolationError(f"sandbox directory unusable: {d}: {exc}") from None
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            if not stat.S_ISDIR(st.st_mode) or (uid is not None and st.st_uid != uid):
                 raise SandboxIsolationError(f"sandbox directory replaced or not owned by us: {d}")
             try:
                 check_bind_source(d, self._protected)  # type: ignore[arg-type]
@@ -921,7 +932,12 @@ class _BubblewrapMixin:
         self._assert_intact()
         argv = self._argv_prefix() + _bash_argv(cmd_string, login)
         try:
-            return _spawn(argv, stdin_data, env=_host_env(self._proxy_socket), start_new_session=True)
+            return _spawn(
+                argv,
+                stdin_data,
+                env=_host_env(self._proxy_socket),
+                start_new_session=(os.name == "posix"),
+            )
         except OSError as exc:
             raise SandboxIsolationError(f"bubblewrap failed to start: {exc}") from None
 
@@ -933,9 +949,15 @@ class _BubblewrapMixin:
         return result
 
     def _kill_process(self, proc: subprocess.Popen) -> None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+        killpg = getattr(os, "killpg", None)
+        killed = False
+        if killpg is not None:
+            try:
+                killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                killed = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not killed:
             try:
                 proc.kill()
             except (ProcessLookupError, PermissionError, OSError):
@@ -1051,15 +1073,38 @@ def _live_holders(tmp: Path, exclude: int | None = None) -> list[int]:
 
 
 def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    if pid <= 0:
         return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return False
+            handle = windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                windll.kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
+    return False
 
 
 def _claim_tmp(tmp: Path) -> None:
@@ -1109,7 +1154,7 @@ def _allocate_task_dir(task_dir: Path, task_id: str) -> None:
     if not stat.S_ISDIR(st.st_mode) or os.path.islink(task_dir):
         raise SandboxPolicyError(f"task directory is not a real directory: {task_dir}")
     if stat.S_IMODE(st.st_mode) != 0o700:
-        os.chmod(task_dir, 0o700)
+        _chmod_mode(task_dir, 0o700)
 
 
 def _remove_created(created: Iterable[Path]) -> None:

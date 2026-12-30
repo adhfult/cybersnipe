@@ -76,7 +76,9 @@ def _ensure_private_dir(path: Path, mode: int = 0o700) -> None:
     try:
         os.chmod(path, mode)
     except OSError as exc:
-        raise ValueError("unable to secure private directory permissions") from exc
+        # Windows only maps a read-only bit, not POSIX mode bits; POSIX stays strict.
+        if os.name == "posix":
+            raise ValueError("unable to secure private directory permissions") from exc
 
 
 def _read_regular_bytes(path: Path, limit: int = 1024 * 1024) -> bytes:
@@ -87,7 +89,8 @@ def _read_regular_bytes(path: Path, limit: int = 1024 * 1024) -> bytes:
         raise ValueError("refusing non-regular file")
     if info.st_size > limit:
         raise ValueError("file is too large")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -124,12 +127,17 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
             raise ValueError("refusing non-regular destination")
     token = os.urandom(8).hex()
     temp = path.with_name(f".{path.name}.tmp-{token}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_BINARY", 0))
     fd = None
     try:
         fd = os.open(temp, flags, mode)
         if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                if os.name == "posix":
+                    raise
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
@@ -172,7 +180,7 @@ def load_workspace_preference():
             return None
         if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
             return None
-        if stat.S_IMODE(dir_info.st_mode) & 0o077:
+        if os.name == "posix" and stat.S_IMODE(dir_info.st_mode) & 0o077:
             return None
         target = directory / "workspace.json"
         try:
@@ -181,10 +189,13 @@ def load_workspace_preference():
             return None
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             return None
-        if info.st_nlink != 1 or info.st_size > 64 * 1024:
+        if info.st_size > 64 * 1024:
             return None
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            return None
+        if os.name == "posix":
+            if info.st_nlink != 1:
+                return None
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                return None
         raw = _read_regular_bytes(target, 64 * 1024)
         data = json.loads(raw.decode("utf-8"))
     except Exception:
@@ -228,13 +239,328 @@ def save_workspace_preference(path) -> Path:
 # Workspace initialization
 # ---------------------------------------------------------------------------
 
+_SETUP_EXAMPLE_SECTIONS = ("pipeline", "routing", "platforms", "harnesses", "sandboxes")
+_SETUP_ENV_FIELDS = ("api_key_env", "api_token_env", "pat_env",
+                     "webhook_url_env", "webhook_token_env")
+
+
+class _WorkspaceSetupError(Exception):
+    """Expected, user-facing workspace setup failure."""
+
+
+def _setup_workspace_path(ws) -> Path:
+    raw = str(ws).strip() if ws is not None else ""
+    if not raw:
+        raw = os.environ.get("BOUNTY_WORKSPACE", "").strip() or "~/bounty-workspace"
+    return Path(os.path.abspath(str(Path(raw).expanduser())))
+
+
+def _setup_app_roots() -> list[Path]:
+    """Return trusted roots that may contain config/*.example.yaml."""
+    module = Path(__file__).resolve()
+    roots = [module.parent]
+    # Source checkout layout: standalone/native/workspace_ui.py.
+    if module.parent.name == "native" and module.parent.parent.name == "standalone":
+        roots.append(module.parent.parent.parent)
+    result = []
+    for root in roots:
+        if root not in result:
+            result.append(root)
+    return result
+
+
+def _setup_example_dir() -> Path:
+    for root in _setup_app_roots():
+        config = root / "config"
+        try:
+            info = os.lstat(config)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _WorkspaceSetupError("cannot inspect example configs") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise _WorkspaceSetupError("example config directory must not be a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        return config
+    raise _WorkspaceSetupError("missing example configs")
+
+
+def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
+    config_dir = _setup_example_dir()
+    examples: dict[str, tuple[Path, bytes]] = {}
+    for name in _SETUP_EXAMPLE_SECTIONS:
+        src = config_dir / f"{name}.example.yaml"
+        try:
+            info = os.lstat(src)
+        except OSError as exc:
+            raise _WorkspaceSetupError(f"missing example config: {name}.example.yaml") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise _WorkspaceSetupError(f"example config is not a regular file: {name}.example.yaml")
+        try:
+            data = _read_regular_bytes(src, 2 * 1024 * 1024)
+        except (OSError, ValueError) as exc:
+            raise _WorkspaceSetupError(f"unreadable example config: {name}.example.yaml") from exc
+        examples[name] = (src, data)
+    return examples
+
+
+def _setup_env_names_from_text(text: str) -> set[str]:
+    names: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        if not sep or key.strip() not in _SETUP_ENV_FIELDS:
+            continue
+        value = value.strip()
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            end = value.find(quote, 1)
+            value = (value[1:end] if end != -1 else value[1:]).strip()
+        elif value:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        if value:
+            names.add(value)
+    return names
+
+
+def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
+    try:
+        yaml_module = _yaml()
+    except Exception:
+        yaml_module = None
+    if yaml_module is None:
+        names: set[str] = set()
+        for name in ("pipeline", "routing", "platforms"):
+            try:
+                text = examples[name][1].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml") from exc
+            names.update(_setup_env_names_from_text(text))
+        return sorted(names)
+    parsed: dict[str, dict] = {}
+    for name in ("pipeline", "routing", "platforms"):
+        try:
+            data = yaml_module.safe_load(examples[name][1].decode("utf-8"))
+        except Exception:
+            raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml") from None
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml")
+        parsed[name] = data
+
+    names = set()
+
+    def add(value) -> None:
+        if isinstance(value, str) and value.strip():
+            names.add(value.strip())
+
+    providers = parsed["routing"].get("providers") or {}
+    if isinstance(providers, dict):
+        for pcfg in providers.values():
+            if isinstance(pcfg, dict):
+                add(pcfg.get("api_key_env"))
+
+    platforms = parsed["platforms"].get("platforms") or {}
+    if isinstance(platforms, dict):
+        for pcfg in platforms.values():
+            if isinstance(pcfg, dict):
+                add(pcfg.get("api_token_env"))
+                add(pcfg.get("pat_env"))
+
+    notifications = parsed["pipeline"].get("notifications") or {}
+    if isinstance(notifications, dict):
+        add(notifications.get("webhook_url_env"))
+        add(notifications.get("webhook_token_env"))
+    return sorted(names)
+
+
+def _setup_env_template(names) -> bytes:
+    lines = [
+        "# CyberSnipe environment variables (template).",
+        "# Copy to .env (on POSIX: cp .env.example .env && chmod 600 .env) for the",
+        "# systemd units, or export these variables in your shell for direct CLI use.",
+        "# Keep real values local only; never commit real credentials or put secrets in YAML.",
+        "# Each line below is intentionally empty.",
+        "",
+    ]
+    lines.extend(f"{name}=" for name in names)
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _setup_dir_state(path: Path, label: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _WorkspaceSetupError(f"cannot inspect {label}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise _WorkspaceSetupError(f"{label} must not be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        raise _WorkspaceSetupError(f"{label} must be a directory")
+    return True
+
+
+def _setup_destination_present(path: Path, rel: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _WorkspaceSetupError(f"cannot inspect destination: {rel}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise _WorkspaceSetupError(f"refusing non-regular destination: {rel}")
+    return True
+
+
+def _setup_create_dir(path: Path, label: str, *, parents: bool = False) -> None:
+    try:
+        if parents:
+            os.makedirs(str(path), mode=0o700, exist_ok=True)
+        else:
+            os.mkdir(str(path), 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise _WorkspaceSetupError(f"cannot create {label}") from exc
+    if not _setup_dir_state(path, label):
+        raise _WorkspaceSetupError(f"cannot create {label}")
+    try:
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        if os.name == "posix":
+            raise _WorkspaceSetupError(f"cannot secure {label} permissions") from exc
+
+
+def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_BINARY", 0))
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        if _setup_destination_present(path, rel):
+            return False
+        raise _WorkspaceSetupError(f"cannot create destination: {rel}") from None
+    except OSError as exc:
+        raise _WorkspaceSetupError(f"cannot create destination: {rel}") from exc
+    failed = False
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                if os.name == "posix":
+                    raise
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+    except OSError as exc:
+        failed = True
+        raise _WorkspaceSetupError(f"cannot write destination: {rel}") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if failed:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return True
+
+
+def _setup_next_steps(ws: Path) -> list[str]:
+    return [
+        "Copy .env.example to .env (chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
+        "Edit config/routing.yaml for providers/models; api_key_env variables are listed in .env.example.",
+        "Edit config/harnesses.yaml for external CLI harnesses.",
+        "Edit config/sandboxes.yaml for sandboxes and the browser_lp profile.",
+        f"Run: ./CyberSnipe doctor --workspace {ws} (or bounty-hunter doctor if installed on PATH).",
+        f"Preview commands: ./CyberSnipe sync, status, board, prompt show (use --workspace {ws}).",
+        "Autonomy stays off until explicitly enabled: dispatch_enabled=false, cron_paused=true, allow_active_testing_default=false.",
+        "Public report submission is never autonomous; independent review and explicit owner approval are required.",
+        "Browser automation is separate from the GUI Maintenance page; Lightpanda/Chromium binaries are external.",
+    ]
+
+
+def _initialize_workspace_builtin(ws: Path) -> dict:
+    """Self-contained equivalent of ``bounty-hunter setup --json`` (no CLI import)."""
+    try:
+        examples = _setup_read_examples()
+        env_names = _setup_env_names(examples)
+        env_template = _setup_env_template(env_names)
+        ws_exists = _setup_dir_state(ws, "workspace")
+        config_dir = ws / "config"
+        prompts_dir = ws / "prompts"
+        config_exists = _setup_dir_state(config_dir, "workspace/config")
+        prompts_exists = _setup_dir_state(prompts_dir, "workspace/prompts")
+
+        planned_files: list[tuple[str, Path, bytes]] = []
+        for name in _SETUP_EXAMPLE_SECTIONS:
+            rel = f"config/{name}.yaml"
+            planned_files.append((rel, ws / rel, examples[name][1]))
+        planned_files.append((".env.example", ws / ".env.example", env_template))
+
+        skipped: list[str] = []
+        to_create: list[tuple[str, Path, bytes]] = []
+        for rel, dest, data in planned_files:
+            if _setup_destination_present(dest, rel):
+                skipped.append(rel)
+            else:
+                to_create.append((rel, dest, data))
+        planned = [rel for rel, _dest, _data in to_create]
+        created: list[str] = []
+        if not ws_exists:
+            _setup_create_dir(ws, "workspace", parents=True)
+        if not config_exists:
+            _setup_create_dir(config_dir, "workspace/config")
+        if not prompts_exists:
+            _setup_create_dir(prompts_dir, "workspace/prompts")
+        for rel, dest, data in to_create:
+            if _setup_write_new(dest, rel, data):
+                created.append(rel)
+            else:
+                skipped.append(rel)
+    except _WorkspaceSetupError as exc:
+        return {"ok": False, "workspace": str(ws), "error": str(exc)}
+    except (OSError, ValueError):
+        return {
+            "ok": False,
+            "workspace": str(ws),
+            "error": "setup failed: workspace or config files could not be read or written",
+        }
+    return {
+        "ok": True,
+        "workspace": str(ws),
+        "dry_run": False,
+        "created": created,
+        "skipped": skipped,
+        "planned": planned,
+        "env_example": ".env.example",
+        "safe_defaults": {
+            "dispatch_enabled": False,
+            "cron_paused": True,
+            "allow_active_testing_default": False,
+        },
+        "next_steps": _setup_next_steps(ws),
+    }
+
+
 def initialize_workspace(ws) -> dict:
-    """Create a safe workspace through the CLI setup command without overwriting."""
-    path = Path(os.path.abspath(str(Path(ws).expanduser())))
+    """Create a safe workspace through the CLI when available, else a built-in fallback."""
+    path = _setup_workspace_path(ws)
     try:
         from bounty_hunter.cli import main as cli_main
     except Exception:
-        return {"ok": False, "workspace": str(path), "error": "workspace setup helper unavailable"}
+        return _initialize_workspace_builtin(path)
     stdout = io.StringIO()
     stderr = io.StringIO()
     code = 0
@@ -245,14 +571,14 @@ def initialize_workspace(ws) -> dict:
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
     except Exception:
-        return {"ok": False, "workspace": str(path), "error": "workspace setup failed"}
+        return _initialize_workspace_builtin(path)
     payload = None
     try:
         payload = json.loads(stdout.getvalue())
     except Exception:
         payload = None
     if not isinstance(payload, dict):
-        return {"ok": False, "workspace": str(path), "error": "workspace setup returned no result"}
+        return _initialize_workspace_builtin(path)
     payload.setdefault("workspace", str(path))
     if code != 0 or payload.get("ok") is not True:
         payload["ok"] = False
@@ -293,6 +619,8 @@ def _config_dir(ws, *, create=False):
             return None
         try:
             os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
         except OSError as exc:
             raise ValueError("unable to create config directory") from exc
         try:
@@ -309,7 +637,8 @@ def _config_dir(ws, *, create=False):
         try:
             os.chmod(directory, 0o700)
         except OSError as exc:
-            raise ValueError("unable to secure config directory") from exc
+            if os.name == "posix":
+                raise ValueError("unable to secure config directory") from exc
     return directory
 
 
@@ -826,6 +1155,8 @@ def _state_dir(ws, *, create=False):
             return None
         try:
             os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
         except OSError as exc:
             raise ValueError("unable to create state directory") from exc
         try:

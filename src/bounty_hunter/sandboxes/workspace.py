@@ -18,6 +18,13 @@ from bounty_hunter.security import scope_client
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
+def _chmod_private(path: Path, mode: int) -> None:
+    """Apply POSIX mode bits strictly; mode bits are not enforced on Windows."""
+    if os.name != "posix":
+        return
+    os.chmod(path, mode)
+
+
 @dataclass(frozen=True)
 class CaseWorkspace:
     """Validated per-case directory layout under ``<workspace_root>/cases/<case_id>``."""
@@ -84,7 +91,7 @@ class WorkspaceManager:
         if not os.path.lexists(target):
             tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{cid}-", dir=self.cases_root))
             try:
-                os.chmod(tmp_dir, 0o700)
+                _chmod_private(tmp_dir, 0o700)
                 for sub in ("findings", "review", "evidence"):
                     sub_path = tmp_dir / sub
                     os.mkdir(sub_path, 0o700)
@@ -99,10 +106,11 @@ class WorkspaceManager:
 
         validated = check_bind_source(target, self.protected_paths)
         st = os.lstat(validated)
-        if st.st_uid != os.getuid():
-            raise SandboxPolicyError(f"case directory not owned by current user: {validated}")
-        if stat.S_IMODE(st.st_mode) != 0o700:
-            os.chmod(validated, 0o700)
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                raise SandboxPolicyError(f"case directory not owned by current user: {validated}")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                _chmod_private(validated, 0o700)
 
         for sub in ("findings", "review", "evidence"):
             sub_path = validated / sub
@@ -156,7 +164,7 @@ class WorkspaceManager:
         target = Path(helpers_dir) if helpers_dir is not None else (self.workspace_root / "helpers")
         target = check_bind_source(target, self.protected_paths, must_exist=False)
         target.mkdir(parents=True, exist_ok=True)
-        os.chmod(target, 0o755)
+        _chmod_private(target, 0o755)
         check_bind_source(target, self.protected_paths)
 
         src_scope_client = Path(scope_client.__file__).resolve(strict=True)
@@ -173,10 +181,10 @@ class WorkspaceManager:
             if os.path.lexists(dst):
                 if os.path.islink(dst):
                     raise SandboxPolicyError(f"refusing symlink in helpers dir: {dst}")
-                os.chmod(dst, 0o644)
+                _chmod_private(dst, 0o644)
             tmp_dst = target / f".{name}.tmp.{os.getpid()}"
             tmp_dst.write_bytes(data)
-            os.chmod(tmp_dst, 0o444)
+            _chmod_private(tmp_dst, 0o444)
             os.replace(tmp_dst, dst)
 
         return target

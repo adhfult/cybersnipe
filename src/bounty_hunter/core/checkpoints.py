@@ -75,7 +75,15 @@ def _snapshot(root):
 
 
 def _append(path, line, first):
-    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_APPEND | os.O_NONBLOCK
+    if os.name != "posix":
+        raise ValueError("POSIX permissions required")
+    flags = (
+        os.O_WRONLY
+        | os.O_NOFOLLOW
+        | os.O_APPEND
+        | os.O_NONBLOCK
+        | getattr(os, "O_BINARY", 0)
+    )
     if first:
         flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(path, flags, 0o600)
