@@ -89,14 +89,18 @@ def _mask(radius):
                        for x in range(radius)) for y in range(radius))
 
 
-def corners(frame, outer, radius=16):
-    """Soften a padded panel without putting its contents in a second layout manager."""
-    inner = rgb(frame.cget("background"))
+@lru_cache(maxsize=64)
+def _corner_pixels(outer, inner, radius, side):
     mask = _mask(radius)
+    rows = mask[::-1] if side & 2 else mask
+    return b"".join(mix(rgb(outer), rgb(inner), a) for row in rows
+                    for a in (row[::-1] if side & 1 else row))
+
+
+def corners(frame, outer, radius=16):
+    """Cache the pixel data, never Tk objects tied to a specific window."""
     for side, anchor in enumerate(("nw", "ne", "sw", "se")):
-        rows = mask[::-1] if side & 2 else mask
-        pixels = b"".join(mix(rgb(outer), inner, a) for row in rows
-                          for a in (row[::-1] if side & 1 else row))
+        pixels = _corner_pixels(outer, frame.cget("background"), radius, side)
         photo = ppm(frame, radius, radius, pixels)
         corner = tk.Label(frame, image=photo, bd=0, padx=0, pady=0, highlightthickness=0)
         corner.image = photo
@@ -125,9 +129,10 @@ class Pill(tk.Label):
 
     def __init__(self, ui, parent, title, action, primary=False, enabled=True, compact=False):
         self.face = font.Font(root=ui.root, family=ui.family, size=-13, weight="bold")
-        self.base = ui.accent if primary else ui.soft
-        self.hover = ui.hover if primary else ui.edge
         self.outer = parent.cget("background")
+        neutral = ui.card if self.outer == ui.soft or (ui.light and self.outer == ui.page) else ui.soft
+        self.base = ui.accent if primary and enabled else neutral
+        self.hover = ui.hover if primary else ui.edge
         self.motion = ui.motion
         self.height = 34 if compact else 38
         self.value = self.velocity = self.target = 0.0
@@ -233,6 +238,8 @@ class Scroll:
 
     def wheel(self, event):
         widget = event.widget
+        if isinstance(widget, tk.Text) and widget["state"] == "disabled" and widget.yview() == (0.0, 1.0):
+            widget = widget.master
         while widget is not self.canvas:
             if widget is None or isinstance(widget, (tk.Text, tk.Listbox, ttk.Combobox)):
                 return
@@ -269,6 +276,93 @@ def brand(ui, parent):
     ui.label(badge, "Beta", 12, ui.blue, "bold").pack()
 
 
+def landscape(ui, parent, title, caption, *, height=118, width=1):
+    """Keep the landscape at its original scale and extend the solid sky to the left."""
+    sky = tk.Canvas(parent, width=width, height=height, highlightthickness=0, bd=0, bg="#101935")
+    scene = sky.create_image(0, 0, anchor="se", image=ui.scene)
+    sky.create_text(28, height // 2 - 16, anchor="w", text=title,
+                    font=(ui.family, -28, "bold"), fill="#fafaff")
+    sky.create_text(29, height // 2 + 21, anchor="w", text=caption,
+                    font=(ui.family, -15), fill="#d6dbf7")
+    outer = parent.cget("background")
+    # Only mask the outside of each arc. The image shows through on the inside.
+    corners = []
+    for dx in (1, -1):
+        for dy in (1, -1):
+            arc = [(dx * 18 * (1 - math.cos(t / 10)),
+                    dy * 18 * (1 - math.sin(t / 10))) for t in range(17)]
+            item = sky.create_polygon([(0, 0), *arc], fill=outer, outline=outer)
+            corners.append((item, dx, dy))
+
+    # Animate the scenery only on navigation. Status refreshes stay still.
+    drift = 18 if ui.motion and getattr(ui, "entering_page", False) else 0
+    start = time.monotonic()
+    job = None
+
+    def settle():
+        nonlocal drift, job
+        remaining = max(0, 1 - (time.monotonic() - start) / .32)
+        drift = round(18 * remaining ** 3)
+        position(sky.winfo_width(), sky.winfo_height())
+        job = sky.after(16, settle) if drift else None
+
+    def position(w, h):
+        sky.coords(scene, w + drift, h + max(0, 140 - h))
+
+    def resize(event):
+        position(event.width, event.height)
+        for item, dx, dy in corners:
+            x, y = sky.coords(item)[:2]
+            sky.move(item, (event.width if dx < 0 else 0) - x, (event.height if dy < 0 else 0) - y)
+
+    sky.bind("<Configure>", resize)
+    if drift:
+        job = sky.after(16, settle)
+        sky.bind("<Destroy>", lambda _: sky.after_cancel(job) if job else None)
+    return sky
+
+
+# Each path is drawn inside the same 32-pixel tile.
+_ICONS = {
+    "folder": [(7, 11, 7, 9, 14, 9, 16, 11, 25, 11, 25, 23, 7, 23, 7, 11), (7, 14, 25, 14)],
+    "layers": [(6, 12, 16, 7, 26, 12, 16, 17, 6, 12), (7, 16, 16, 21, 25, 16), (7, 20, 16, 25, 25, 20)],
+    "pulse": [(5, 17, 10, 17, 14, 7, 18, 25, 22, 14, 24, 17, 27, 17)],
+    "shield": [(16, 6, 24, 9, 24, 16, 22, 21, 16, 26, 10, 21, 8, 16, 8, 9, 16, 6)],
+    "list": [(8, 10, 9, 10), (8, 16, 9, 16), (8, 22, 9, 22),
+             (14, 10, 24, 10), (14, 16, 24, 16), (14, 22, 21, 22)],
+    "report": [(9, 7, 19, 7, 24, 12, 24, 25, 9, 25, 9, 7), (19, 7, 19, 12, 24, 12),
+               (13, 16, 20, 16), (13, 20, 18, 20)],
+    "key": [(15, 17, 7, 25, 7, 20), (11, 21, 14, 24)],
+}
+
+
+def heading(ui, parent, title, symbol):
+    row = tk.Frame(parent, bg=ui.card)
+    row.pack(fill="x", pady=(0, 8))
+    ink = ui.blue
+    tile = card(row, ui.chip, radius=10, padx=5, pady=5)
+    tile.pack(side="left", padx=(0, 10))
+    icon = tk.Canvas(tile, width=22, height=22, bg=tile["bg"], highlightthickness=0)
+    icon.pack()
+    for points in _ICONS[symbol]:
+        icon.create_line(*(n - 5 for n in points), fill=ink, width=2, capstyle="round", joinstyle="round")
+    if symbol == "key":
+        icon.create_oval(9, 2, 20, 13, width=2, outline=ink)
+    ui.label(row, title, 17, weight="bold").pack(side="left")
+    return row
+
+
+def stats(ui, parent, items):
+    grid = tk.Frame(parent, bg=ui.page)
+    grid.pack(fill="x", pady=(0, 14))
+    for index, (name, value, color) in enumerate(items):
+        grid.columnconfigure(index, weight=1, uniform="stat")
+        cell = ui.card_frame(grid, padx=17, pady=13)
+        cell.grid(row=0, column=index, sticky="nsew", padx=(12 if index else 0, 0))
+        ui.label(cell, name, 13, ui.muted).pack(anchor="w")
+        ui.label(cell, value, 21, color, "bold", wraplength=170, justify="left").pack(anchor="w", pady=(4, 0))
+
+
 def onboarding(ui):
     top = tk.Frame(ui.panel, bg=ui.page)
     top.pack(fill="x", padx=30, pady=(22, 0))
@@ -281,19 +375,8 @@ def onboarding(ui):
     center.rowconfigure(0, weight=1)
     sheet = card(center, ui.card, radius=26, padx=16, pady=16)
     sheet.grid(row=0, column=0)
-    art = tk.Canvas(sheet, width=748, height=148, highlightthickness=0, bg="#101935")
-    art.pack()
-    art.create_image(-100, 0, anchor="nw", image=ui.scene)
-    art.create_text(28, 53, anchor="w", text="Welcome to CyberSnipe",
-                    font=(ui.family, -29, "bold"), fill="#fafaff")
-    art.create_text(28, 96, anchor="w", text="Choose a home for your workspace.",
-                    font=(ui.family, -16), fill="#d6dbf7")
-    # Mask only the outside of each arc so the underlying sky stays visible.
-    for x, dx in ((0, 1), (748, -1)):
-        for y, dy in ((0, 1), (148, -1)):
-            arc = [(x + dx * 17 * (1 - math.cos(t / 10)),
-                    y + dy * 17 * (1 - math.sin(t / 10))) for t in range(17)]
-            art.create_polygon([(x, y), *arc], fill=ui.card, outline=ui.card)
+    landscape(ui, sheet, "Welcome to CyberSnipe", "Choose a home for your workspace.",
+              width=748, height=148).pack()
     content = tk.Frame(sheet, bg=ui.card)
     content.pack(fill="x", padx=17, pady=(22, 14))
     ui.label(content, "Workspace folder", 18, weight="bold").pack(anchor="w")
