@@ -7,7 +7,8 @@ real workspace (default `~/bounty-workspace`; the selected workspace is saved
 in `~/.cybersnipe/workspace.json`) with onboarding to create or select one. It
 bundles Python, SQLite, Tk, fonts, PyYAML and the full CyberSnipe application
 code. A tester needs no terminal, Python installation, administrator access,
-Hermes profile or API key to use the local dashboard and sample workflow.
+Hermes profile, API key or local server/AI model to use the local dashboard and
+sample workflow.
 
 ### Product workflow
 
@@ -16,8 +17,11 @@ Hermes profile or API key to use the local dashboard and sample workflow.
    `~/bounty-workspace`; the preference is persisted in
    `~/.cybersnipe/workspace.json`.
 3. Open **Setup** to configure providers, models and roles, platforms and
-   rules, and pipeline/discovery lanes, and to enter API keys. API keys are
-   stored only in the workspace `.env` (mode `0600`), never in YAML.
+   rules, and pipeline/discovery lanes, and to enter API keys. **Add provider**
+   offers presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and custom
+   OpenAI-compatible endpoints (`OPENAI_API_KEY`, `OPENCODE_API_KEY`,
+   `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`). API keys are stored only in
+   the workspace `.env` (mode `0600`), never in YAML.
 4. Open **Autonomy** and choose **Start** to run an autonomous campaign
    (scope sync, discovery lanes, lead qualification/ranking, case/task enqueue
    and orchestrator drain). **Stop** ends the running campaign loop. Starting
@@ -48,8 +52,11 @@ not make model calls, contact targets or grant approval to submit anything.
 
 - **Setup**: edit providers/models/roles (`config/routing.yaml`), platforms
   and rules (`config/platforms.yaml`), and pipeline/discovery settings
-  (`config/pipeline.yaml`). API keys entered here are stored only in the
-  workspace `.env` (mode `0600`) and never in YAML.
+  (`config/pipeline.yaml`). **Add provider** includes presets for OpenAI,
+  OpenCode, OpenCode Go, RouterPlus and a custom OpenAI-compatible endpoint
+  (with `x-opencode-session` added automatically for OpenCode Go). API keys
+  entered here are stored only in the workspace `.env` (mode `0600`) and never
+  in YAML.
 - **Autonomy**: **Start** and **Stop** the autonomous campaign, view the live
   activity log, and inspect task and finding metrics. Start requires explicit
   confirmation; Stop ends the active loop and never submits reports.
@@ -154,7 +161,7 @@ no secrets, leaves dispatch and active testing off, and does not create
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`); local llama.cpp needs no key. The GUI **Setup** page stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server or local AI/model is required: the default example routing uses cloud providers, `local_llama_server` is used only if the operator configures and runs it, and unused or optional providers do not block readiness. Commented examples cover OpenAI, OpenCode, OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints; the GUI **Setup** page provides presets for them and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
@@ -286,13 +293,18 @@ the sample workflow remain available by default.
 - Network access for sync, intel feeds and model APIs.
 - A workspace created by GUI onboarding or `setup`, with the example configs,
   `.env.example` variable template and `prompts/`.
-- API and model credentials configured in the GUI **Setup** page (stored only
-  in the workspace `.env`, mode `0600`) or supplied through environment
-  variables referenced by the workspace configuration. The GUI and direct CLI
+- API and model credentials configured in the GUI **Setup** page (OpenAI,
+  OpenCode, OpenCode Go, RouterPlus or a custom OpenAI-compatible endpoint;
+  stored only in the workspace `.env`, mode `0600`) or supplied through
+  environment variables referenced by the workspace configuration. The GUI and direct CLI
   load the workspace `.env` (existing environment variables take precedence);
   systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. `setup`
   creates only `.env.example`, never `.env`; never commit real values.
-- Model accounts and keys for LLM-backed roles.
+- Model accounts and keys for LLM-backed roles. No local server or local
+  AI/model is required; the default example routing uses cloud providers, local
+  `llama.cpp` (`local_llama_server`) is optional and used only if configured
+  and run by the operator, and unused or optional providers do not block
+  readiness.
 - Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
   unpinned source assets fail closed.
 - Browser binaries (`Lightpanda` or `Chromium`) and external tools such as

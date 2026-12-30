@@ -254,6 +254,43 @@ class ProviderAdapterTests(unittest.TestCase):
         self.assertIn("x-title", or_req.headers)
         self.assertEqual(or_req.body.get("provider"), {"order": ["DeepInfra"], "allow_fallbacks": False})
 
+    def test_opencode_zen_preset_injects_session_header_and_bearer_auth(self) -> None:
+        def handler(req: _RecordedRequest) -> tuple[int, dict[str, str], Any]:
+            return (
+                200,
+                {},
+                {
+                    "model": "test-model",
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+
+        srv = _LoopbackServer(handler)
+        self.addCleanup(srv.close)
+
+        with mock.patch.dict(os.environ, {"TEST_OC_ZEN_KEY": "secret-oc-zen-key"}):
+            provider = OpenAICompatProvider(
+                ProviderConfig(
+                    name="opencode",
+                    provider_type="openai_compat",
+                    base_url=f"{srv.base_url}/zen/v1",
+                    api_key_env="TEST_OC_ZEN_KEY",
+                    family="opencode",
+                )
+            )
+            asyncio.run(provider.complete([ChatMessage(role="user", content="one")], model="test-model"))
+            asyncio.run(provider.complete([ChatMessage(role="user", content="two")], model="test-model"))
+
+        reqs = [r for r in srv.requests if r.path.startswith("/zen/v1")]
+        self.assertEqual(len(reqs), 2)
+        sess_0 = reqs[0].headers.get("x-opencode-session")
+        sess_1 = reqs[1].headers.get("x-opencode-session")
+        self.assertTrue(sess_0)
+        self.assertEqual(sess_0, sess_1)
+        self.assertEqual(reqs[0].headers.get("authorization"), "Bearer secret-oc-zen-key")
+        self.assertEqual(reqs[1].headers.get("authorization"), "Bearer secret-oc-zen-key")
+
     def test_anthropic_prompt_caching_and_tool_calling(self) -> None:
         def handler(req: _RecordedRequest) -> tuple[int, dict[str, str], Any]:
             if req.path == "/v1/models":
@@ -992,7 +1029,9 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
             "second_opinion",
         ):
             self.assertIn(role, router.roles)
-        self.assertEqual(router.roles["researcher"].provider, "local_llama_server")
+        self.assertEqual(router.roles["researcher"].provider, "openrouter")
+        self.assertEqual(router.roles["researcher"].model, "qwen/qwen3-coder")
+        self.assertNotIn("local_llama_server", router.providers)
 
     def test_half_open_probe_releases_on_permanent_error_cancelled_and_missing_provider(self) -> None:
         now = [100.0]

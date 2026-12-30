@@ -33,6 +33,89 @@ FORBIDDEN_SECRET_KEYS = {
 PROVIDER_FIELDS = {"type", "base_url", "health_url", "api_key_env", "family", "local",
                    "model", "timeout_seconds"}
 
+PROVIDER_PRESETS = (
+    {
+        "id": "openai",
+        "label": "OpenAI",
+        "name": "openai",
+        "type": "openai_compat",
+        "base_url": "https://api.openai.com/v1",
+        "family": "openai",
+        "api_key_env": "OPENAI_API_KEY",
+        "local": False,
+        "description": "OpenAI API at api.openai.com.",
+    },
+    {
+        "id": "opencode",
+        "label": "OpenCode",
+        "name": "opencode",
+        "type": "openai_compat",
+        "base_url": "https://opencode.ai/zen/v1",
+        "family": "opencode",
+        "api_key_env": "OPENCODE_API_KEY",
+        "local": False,
+        "description": "OpenCode Zen API; use OpenCode Go for the /zen/go/v1 endpoint.",
+    },
+    {
+        "id": "opencode_go",
+        "label": "OpenCode Go",
+        "name": "opencode_go",
+        "type": "openai_compat",
+        "base_url": "https://opencode.ai/zen/go/v1",
+        "family": "opencode",
+        "api_key_env": "OPENCODE_API_KEY",
+        "local": False,
+        "description": "OpenCode Go API; the x-opencode-session header is added automatically.",
+    },
+    {
+        "id": "routerplus",
+        "label": "RouterPlus",
+        "name": "routerplus",
+        "type": "openai_compat",
+        "base_url": "https://api.routerplus.com/v1",
+        "family": "routerplus",
+        "api_key_env": "ROUTERPLUS_API_KEY",
+        "local": False,
+        "description": "Personal RouterPlus OpenAI-compatible gateway.",
+    },
+    {
+        "id": "openai_compat",
+        "label": "OpenAI-compatible (custom endpoint)",
+        "name": "custom_openai",
+        "type": "openai_compat",
+        "base_url": "",
+        "family": "custom",
+        "api_key_env": "OPENAI_COMPAT_API_KEY",
+        "local": False,
+        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL, name and key env var.",
+    },
+)
+
+_EXTRA_API_KEY_ENVS = (
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
+def provider_presets() -> list[dict]:
+    """Return deep-copied provider presets safe for UI use."""
+    return [deepcopy(dict(preset)) for preset in PROVIDER_PRESETS]
+
+
+def known_api_key_envs() -> list[str]:
+    """Return ordered unique API-key env names known to the desktop UI."""
+    envs: list[str] = []
+    for preset in PROVIDER_PRESETS:
+        env = preset["api_key_env"]
+        if env and env not in envs:
+            envs.append(env)
+    for env in _EXTRA_API_KEY_ENVS:
+        if env not in envs:
+            envs.append(env)
+    return envs
+
 
 # ---------------------------------------------------------------------------
 # Workspace preference (~/.cybersnipe/workspace.json)
@@ -339,6 +422,7 @@ def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
             except UnicodeDecodeError as exc:
                 raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml") from exc
             names.update(_setup_env_names_from_text(text))
+        names.update(known_api_key_envs())
         return sorted(names)
     parsed: dict[str, dict] = {}
     for name in ("pipeline", "routing", "platforms"):
@@ -352,7 +436,7 @@ def _setup_env_names(examples: dict[str, tuple[Path, bytes]]) -> list[str]:
             raise _WorkspaceSetupError(f"invalid example config: {name}.example.yaml")
         parsed[name] = data
 
-    names = set()
+    names = set(known_api_key_envs())
 
     def add(value) -> None:
         if isinstance(value, str) and value.strip():
@@ -978,6 +1062,27 @@ def build_provider_editor_state(ws) -> dict:
         state["error"] = state["error"] or "Unable to read routing configuration"
     providers_cfg = routing.get("providers") if isinstance(routing.get("providers"), dict) else {}
     roles_cfg = routing.get("roles") if isinstance(routing.get("roles"), dict) else {}
+    referenced_providers = set()
+
+    def add_referenced(value) -> None:
+        text = str(value or "").strip()
+        if text:
+            referenced_providers.add(text)
+
+    for role in roles_cfg.values():
+        if not isinstance(role, dict):
+            continue
+        add_referenced(role.get("provider"))
+        for key in ("candidates", "fallbacks"):
+            entries = role.get(key)
+            if isinstance(entries, dict):
+                entries = entries.values()
+            if not isinstance(entries, (list, tuple)):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict):
+                    add_referenced(entry.get("provider"))
+
     missing = set()
     for name, cfg in providers_cfg.items():
         if not isinstance(cfg, dict):
@@ -985,7 +1090,8 @@ def build_provider_editor_state(ws) -> dict:
         env_name = str(cfg.get("api_key_env") or "").strip()
         local = bool(cfg.get("local", False))
         configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
-        if not local and env_name and not configured:
+        referenced = str(name) in referenced_providers
+        if referenced and not local and env_name and not configured:
             missing.add(env_name)
         state["providers"].append({
             "name": str(name),
@@ -995,6 +1101,7 @@ def build_provider_editor_state(ws) -> dict:
             "family": str(cfg.get("family") or ""),
             "local": local,
             "configured": configured,
+            "referenced": referenced,
         })
     for name, role in roles_cfg.items():
         if isinstance(role, dict):
@@ -1399,9 +1506,13 @@ def _fallback_status(ws, error: str | None = None) -> dict:
         providers = editor.get("providers") if isinstance(editor.get("providers"), list) else []
         roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
         missing_env = editor.get("missing_env") if isinstance(editor.get("missing_env"), list) else []
-        providers_ready = bool(providers) and all(
-            isinstance(item, dict) and (item.get("local") or item.get("configured"))
-            for item in providers
+        referenced = [
+            item for item in providers
+            if isinstance(item, dict) and item.get("referenced", True)
+        ]
+        providers_ready = bool(referenced) and all(
+            item.get("local") or item.get("configured")
+            for item in referenced
         )
         ready = bool(result["initialized"] and report.get("healthy") and failures == 0
                      and editor.get("failures", 1) == 0 and providers_ready and roles)

@@ -258,6 +258,18 @@ def _setup_read_examples() -> dict[str, tuple[Path, bytes]]:
     return examples
 
 
+_KNOWN_API_KEY_ENVS = (
+    "OPENAI_API_KEY",
+    "OPENCODE_API_KEY",
+    "ROUTERPLUS_API_KEY",
+    "OPENAI_COMPAT_API_KEY",
+    "OPENROUTER_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
 def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
     parsed: dict[str, Mapping[str, Any]] = {}
     for name in ("pipeline", "routing", "platforms"):
@@ -267,7 +279,7 @@ def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             raise _SetupError(f"invalid example config: {name}.example.yaml") from exc
 
-    names: set[str] = set()
+    names: set[str] = set(_KNOWN_API_KEY_ENVS)
 
     def add(value: Any) -> None:
         if isinstance(value, str) and value.strip():

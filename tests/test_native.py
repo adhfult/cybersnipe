@@ -252,6 +252,11 @@ def _workspace_ui():
     return workspace_ui
 
 
+def _autonomy_view():
+    from standalone.native import autonomy_view
+    return autonomy_view
+
+
 def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
     workspace_ui = _workspace_ui()
     ws = tmp_path / "workspace"
@@ -308,14 +313,26 @@ import bounty_hunter.cli
                    cwd=tmp_path, check=True)
 
 
-def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path):
+def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path, monkeypatch):
     workspace_ui = _workspace_ui()
+    for env_name in (
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     ws = tmp_path / "workspace"
     assert workspace_ui.initialize_workspace(ws)["ok"] is True
     state = workspace_ui.build_provider_editor_state(ws)
     providers = {item["name"]: item for item in state["providers"]}
-    assert providers["local_llama_server"]["configured"] is True
+    assert "local_llama_server" not in providers
     assert providers["deepseek"]["configured"] is False
+    assert providers["deepseek"]["referenced"] is True
+    assert providers["openrouter"]["configured"] is False
+    assert providers["openrouter"]["referenced"] is True
+    assert "DEEPSEEK_API_KEY" in state["missing_env"]
+    assert "OPENROUTER_API_KEY" in state["missing_env"]
     secret_value = "unit-test-value"
     updated = workspace_ui.save_provider_settings(
         ws,
@@ -332,6 +349,7 @@ def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path):
     assert secret_value not in json.dumps(updated)
     updated_providers = {item["name"]: item for item in updated["providers"]}
     assert updated_providers["deepseek"]["configured"] is True
+    assert updated_providers["deepseek"]["referenced"] is True
     # Update in place while preserving comments and unrelated keys.
     env_path = ws / ".env"
     with env_path.open("a", encoding="utf-8") as stream:
@@ -359,6 +377,69 @@ def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path):
     assert other.read_text(encoding="utf-8") == "KEEP=1\n"
 
 
+def test_workspace_ui_saves_new_provider_presets_with_secrets_only_in_env(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    presets = {preset["id"]: preset for preset in workspace_ui.provider_presets()}
+    selected = ("openai", "opencode", "opencode_go", "routerplus", "openai_compat")
+    secrets = {
+        "OPENAI_API_KEY": "fake-oa",
+        "OPENCODE_API_KEY": "fake-oc",
+        "ROUTERPLUS_API_KEY": "fake-rp",
+        "OPENAI_COMPAT_API_KEY": "fake-compat",
+    }
+    for env_name in secrets:
+        monkeypatch.delenv(env_name, raising=False)
+    custom_base_url = "https://custom.example.test/v1"
+    providers_patch = {}
+    expected = {}
+    for preset_id in selected:
+        preset = presets[preset_id]
+        base_url = custom_base_url if preset_id == "openai_compat" else preset["base_url"]
+        patch = {
+            "type": preset["type"],
+            "base_url": base_url,
+            "family": preset["family"],
+            "api_key_env": preset["api_key_env"],
+            "local": preset["local"],
+        }
+        providers_patch[preset["name"]] = patch
+        expected[preset["name"]] = {**patch, "api_key_env": preset["api_key_env"]}
+
+    state = workspace_ui.save_provider_settings(ws, providers_patch, {}, secrets)
+
+    env_path = ws / ".env"
+    assert env_path.is_file()
+    assert stat.S_IMODE(os.stat(env_path).st_mode) == 0o600
+    stored = workspace_ui.read_env_keys(ws)
+    for env_name, secret_value in secrets.items():
+        assert stored[env_name] == secret_value
+    # Secret values never appear in YAML, UI state, or any other workspace file.
+    routing = workspace_ui.read_routing(ws)
+    routing_text = (ws / "config" / "routing.yaml").read_text(encoding="utf-8")
+    state_json = json.dumps(state)
+    for secret_value in secrets.values():
+        assert secret_value not in routing_text
+        assert secret_value not in state_json
+        for path in ws.rglob("*"):
+            if path.is_file() and path != env_path:
+                assert secret_value.encode("utf-8") not in path.read_bytes(), path
+    state_providers = {item["name"]: item for item in state["providers"]}
+    for name, expected_entry in expected.items():
+        saved = routing["providers"][name]
+        assert saved["type"] == "openai_compat"
+        assert saved["base_url"] == expected_entry["base_url"]
+        assert saved["api_key_env"] == expected_entry["api_key_env"]
+        assert saved["family"] == expected_entry["family"]
+        assert saved["local"] is False
+        assert f"base_url: {expected_entry['base_url']}" in routing_text
+        assert f"api_key_env: {expected_entry['api_key_env']}" in routing_text
+        assert state_providers[name]["configured"] is True
+        assert state_providers[name]["base_url"] == expected_entry["base_url"]
+        assert state_providers[name]["api_key_env"] == expected_entry["api_key_env"]
+
+
 def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
     workspace_ui = _workspace_ui()
     ws = tmp_path / "workspace"
@@ -380,8 +461,17 @@ def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
     assert after["roles"]["second_opinion"]["model"] == "deepseek-reasoner"
     assert after["roles"]["planner"]["provider"] == "deepseek"
     assert after["providers"]["custom_provider"]["base_url"] == "https://example.test/v1"
-    assert "local_llama_server" in after["providers"]
+    assert "deepseek" in after["providers"]
+    assert "openrouter" in after["providers"]
+    assert "local_llama_server" not in after["providers"]
     assert any(item["name"] == "custom_provider" for item in state["providers"])
+    assert {preset["id"] for preset in workspace_ui.provider_presets()} >= {
+        "openai",
+        "opencode",
+        "opencode_go",
+        "routerplus",
+        "openai_compat",
+    }
     # Blank provider/model for second_opinion leaves the candidate structure intact.
     workspace_ui.save_provider_settings(ws, {}, {"second_opinion": {"provider": "", "model": ""}}, {})
     again = workspace_ui.read_routing(ws)
@@ -390,6 +480,175 @@ def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
         workspace_ui.save_provider_settings(ws, {"bad": {"api_key": "value"}}, {}, {})
     with pytest.raises(ValueError):
         workspace_ui.write_routing(ws, {"providers": {"bad": {"api_key": "value"}}, "roles": {}})
+
+
+def test_workspace_ui_provider_editor_referenced_flags_and_missing_env(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    for env_name in (
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "UNUSED_CLOUD_API_KEY",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    workspace_ui.set_env_value(ws, "OPENROUTER_API_KEY", "fake-openrouter")
+    workspace_ui.set_env_value(ws, "ANTHROPIC_API_KEY", "fake-anthropic")
+    workspace_ui.set_env_value(ws, "GEMINI_API_KEY", "fake-gemini")
+    workspace_ui.save_provider_settings(
+        ws,
+        {
+            "unused_cloud": {
+                "type": "openai_compat",
+                "base_url": "https://unused.example.test/v1",
+                "family": "custom",
+                "api_key_env": "UNUSED_CLOUD_API_KEY",
+                "local": False,
+            },
+            "local_llama_server": {
+                "type": "openai_compat",
+                "base_url": "http://127.0.0.1:8080/v1",
+                "family": "llama_cpp",
+                "api_key_env": "",
+                "local": True,
+            },
+        },
+        {},
+        {},
+    )
+
+    state = workspace_ui.build_provider_editor_state(ws)
+    providers = {item["name"]: item for item in state["providers"]}
+    assert providers["deepseek"]["referenced"] is True
+    assert providers["deepseek"]["configured"] is False
+    assert providers["openrouter"]["referenced"] is True
+    assert providers["openrouter"]["configured"] is True
+    assert providers["unused_cloud"]["referenced"] is False
+    assert providers["unused_cloud"]["configured"] is False
+    assert providers["local_llama_server"]["referenced"] is False
+    assert providers["local_llama_server"]["local"] is True
+    assert providers["local_llama_server"]["configured"] is True
+    # Missing keys only matter for providers actually referenced by roles.
+    assert "DEEPSEEK_API_KEY" in state["missing_env"]
+    assert "UNUSED_CLOUD_API_KEY" not in state["missing_env"]
+
+
+def test_workspace_ui_fallback_status_ignores_unreferenced_missing_key_providers(tmp_path, monkeypatch):
+    workspace_ui = _workspace_ui()
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    from bounty_hunter.core import diagnostics
+
+    monkeypatch.setattr(
+        diagnostics,
+        "status",
+        lambda root, include_controls=False: {
+            "healthy": True,
+            "configuration": {"failures": 0, "warnings": 0, "controls": {}, "dispatch": {}},
+        },
+    )
+    editor_state = {
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": True,
+                "referenced": True,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            },
+            {
+                "name": "unused_cloud",
+                "local": False,
+                "configured": False,
+                "referenced": False,
+                "api_key_env": "UNUSED_CLOUD_API_KEY",
+            },
+        ],
+        "roles": {"scout": {"provider": "deepseek", "model": "deepseek-chat"}},
+        "missing_env": [],
+        "failures": 0,
+    }
+    monkeypatch.setattr(workspace_ui, "build_provider_editor_state", lambda root: editor_state)
+    fallback = workspace_ui._fallback_status(ws)
+    assert fallback["ready"] is True
+    assert fallback["missing_env"] == []
+
+    # Providers without an explicit referenced flag default to referenced.
+    referenced_default_state = {
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": False,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            }
+        ],
+        "roles": {"scout": {"provider": "deepseek", "model": "deepseek-chat"}},
+        "missing_env": ["DEEPSEEK_API_KEY"],
+        "failures": 0,
+    }
+    monkeypatch.setattr(
+        workspace_ui, "build_provider_editor_state", lambda root: referenced_default_state
+    )
+    fallback_missing = workspace_ui._fallback_status(ws)
+    assert fallback_missing["ready"] is False
+
+
+def test_autonomy_readiness_ignores_unreferenced_missing_keys(tmp_path):
+    autonomy_view = _autonomy_view()
+    base_status = {
+        "initialized": True,
+        "ready": False,
+        "config": {"failures": 0, "warnings": 0},
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": True,
+                "referenced": True,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            },
+            {
+                "name": "unused_cloud",
+                "local": False,
+                "configured": False,
+                "referenced": False,
+                "api_key_env": "UNUSED_CLOUD_API_KEY",
+            },
+        ],
+        "roles": {"scout": {"provider": "deepseek", "model": "deepseek-chat"}},
+        "missing_env": [],
+    }
+    result = autonomy_view.readiness(base_status)
+    assert result["ready"] is False
+    assert not any("Configure API keys" in blocker for blocker in result["blockers"])
+    assert "UNUSED_CLOUD_API_KEY" not in json.dumps(result)
+
+    missing_referenced = {
+        **base_status,
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": False,
+                "referenced": True,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            },
+            {
+                "name": "unused_cloud",
+                "local": False,
+                "configured": False,
+                "referenced": False,
+                "api_key_env": "UNUSED_CLOUD_API_KEY",
+            },
+        ],
+    }
+    result_missing = autonomy_view.readiness(missing_referenced)
+    assert result_missing["ready"] is False
+    assert any("DEEPSEEK_API_KEY" in blocker for blocker in result_missing["blockers"])
+    assert "UNUSED_CLOUD_API_KEY" not in json.dumps(result_missing)
 
 
 def test_workspace_ui_rules_safe_defaults_and_dispatch_marker(tmp_path):

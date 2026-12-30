@@ -62,8 +62,11 @@ def readiness(status) -> dict:
     if not valid_providers:
         blockers.append("Add at least one model provider in Setup.")
     else:
+        has_referenced = any("referenced" in provider for provider in valid_providers)
         missing_keys = []
         for provider in valid_providers:
+            if has_referenced and not provider.get("referenced"):
+                continue
             if provider.get("local"):
                 continue
             if not provider.get("configured"):

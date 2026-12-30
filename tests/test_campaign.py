@@ -184,9 +184,76 @@ def test_campaign_status_reports_config_and_providers_without_secrets(tmp_path: 
     assert providers["deepseek"]["configured"] is True
     assert providers["deepseek"]["api_key_env"] == "DEEPSEEK_API_KEY"
     assert "fake-deepseek-value" not in json.dumps(status)
-    assert "local_llama_server" in providers and providers["local_llama_server"]["local"] is True
+    assert "local_llama_server" not in providers
+    assert all("referenced" in provider for provider in status["providers"])
+    for name in ("openrouter", "deepseek", "anthropic", "gemini"):
+        assert name in providers
+        assert providers[name]["local"] is False
+        assert providers[name]["configured"] is True
+        assert providers[name]["referenced"] is True
     assert "scout" in status["roles"]
     assert "huntr" in status["platforms_enabled"]
+
+
+def test_campaign_status_unreferenced_providers_do_not_block_readiness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = _setup_workspace(tmp_path)
+    (ws / ".env").write_text(
+        "DEEPSEEK_API_KEY=fake-deepseek-value\n"
+        "OPENROUTER_API_KEY=fake-openrouter-value\n"
+        "ANTHROPIC_API_KEY=fake-anthropic-value\n"
+        "GEMINI_API_KEY=fake-gemini-value\n"
+        "H1_API_TOKEN=fake-h1-value\n"
+        "BUGCROWD_API_TOKEN=fake-bugcrowd-value\n"
+        "INTIGRITI_PAT=fake-intigriti-value\n"
+        "YESWEHACK_PAT=fake-yeswehack-value\n",
+        encoding="utf-8",
+    )
+    os.chmod(ws / ".env", 0o600)
+    monkeypatch.delenv("UNUSED_CLOUD_API_KEY", raising=False)
+    routing_path = ws / "config" / "routing.yaml"
+    text = routing_path.read_text(encoding="utf-8")
+    assert "\nroles:\n" in text
+    extra_providers = (
+        "  unused_cloud:\n"
+        "    type: openai_compat\n"
+        "    base_url: https://unused.example.test/v1\n"
+        "    api_key_env: UNUSED_CLOUD_API_KEY\n"
+        "    family: custom\n"
+        "    local: false\n"
+        "    timeout_seconds: 120\n"
+        "\n"
+        "  local_llama_server:\n"
+        "    type: openai_compat\n"
+        "    base_url: http://127.0.0.1:8080/v1\n"
+        "    health_url: http://127.0.0.1:8080/health\n"
+        "    api_key_env: \"\"\n"
+        "    family: llama_cpp\n"
+        "    local: true\n"
+        "    timeout_seconds: 120\n"
+        "\n"
+    )
+    routing_path.write_text(
+        text.replace("\nroles:\n", "\n" + extra_providers + "roles:\n", 1),
+        encoding="utf-8",
+    )
+
+    status = campaign.campaign_status(ws)
+    assert status["ready"] is True
+    assert status["config"]["failures"] == 0
+    assert status["missing_env"] == []
+    providers = {p["name"]: p for p in status["providers"]}
+    assert all("referenced" in provider for provider in status["providers"])
+    assert providers["unused_cloud"]["referenced"] is False
+    assert providers["unused_cloud"]["configured"] is False
+    assert providers["unused_cloud"]["local"] is False
+    assert providers["local_llama_server"]["referenced"] is False
+    assert providers["local_llama_server"]["local"] is True
+    assert providers["local_llama_server"]["configured"] is True
+    for name in ("openrouter", "deepseek", "anthropic", "gemini"):
+        assert providers[name]["referenced"] is True
+    assert "UNUSED_CLOUD_API_KEY" not in status["missing_env"]
 
 
 def test_campaign_status_scans_findings_safely(tmp_path: Path) -> None:
