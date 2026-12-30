@@ -27,6 +27,24 @@ def test_windows_launcher_cannot_omit_icon_or_metadata(tmp_path, monkeypatch, ta
     assert not (tmp_path / target).exists()
 
 
+def test_desktop_resources_keep_runtime_attribution():
+    from tools.build_native import _desktop_resources
+
+    info = {"OriginalFilename": "pythonw.exe", "FileVersion": "3.13",
+            "LegalCopyright": "PSF", "FileDescription": "Python", "ProductName": "Python"}
+    resources = {"RT_MANIFEST": {"#1": {"0409": "app.manifest"}},
+                 "RT_GROUP_ICON": {"#1": {"0409": "python.ico"}},
+                 "RT_VERSION": {"#1": {"0409": {"info": {"0000": info}}}}}
+    _desktop_resources(resources)
+    assert info["FileDescription"] == info["ProductName"] == "CyberSnipe"
+    assert info["OriginalFilename"] == "pythonw.exe" and info["FileVersion"] == "3.13"
+    assert info["LegalCopyright"] == "PSF" and "CPython" in info["Comments"]
+    assert resources["RT_GROUP_ICON"]["#1"]["0409"] == "desktop.ico"
+    assert resources["RT_MANIFEST"]["#1"]["0409"] == "app.manifest"
+    with pytest.raises(ValueError, match="unexpected"):
+        _desktop_resources({**resources, "unknown": {}})
+
+
 def test_runtime_pins_and_corrupt_cache(tmp_path):
     pins = json.loads((ROOT / "standalone/native/runtimes.json").read_bytes())
     assert pins.keys() == set(TARGETS) | {"go"}
@@ -468,6 +486,50 @@ def _workspace_ui():
 def _autonomy_view():
     from standalone.native import autonomy_view
     return autonomy_view
+
+
+def test_desktop_initialization_starts_without_providers(tmp_path):
+    ui = _workspace_ui()
+    ws = tmp_path / "clean"
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+    routing = ui.read_routing(ws)
+    assert routing["providers"] == {}
+    assert routing["roles"] and all(
+        {"provider", "model", "candidates"}.isdisjoint(role)
+        for role in routing["roles"].values())
+    assert routing["roles"]["second_opinion"]["min_distinct_families"] >= 2
+    template = (ws / ".env.example").read_text()
+    assert "DEEPSEEK_API_KEY" not in template and "OPENROUTER_API_KEY" not in template
+    assert not (ws / ".env").exists()
+    assert ui.read_pipeline(ws)["pipeline"]["dispatch_enabled"] is False
+    assert not ui.uses_example_routing(ws)
+    state = ui.build_provider_editor_state(ws)
+    assert not state["providers"]
+    assert not _autonomy_view().readiness(state)["ready"]
+
+
+def test_clear_only_untouched_example_and_preserve_private_settings(tmp_path):
+    ui = _workspace_ui()
+    ws = tmp_path / "old"
+    assert ui.initialize_workspace(ws)["ok"] and ui.uses_example_routing(ws)
+    path = ws / "config/routing.yaml"
+    original = path.read_bytes()
+    before = ui.read_routing(ws)
+    private = ws / ".env"
+    private.write_bytes(b"# keep this file unchanged")
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+    assert path.read_bytes() == original
+    ui.clear_example_routing(ws)
+    after = ui.read_routing(ws)
+    assert not after["providers"] and after["cost_caps"] == before["cost_caps"]
+    assert after["circuit_breaker"] == before["circuit_breaker"]
+    assert private.read_bytes() == b"# keep this file unchanged"
+    custom = b"# user edit\n" + original
+    path.write_bytes(custom)
+    assert not ui.uses_example_routing(ws)
+    with pytest.raises(ValueError, match="changed"):
+        ui.clear_example_routing(ws)
+    assert path.read_bytes() == custom
 
 
 def test_workspace_ui_init_copies_examples_and_never_overwrites(tmp_path):
@@ -1056,6 +1118,72 @@ def test_windows_icon_is_applied_to_actual_window_on_map(monkeypatch):
     root.unbind.assert_called_once_with("<Map>", root.bind.return_value)
 
 
+def test_snapshot_reader_is_single_flight_and_rejects_stale_results(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import threading
+    from unittest.mock import Mock
+    from standalone.native.desktop import Desktop
+
+    callbacks = []
+    def after(delay, callback):
+        callbacks.append(callback)
+        return len(callbacks)
+
+    app = Desktop.__new__(Desktop)
+    app.root = SimpleNamespace(after=after, grab_current=lambda: None)
+    app.scroll = SimpleNamespace(job=None)
+    app.workspace, app.page_name = tmp_path, "health"
+    app._poll_id, app.destroyed, app._revision = None, False, 0
+    app._last_status_sig = None
+    app.draw = Mock()
+    started, release, done = threading.Event(), threading.Event(), threading.Event()
+    workers = []
+
+    def delayed(workspace):
+        workers.append(threading.get_ident())
+        started.set()
+        release.wait(3)
+        done.set()
+        return {"workspace": str(workspace), "ready": False, "source": "old"}
+
+    monkeypatch.setattr(Desktop, "_read_status", staticmethod(delayed))
+    app._request_snapshot()
+    assert started.wait(2)
+    try:
+        app._request_snapshot()
+        assert len(workers) == 1 and workers[0] != threading.get_ident()
+        assert len(callbacks) == 1
+        callbacks.pop()()
+        assert len(callbacks) == 1
+        monkeypatch.setattr(app, "_read_status", lambda _: {"source": "new"})
+        app._fetch_status()
+    finally:
+        release.set()
+    assert done.wait(2)
+    import time
+    deadline = time.monotonic() + 2
+    while callbacks and time.monotonic() < deadline:
+        callbacks.pop()()
+        time.sleep(.002)
+    assert app._poll_id is None and app.status == {"source": "new"}
+    app.draw.assert_not_called()
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_desktop_provider_templates_are_unique_and_custom_is_blank(use_fallback):
+    from standalone.native.desktop import _provider_presets
+
+    presets = _provider_presets(None if use_fallback else _workspace_ui())
+    assert presets[0]["label"] == "Custom" and not presets[0].get("name")
+    labels = [preset["label"].removesuffix(" (name only)") for preset in presets]
+    for name in ("OpenCode", "OpenKodo", "Nexus Pro", "RouterPlus"):
+        assert labels.count(name) == 1
+    for name, identifier in (("OpenKodo", "openkodo"), ("Nexus Pro", "nexus_pro")):
+        item = presets[labels.index(name)]
+        assert item["name"] == identifier and item["label"] == name + " (name only)"
+        assert set(item) == {"name", "label", "description"}
+
+
 def test_provider_model_display_preserves_identifiers():
     from standalone.native.desktop import model_label
 
@@ -1193,6 +1321,25 @@ def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tm
             patch.setattr(app, "_fetch_status", fetch)
             app._auto_refresh()
             fetch.assert_not_called()
+        from tkinter import ttk
+        app._add_provider_dialog()
+        root.update()
+        dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        combos = [w for w in dialog.winfo_children() if isinstance(w, ttk.Combobox)]
+        fields = [w for w in dialog.winfo_children() if isinstance(w, tk.Entry) and w not in combos]
+        assert combos[0].get() == "Custom"
+        assert fields and not any(field.get() for field in fields + combos[1:])
+        assert "Anthropic (name only)" in combos[0]["values"]
+        fields[-1].insert(0, marker)
+        combos[0].set("Anthropic (name only)")
+        combos[0].event_generate("<<ComboboxSelected>>")
+        root.update()
+        assert fields[0].get() == "anthropic" and not fields[-1].get()
+        combos[0].set("Custom")
+        combos[0].event_generate("<<ComboboxSelected>>")
+        root.update()
+        assert not any(field.get() for field in fields + combos[1:])
+        dialog.destroy()
         import webbrowser
         browse = Mock(return_value=True)
         monkeypatch.setattr(webbrowser, "open_new_tab", browse)

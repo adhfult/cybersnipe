@@ -123,9 +123,17 @@ def _provider_presets(workspace_ui=None):
             for item in raw:
                 if isinstance(item, dict) and item.get("label"):
                     presets.append(dict(item))
-    if presets:
-        return presets
-    return [dict(item) for item in _FALLBACK_PROVIDER_PRESETS]
+    if not presets:
+        presets = [dict(item) for item in _FALLBACK_PROVIDER_PRESETS]
+    # Name templates intentionally carry no endpoint, credential or protocol.
+    names = ("Anthropic", "Google Gemini", "Mistral", "Groq", "Cohere", "xAI",
+             "DeepSeek", "OpenRouter", "OpenKodo", "Nexus Pro")
+    existing = {str(item["label"]).casefold() for item in presets}
+    templates = [{"label": name + " (name only)", "name": name.lower().replace(" ", "_"),
+                  "description": "Name only. No account or connection settings are supplied."}
+                 for name in names if name.casefold() not in existing]
+    return [{"label": "Custom", "description": "Blank settings. No provider is selected."},
+            *presets, *templates]
 
 
 def _known_api_key_envs(workspace_ui=None, providers=()):
@@ -352,6 +360,8 @@ class Desktop:
         self._worker_error = None
         self._cycle_error = None
         self._auto_refresh_id = None
+        self._poll_id = None
+        self._revision = 0
         self.destroyed = False
         self._note_text = ""
         self._onboarding_error = ""
@@ -370,7 +380,8 @@ class Desktop:
         if self.mode == "demo":
             self.draw()
         else:
-            self._fetch_status()
+            if self._initialized():
+                self._fetch_status()
             self.draw()
             self._schedule_refresh()
 
@@ -393,12 +404,13 @@ class Desktop:
         self.destroyed = True
         self._draft.detach()
         self._draft.edits.clear()
-        if self._auto_refresh_id is not None:
-            try:
-                self.root.after_cancel(self._auto_refresh_id)
-            except Exception:
-                pass
-            self._auto_refresh_id = None
+        for callback in (self._auto_refresh_id, self._poll_id):
+            if callback is not None:
+                try:
+                    self.root.after_cancel(callback)
+                except tk.TclError:
+                    pass
+        self._auto_refresh_id = self._poll_id = None
 
     def close(self):
         if not self._can_leave_workspace():
@@ -707,21 +719,56 @@ class Desktop:
     # Live workspace UI
     # ------------------------------------------------------------------
 
-    def _fetch_status(self):
+    @staticmethod
+    def _read_status(workspace):
         try:
             import workspace_ui
-            status = workspace_ui.workspace_status(self.workspace)
+            status = workspace_ui.workspace_status(workspace)
         except Exception as error:
-            status = {"workspace": str(self.workspace), "ready": False,
+            status = {"workspace": str(workspace), "ready": False,
                       "error": "workspace status unavailable: " + _error_text(error, "unknown error")}
         if not isinstance(status, dict) or not status:
-            status = {"workspace": str(self.workspace), "ready": False,
+            status = {"workspace": str(workspace), "ready": False,
                       "error": "workspace status unavailable: no status returned"}
         else:
             status = dict(status)
-            status.setdefault("workspace", str(self.workspace))
-        self.status = status
+            status.setdefault("workspace", str(workspace))
         return status
+
+    def _fetch_status(self):
+        # Explicit reads after a user action supersede any in-flight snapshot.
+        self._revision += 1
+        self.status = self._read_status(self.workspace)
+        return self.status
+
+    def _request_snapshot(self):
+        """One outstanding read at most. Only the Tk thread handles UI state."""
+        if self._poll_id is not None or self.destroyed:
+            return
+        import queue
+        import threading
+        revision, workspace, page = self._revision, self.workspace, self.page_name
+        results = queue.SimpleQueue()
+
+        def read():
+            results.put(Desktop._read_status(workspace))
+
+        def collect():
+            self._poll_id = None
+            if self.destroyed:
+                return
+            if results.empty() or self.scroll.job is not None:
+                self._poll_id = self.root.after(32, collect)
+                return
+            if (revision != self._revision or workspace != self.workspace
+                    or page != self.page_name or self._modal_open()):
+                return
+            self.status = results.get_nowait()
+            if self._status_signature() != self._last_status_sig:
+                self.draw()
+
+        threading.Thread(target=read, name="desktop-status", daemon=True).start()
+        self._poll_id = self.root.after(32, collect)
 
     def _status_signature(self):
         status = self.status if isinstance(self.status, dict) else {}
@@ -824,13 +871,17 @@ class Desktop:
             return
         try:
             self._sync_threads()
-            if self.page_name in ("setup", "cases") or self._modal_open():
+            if (self.page_name in ("setup", "cases") or self._modal_open()
+                    or not self.root.winfo_viewable()):
                 return
-            self._fetch_status()
-            if self._status_signature() != self._last_status_sig:
-                self.draw()
-        except Exception:
-            pass
+            if self._drawn_page == "welcome":
+                if self._initialized():
+                    self._fetch_status()
+                    self.draw()
+                return
+            self._request_snapshot()
+        except tk.TclError:
+            return
         finally:
             self._schedule_refresh()
 
@@ -917,12 +968,18 @@ class Desktop:
         return item
 
     def _show_page(self, name):
+        if self._drawn_page == name:
+            return
+        self._revision += 1
         self.page_name = name
         self.cases.visible = name == "cases"
         if name in ("autonomy", "findings", "health"):
             self._sync_threads()
+        if name == "autonomy":
             self._fetch_status()
         self.draw()
+        if name in ("findings", "health"):
+            self._request_snapshot()
 
     def _live_footer(self):
         footer = tk.Frame(self.panel, bg=self.page)
@@ -1020,7 +1077,7 @@ class Desktop:
     def _initialize_current(self):
         try:
             import workspace_ui
-            payload = workspace_ui.initialize_workspace(self.workspace)
+            payload = workspace_ui.initialize_desktop_workspace(self.workspace)
         except Exception as error:
             message = "Workspace setup failed: " + _error_text(error, "unknown error")
             self._onboarding_error = message
@@ -1041,7 +1098,7 @@ class Desktop:
             messagebox.showerror("Unable to save workspace preference",
                                  _error_text(error, "Workspace preference could not be saved."),
                                  parent=self.root)
-        self._set_note("Workspace ready. Configure providers and API keys in Setup, then start from Autonomy.")
+        self._set_note("Workspace ready. Offline work needs no model or API key.")
         self._fetch_status()
         self.page_name = "setup"
         self.draw()
@@ -1437,14 +1494,26 @@ class Desktop:
         inner = tk.Frame(canvas, bg=self.page)
         window = canvas.create_window((0, 0), window=inner, anchor="nw")
 
+        content_size = None
+
         def configure_inner(event):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+            # Scrolling also moves the embedded frame and emits Configure.
+            nonlocal content_size
+            if content_size == (event.width, event.height):
+                return
+            content_size = event.width, event.height
+            canvas.configure(scrollregion=(0, 0, event.width, event.height))
             if self._scroll_offset and event.height > 1:
                 canvas.yview_moveto(self._scroll_offset / event.height)
                 self._scroll_offset = 0
 
+        last_width = None
+
         def configure_canvas(event):
-            canvas.itemconfigure(window, width=event.width)
+            nonlocal last_width
+            if event.width != last_width:
+                last_width = event.width
+                canvas.itemconfigure(window, width=event.width)
 
         inner.bind("<Configure>", configure_inner)
         canvas.bind("<Configure>", configure_canvas)
@@ -1529,6 +1598,14 @@ class Desktop:
         self.label(card, "Offline work needs no keys. Cloud providers may require a key for assigned roles. "
                    "Saved keys stay in the workspace’s private .env file.", 13, self.muted,
                    justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
+        if (not editor.get("error") and providers and hasattr(workspace_ui, "uses_example_routing")
+                and workspace_ui.uses_example_routing(self.workspace)):
+            sample = tk.Frame(card, bg=self.chip, padx=12, pady=8)
+            sample.pack(fill="x", pady=(0, 8))
+            self.button(sample, "Clear sample providers", self._clear_example_providers)
+            self.label(sample, "This workspace uses the original sample assignments. "
+                       "OpenRouter and DeepSeek are example choices.", 13, self.fg, justify="left",
+                       wraplength=490).pack(side="left")
         self._setup_provider_widgets = {}
         if editor.get("error"):
             providers, roles = [], {}
@@ -1590,7 +1667,12 @@ class Desktop:
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
         self.surface.heading(self, card, "Roles & models", "layers")
-        if roles:
+        empty_roles = not providers and not any(
+            isinstance(role, dict) and any(role.get(k) for k in ("provider", "model", "candidates"))
+            for role in roles.values())
+        if empty_roles:
+            roles = {}
+        elif roles:
             self.label(card, "Existing second-opinion models are kept unless you replace them here.",
                        13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
@@ -1599,6 +1681,8 @@ class Desktop:
         ordered += [name for name in roles if name not in ordered]
         if not ordered:
             caption = "Role settings unavailable." if editor.get("error") else "No roles configured."
+            if empty_roles and not editor.get("error"):
+                caption = "No provider or model selected. Role settings are inactive."
             self.label(card, caption, 13, self.muted).pack(anchor="w")
         for role_name in ordered:
             role = roles.get(role_name) if isinstance(roles.get(role_name), dict) else {}
@@ -1756,6 +1840,27 @@ class Desktop:
 
         self._watch_setup(workspace_header)
 
+    def _clear_example_providers(self):
+        if self._draft.edits:
+            messagebox.showinfo("Unsaved changes", "Save or discard your Setup edits first.", parent=self.root)
+            return
+        if self._campaign_running() or (self._cycle_thread and self._cycle_thread.is_alive()):
+            messagebox.showinfo("Workspace busy", "Wait until work stops before clearing samples.", parent=self.root)
+            return
+        if not messagebox.askyesno("Clear sample providers?",
+                "Remove all sample providers and model assignments from this workspace? "
+                "Stored keys, budgets and rules will be kept.", default="no", parent=self.root):
+            return
+        import workspace_ui
+        try:
+            workspace_ui.clear_example_routing(self.workspace)
+        except (OSError, ValueError):
+            messagebox.showerror("Settings kept", "The sample file changed or could not be updated. "
+                                 "Refresh Setup to review it.", parent=self.root)
+            return
+        self._set_note("Sample providers removed. Stored keys were kept.")
+        self.refresh()
+
     def _platform_help(self, name):
         import webbrowser
         url = PLATFORM_HELP[name]
@@ -1842,8 +1947,7 @@ class Desktop:
                 return
             if key_value and not env_name:
                 messagebox.showerror("API key env var required",
-                                     f"Enter the environment variable name for the {name} API key "
-                                     "(for example DEEPSEEK_API_KEY).",
+                                     f"Enter the environment variable name for the {name} API key.",
                                      parent=self.root)
                 return
             providers_patch[name] = {
@@ -1964,7 +2068,7 @@ class Desktop:
         fields["name"] = name_entry
 
         self._field_label(dialog, "Type").pack(anchor="w", pady=(6, 1))
-        type_var = tk.StringVar(value="openai_compat")
+        type_var = tk.StringVar(value="")
         type_combo = ttk.Combobox(dialog, textvariable=type_var, values=list(_PROVIDER_TYPES),
                                   state="normal", width=44, font=(self.family, -12))
         type_combo.pack(fill="x")
@@ -1989,7 +2093,7 @@ class Desktop:
 
         local_var = tk.BooleanVar(value=False)
         self._checkbox(dialog, "Local provider (no API key required)", local_var).pack(anchor="w", pady=(8, 0))
-        self._field_label(dialog, "API key (optional; stored only in private .env)").pack(anchor="w", pady=(6, 1))
+        self._field_label(dialog, "API key (optional, stored in private .env)").pack(anchor="w", pady=(6, 1))
         key_entry = self._entry(dialog, "", width=46, show="*")
         key_entry.pack(fill="x")
 
@@ -1999,12 +2103,10 @@ class Desktop:
 
         def apply_preset(_event=None):
             label = preset_var.get()
-            preset = next((item for item in presets if str(item.get("label") or "") == label),
-                          presets[0] if presets else {})
-            if not preset:
-                return
+            preset = next((item for item in presets if item.get("label") == label), {})
+            key_entry.delete(0, "end")
             set_entry(fields["name"], preset.get("name") or "")
-            type_var.set(str(preset.get("type") or "openai_compat"))
+            type_var.set(str(preset.get("type") or ""))
             set_entry(fields["base_url"], preset.get("base_url") or "")
             set_entry(fields["family"], preset.get("family") or "")
             env_var.set(str(preset.get("api_key_env") or ""))
@@ -2024,7 +2126,7 @@ class Desktop:
             base_url = fields["base_url"].get().strip()
             if not base_url:
                 messagebox.showerror("Base URL required",
-                                     "Enter the provider Base URL (for example https://api.openai.com/v1).",
+                                     "Enter the base URL for your provider.",
                                      parent=dialog)
                 return
             patch = {
@@ -2038,8 +2140,7 @@ class Desktop:
             key_value = key_entry.get()
             if key_value and not patch["api_key_env"]:
                 messagebox.showerror("API key env var required",
-                                     f"Enter the environment variable name for the {name} API key "
-                                     "(for example DEEPSEEK_API_KEY).",
+                                     f"Enter the environment variable name for the {name} API key.",
                                      parent=dialog)
                 return
             if key_value:

@@ -8,5 +8,8 @@ uv lock --check --offline
 python -m pytest -q tests/test_{native,case_cli,beta,cleanup_contracts,security_controls,assurance,performance_contracts,portable_maintenance,approval_policy,boundaries,maintenance,local_admin,saved_plans,release_audit,release_privacy,offline_reliability,submission_safeguards,review_guard,pipeline_guard,handoff_guard,scope_guard}.py
 python -m pytest -q tests/test_core_fsm.py tests/test_predeploy_hardening.py \
   -k 'notification_outbox or notification_dispatcher or approval_consumption or naive_timestamp or store_enforces or example_configs or validate_configs'
+if [[ $# == 1 && $1 == --tests-only ]]; then
+  exit 0
+fi
 python -m tools.build_admin
 python -m tools.release_audit "$@"

@@ -3,6 +3,7 @@ name: Offline maintenance
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
   schedule:
@@ -43,14 +44,14 @@ jobs:
           python3 -m tools.privacy_audit --check-current
 
   linux:
-    if: github.event_name != 'schedule'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     name: Offline checks (Linux, Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12', '3.13', '3.14']
+        python: &versions ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.11","3.12","3.13","3.14"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,22 +67,27 @@ jobs:
           uv==0.13.9 --hash=sha256:d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19
           REQUIREMENTS
           uv sync --locked --no-install-project --extra dev --python "$(command -v python)"
-      - name: Check privacy, migrations, recovery, package contents and reproducibility
+      - name: Run offline tests and verify release builds on tags and manual runs
         env:
           UV_OFFLINE: '1'
           UV_PYTHON_DOWNLOADS: never
-        run: bash tools/check_offline.sh
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            bash tools/check_offline.sh --tests-only
+          else
+            bash tools/check_offline.sh
+          fi
 
   portable:
-    if: github.event_name != 'schedule'
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     name: Maintenance and recovery (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-        python: ['3.11', '3.12', '3.13', '3.14']
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["windows-latest"]' || '["macos-latest","windows-latest"]') }}
+        python: *versions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +101,10 @@ jobs:
   release_checks:
     name: CyberSnipe release checks
     needs: [scan, linux, portable]
-    if: always() && github.event_name != 'schedule'
+    # Keep this check stable for main's ruleset. Any skipped or failed dependency blocks a PR.
+    if: >-
+      always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
+      github.ref_type == 'tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:

@@ -54,9 +54,10 @@ x86-64 build machine, use host Python 3.12 or 3.13 in a build virtual
 environment with Pillow, fonttools, Brotli, zstd, GNU tar and curl.
 `tools/build_native.py` extracts the Go toolchain pinned in
 `standalone/native/runtimes.json`, so no host Go installation is required.
-Windows builds require `go-winres` to embed the CyberSnipe launcher icon
-and product metadata. The desktop sets separate window icons. Task Manager’s
-Details tab can still show the bundled Python interpreter as `pythonw.exe`.
+Windows builds use `go-winres` to set the CyberSnipe icon and description
+on the launcher and its private copy of the CPython GUI host. The host keeps
+its original filename, Python version, manifest and copyright. Task Manager’s
+Details tab still identifies the interpreter as `pythonw.exe`.
 Scene art falls back to PIL when `rsvg-convert` is unavailable.
 
 ```sh
@@ -184,17 +185,24 @@ maintainer review. They create no support commitment or automatic release.
 
 ### CI scope
 
-The full checkout contains `.github/workflows/maintenance.yml`. Pull requests
-and explicit manual runs use read-only repository permissions, disposable
-hosted runners and pinned actions. Linux runs the selected checks on four
-Python versions. macOS and Windows run dependency-free tests on Python
-3.11 through 3.14 covering database migration, backup quarantine, stale and
-corrupt snapshots, loopback authentication and redacted exports. Setup downloads the interpreter and locked tools where needed.
-The tests use synthetic fixtures. The repository scan checks the full Git
-history and current checkout and runs a staged credential detection fixture.
-The weekly schedule runs only that scan. No workflow publishes a release,
-uploads artifacts or uses operator credentials.
-Hosted runners are separate from the local compatibility check.
+The full checkout contains `.github/workflows/maintenance.yml`. It uses
+read-only permissions, disposable hosted runners, pinned actions and synthetic
+fixtures. Setup downloads the interpreter and locked tools where needed.
+
+| Trigger | Jobs run | Coverage |
+| --- | ---: | --- |
+| Pull request | 4 | Credential scan, Linux offline tests and Windows recovery smoke test on Python 3.13, plus the required aggregate check |
+| Push to main or Monday schedule | 1 | Credential scan of the checkout and reachable history, including merges |
+| Manual run or push of a `v*` tag | 14 | Credential scan, Linux release verification, macOS and Windows recovery tests on Python 3.11 through 3.14, plus the aggregate check |
+
+The credential scan also tests detection with a staged fixture. On a PR,
+`bash tools/check_offline.sh --tests-only` runs the Linux tests without
+building the maintenance wheel or running the final release audit.
+**CyberSnipe release checks** requires all three prerequisite jobs to succeed.
+A green PR check alone is insufficient for promotion. Before releasing, run
+**Actions → Offline maintenance → Run workflow** on the candidate revision
+or verify its version tag run. Confirm that the full matrix passed on that
+exact commit. These checks neither publish artifacts nor use operator credentials.
 
 ### Detached approval signatures
 
@@ -291,7 +299,6 @@ provisioned key and the release namespace. Disposable keys sign only the
 test namespace. Verify the candidate source manifest and lock digests,
 wheel checksum and version against a separate trusted record.
 
-The workflow runs on pull requests, manual dispatch and pushes to main.
 For a new installation, after the complete matrix passes, activate the rules in
 `.github/main-ruleset.json` through GitHub repository settings or the
 repository rulesets API. Inspect existing rules first. Require a pull

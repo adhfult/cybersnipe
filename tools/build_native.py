@@ -236,11 +236,47 @@ def runtime_licenses(notices):
     return b"\n".join(data.rstrip(b"\n") for _, data in chunks) + b"\n"
 
 
-def payload(path, runtime, notices, app, extras=None):
+def _desktop_resources(resources):
+    # Only the layout of the pinned, unsigned CPython GUI runtime is supported.
+    if set(resources) != {"RT_GROUP_ICON", "RT_VERSION", "RT_MANIFEST"}:
+        raise ValueError("unexpected Windows desktop resources")
+    version = resources["RT_VERSION"]["#1"]["0409"]["info"]["0000"]
+    if version["OriginalFilename"].lower() != "pythonw.exe":
+        raise ValueError("unexpected Windows desktop runtime")
+    version["FileDescription"] = "CyberSnipe"
+    version["ProductName"] = "CyberSnipe"
+    version["Comments"] = "CyberSnipe desktop hosted by CPython"
+    resources["RT_GROUP_ICON"]["#1"]["0409"] = "desktop.ico"
+
+
+def _windows_desktop_icon(content, winres, logo):
+    """Set shell metadata on the app-private GUI copy. Keep the upstream runtime intact."""
+    with TemporaryDirectory() as temp:
+        folder = Path(temp)
+        gui = folder / "pythonw.exe"
+        gui.write_bytes(content)
+        subprocess.run([winres, "extract", "--xml-manifest", "--dir", "resources", gui.name],
+                       cwd=folder, check=True)
+        spec = folder / "resources" / "winres.json"
+        resources = json.loads(spec.read_bytes())
+        _desktop_resources(resources)
+        logo.save(spec.parent / "desktop.ico", sizes=[(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 256)])
+        spec.write_text(json.dumps(resources), encoding="utf-8")
+        # Replace the existing localized version instead of adding a second,
+        # conflicting description. The XML manifest and PSF credits round-trip.
+        subprocess.run([winres, "patch", "--delete", "--in", str(spec), gui.name],
+                       cwd=folder, check=True)
+        return gui.read_bytes()
+
+
+def payload(path, runtime, notices, app, extras=None, *, winres=None, logo=None):
     with ZipFile(path, "x") as out, tarfile.open(runtime, "r:gz") as archive:
         for info in archive:
             if info.isfile() and runtime_file(info.name):
-                member(out, info.name, archive.extractfile(info).read())
+                content = archive.extractfile(info).read()
+                if info.name == "python/pythonw.exe" and winres:
+                    content = _windows_desktop_icon(content, winres, logo)
+                member(out, info.name, content)
         for name, data in app.items():
             member(out, name, data)
         for name, (data, mode) in (extras or {}).items():
@@ -293,6 +329,7 @@ def app_files(files):
 
 def build_target(folder, target, files, runtime, notices, app, logo, version, output, go_root, extras=None):
     system, arch, suffix = TARGETS[target]
+    winres = None
     if system == "windows":
         winres = shutil.which("go-winres")
         if not winres:
@@ -300,7 +337,7 @@ def build_target(folder, target, files, runtime, notices, app, logo, version, ou
     folder.mkdir()
     if system == "linux":
         app = {**app, **linux_fonts(files["src/bounty_hunter/geist.woff2"])}
-    digest = payload(folder / "payload.zip", runtime, notices, app, extras)
+    digest = payload(folder / "payload.zip", runtime, notices, app, extras, winres=winres, logo=logo)
     for name in ("main.go", f"alert_{system}.go", "console_windows.go", "console_other.go"):
         (folder / name).write_bytes(files[NATIVE + name])
     # Give Go a stable module name. Without one the binary can include the build directory.
