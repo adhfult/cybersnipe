@@ -94,6 +94,29 @@ def _load_tk():
     return tk
 
 
+def _version():
+    try:
+        from workspace_care import __version__
+        return str(__version__)
+    except Exception:
+        return "beta"
+
+
+def _error_text(error, fallback="unexpected error", limit=300):
+    if isinstance(error, BaseException):
+        text = str(error).strip() or error.__class__.__name__
+    else:
+        text = str(error or "").strip()
+    text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    if not text:
+        text = fallback
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _normalize_workspace(path):
+    return Path(os.path.abspath(str(Path(path).expanduser())))
+
+
 def measure(workspace):
     from workspace_care.core import diagnostics, history
     report = diagnostics.status(workspace, include_controls=True)
@@ -130,7 +153,10 @@ class Desktop:
                 workspace = workspace_ui.load_workspace_preference() or workspace_ui.default_workspace()
             except Exception:
                 workspace = Path.home() / "bounty-workspace"
-        self.workspace = Path(os.path.abspath(str(Path(workspace).expanduser())))
+        try:
+            self.workspace = _normalize_workspace(workspace)
+        except Exception:
+            self.workspace = Path.home() / "bounty-workspace"
         if mode is None:
             try:
                 demo_path = (ROOT / "demo").resolve()
@@ -172,7 +198,9 @@ class Desktop:
         self.campaign_thread = None
         self.stop_event = None
         self._stop_requested = False
+        self._campaign_workspace = None
         self._cycle_thread = None
+        self._cycle_workspace = None
         self._worker_error = None
         self._cycle_error = None
         self._auto_refresh_id = None
@@ -231,7 +259,8 @@ class Desktop:
                 self.stop_event.set()
             try:
                 import workspace_ui
-                workspace_ui.request_campaign_stop(self.workspace)
+                workspace_ui.request_campaign_stop(
+                    getattr(self, "_campaign_workspace", None) or self.workspace)
             except Exception:
                 pass
             self.campaign_thread.join(timeout=1.5)
@@ -252,10 +281,11 @@ class Desktop:
 
     def _set_note(self, text):
         self._note_text = text
-        if self.note is not None:
+        note = getattr(self, "note", None)
+        if note is not None:
             try:
-                if self.note.winfo_exists():
-                    self.note.configure(text=text)
+                if note.winfo_exists():
+                    note.configure(text=text)
             except Exception:
                 pass
 
@@ -475,8 +505,7 @@ class Desktop:
         self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, "Close to discard this session. Saved reports remain.", 12, self.muted)
         self.note.pack(side="left")
-        from workspace_care import __version__
-        self.label(footer, "v" + __version__, 12, self.muted).pack(side="right")
+        self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=24)
         self.settings(body)
@@ -541,10 +570,15 @@ class Desktop:
         try:
             import workspace_ui
             status = workspace_ui.workspace_status(self.workspace)
-        except Exception:
-            status = {"workspace": str(self.workspace), "ready": False, "error": "workspace status unavailable"}
+        except Exception as error:
+            status = {"workspace": str(self.workspace), "ready": False,
+                      "error": "workspace status unavailable: " + _error_text(error, "unknown error")}
         if not isinstance(status, dict):
-            status = {"workspace": str(self.workspace), "ready": False, "error": "workspace status unavailable"}
+            status = {"workspace": str(self.workspace), "ready": False,
+                      "error": "workspace status unavailable: no status returned"}
+        else:
+            status = dict(status)
+            status.setdefault("workspace", str(self.workspace))
         self.status = status
         return status
 
@@ -574,9 +608,12 @@ class Desktop:
             "tasks_by_status": status.get("tasks_by_status"),
             "tasks_total": status.get("tasks_total"),
             "cases_total": status.get("cases_total"),
+            "leads_total": status.get("leads_total"),
             "programs_total": status.get("programs_total"),
             "programs_cash_paying": status.get("programs_cash_paying"),
             "daily_spend_usd": status.get("daily_spend_usd"),
+            "database_state": (status.get("database") or {}).get("state")
+            if isinstance(status.get("database"), dict) else status.get("database"),
             "recent_tasks": status.get("recent_tasks"),
             "findings": status.get("findings"),
             "campaign": {
@@ -594,18 +631,21 @@ class Desktop:
     def _initialized(self):
         try:
             import workspace_ui
-            return workspace_ui.workspace_initialized(self.workspace)
+            return bool(workspace_ui.workspace_initialized(self.workspace))
         except Exception:
-            return False
+            status = getattr(self, "status", None)
+            return bool(isinstance(status, dict) and status.get("initialized"))
 
     def _sync_threads(self):
         if self.campaign_thread is not None and not self.campaign_thread.is_alive():
+            workspace = getattr(self, "_campaign_workspace", None) or self.workspace
             self.campaign_thread = None
             self.stop_event = None
             self._stop_requested = False
+            self._campaign_workspace = None
             try:
                 import workspace_ui
-                workspace_ui.save_rules(self.workspace, dispatch_enabled=False)
+                workspace_ui.save_rules(workspace, dispatch_enabled=False)
             except Exception:
                 pass
             if self._worker_error:
@@ -613,6 +653,7 @@ class Desktop:
                 self._worker_error = None
         if self._cycle_thread is not None and not self._cycle_thread.is_alive():
             self._cycle_thread = None
+            self._cycle_workspace = None
             if self._cycle_error:
                 self._set_note(self._cycle_error)
                 self._cycle_error = None
@@ -735,7 +776,7 @@ class Desktop:
         self.button(footer, "Maintenance page", self.browser)
         self.note = self.label(footer, self._note_text or "Public submission always requires your approval.", 12, self.muted)
         self.note.pack(side="left")
-        self.label(footer, "v" + __version__, 12, self.muted).pack(side="right")
+        self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
 
     def _draw_onboarding(self):
         top = tk.Frame(self.panel, bg=self.page)
@@ -775,58 +816,103 @@ class Desktop:
     # ------------------------------------------------------------------
 
     def _set_workspace(self, path, *, save_preference=True):
-        import workspace_ui
-        target = Path(os.path.abspath(str(Path(path).expanduser())))
+        campaign = getattr(self, "campaign_thread", None)
+        if campaign is not None and campaign.is_alive():
+            messagebox.showerror("Campaign running",
+                                 "Stop the running campaign before changing workspaces.",
+                                 parent=self.root)
+            return
+        cycle = getattr(self, "_cycle_thread", None)
+        if cycle is not None and cycle.is_alive():
+            messagebox.showerror("Cycle running",
+                                 "Wait for the current cycle to finish before changing workspaces.",
+                                 parent=self.root)
+            return
+        try:
+            target = _normalize_workspace(path)
+        except Exception as error:
+            messagebox.showerror("Unable to use workspace",
+                                 _error_text(error, "The workspace path is not valid."),
+                                 parent=self.root)
+            return
         if target != self.workspace:
             try:
-                self.cases.book.db.close()
+                book = self.cases.__dict__.get("book")
+                if book is not None:
+                    book.db.close()
             except Exception:
                 pass
+            previous_page = getattr(self, "page_name", "autonomy")
             self.workspace = target
             from case_view import Cases
             self.cases = Cases(self)
             self.cases.visible = False
-            self.page_name = "autonomy"
+            self.page_name = "setup" if previous_page == "setup" else "autonomy"
             self.selected_finding = None
             self.status = {}
             self._last_status_sig = None
         if save_preference:
             try:
+                import workspace_ui
                 workspace_ui.save_workspace_preference(self.workspace)
-            except ValueError as error:
-                messagebox.showerror("Unable to save workspace preference", str(error), parent=self.root)
+            except Exception as error:
+                messagebox.showerror("Unable to save workspace preference",
+                                     _error_text(error, "Workspace preference could not be saved."),
+                                     parent=self.root)
         self._onboarding_error = ""
         self._fetch_status()
         self.draw()
 
     def _choose_folder(self):
         start = self.workspace.parent if self.workspace.parent.is_dir() else Path.home()
-        chosen = filedialog.askdirectory(title="Choose a workspace folder", initialdir=str(start))
+        try:
+            chosen = filedialog.askdirectory(title="Choose a workspace folder", initialdir=str(start))
+        except Exception as error:
+            messagebox.showerror("Unable to choose folder",
+                                 _error_text(error, "The folder chooser could not be opened."),
+                                 parent=self.root)
+            return
         if not chosen:
             return
-        target = Path(chosen).expanduser()
+        try:
+            target = Path(chosen).expanduser()
+        except Exception as error:
+            messagebox.showerror("Choose a folder",
+                                 _error_text(error, "Select an existing folder for the workspace."),
+                                 parent=self.root)
+            return
         if not target.is_dir():
             messagebox.showerror("Choose a folder", "Select an existing folder for the workspace.", parent=self.root)
             return
         self._set_workspace(target, save_preference=True)
 
     def _initialize_current(self):
-        import workspace_ui
-        payload = workspace_ui.initialize_workspace(self.workspace)
+        try:
+            import workspace_ui
+            payload = workspace_ui.initialize_workspace(self.workspace)
+        except Exception as error:
+            message = "Workspace setup failed: " + _error_text(error, "unknown error")
+            self._onboarding_error = message
+            messagebox.showerror("Unable to create workspace", message, parent=self.root)
+            self.draw()
+            return
         if not isinstance(payload, dict) or payload.get("ok") is not True:
-            error = payload.get("error") if isinstance(payload, dict) else "Workspace setup failed."
-            self._onboarding_error = str(error or "Workspace setup failed.")
+            error = payload.get("error") if isinstance(payload, dict) else None
+            self._onboarding_error = _error_text(error, "Workspace setup failed.")
             messagebox.showerror("Unable to create workspace", self._onboarding_error, parent=self.root)
             self.draw()
             return
         self._onboarding_error = ""
         try:
+            import workspace_ui
             workspace_ui.save_workspace_preference(self.workspace)
-        except ValueError as error:
-            messagebox.showerror("Unable to save workspace preference", str(error), parent=self.root)
+        except Exception as error:
+            messagebox.showerror("Unable to save workspace preference",
+                                 _error_text(error, "Workspace preference could not be saved."),
+                                 parent=self.root)
         self._set_note("Workspace ready. Configure providers and API keys in Setup, then start from Autonomy.")
         self._fetch_status()
-        self.page_name = "autonomy"
+        self.page_name = "setup"
         self.draw()
 
     def _campaign_running(self):
@@ -852,25 +938,29 @@ class Desktop:
 
     def _start_campaign(self):
         import threading
-        import workspace_ui
         if self._campaign_running():
             return
         try:
+            import workspace_ui
             # Writes pipeline.dispatch_enabled=true, calls campaign.set_dispatch(ws, True)
             # when available, and keeps state/scout_dispatch.enabled consistent.
             workspace_ui.save_rules(self.workspace, dispatch_enabled=True)
         except Exception as error:
-            messagebox.showerror("Unable to start campaign", str(error), parent=self.root)
+            messagebox.showerror("Unable to start campaign",
+                                 _error_text(error, "The campaign could not be started."),
+                                 parent=self.root)
             return
         try:
+            import workspace_ui
             workspace_ui.clear_campaign_stop(self.workspace)
         except Exception:
             pass
         stop_event = threading.Event()
         self.stop_event = stop_event
         self._stop_requested = False
+        self._campaign_workspace = self.workspace
         self._worker_error = None
-        thread = threading.Thread(target=self._campaign_worker, args=(stop_event,),
+        thread = threading.Thread(target=self._campaign_worker, args=(stop_event, self.workspace),
                                   daemon=True, name="cybersnipe-campaign")
         self.campaign_thread = thread
         thread.start()
@@ -878,31 +968,33 @@ class Desktop:
         self._fetch_status()
         self.draw()
 
-    def _campaign_worker(self, stop_event):
+    def _campaign_worker(self, stop_event, workspace=None):
         try:
             from bounty_hunter import campaign
-            campaign.run_campaign(self.workspace, stop_event=stop_event)
-        except Exception:
-            self._worker_error = "Campaign stopped with an error. Check Setup diagnostics."
+            campaign.run_campaign(workspace or self.workspace, stop_event=stop_event)
+        except Exception as error:
+            self._worker_error = ("Campaign stopped with an error: "
+                                  + _error_text(error, "unknown error") + ". Check Setup diagnostics.")
 
     def _stop_campaign(self):
         self._stop_requested = True
         if self.stop_event is not None:
             self.stop_event.set()
+        workspace = getattr(self, "_campaign_workspace", None) or self.workspace
         try:
             import workspace_ui
-            workspace_ui.request_campaign_stop(self.workspace)
+            workspace_ui.request_campaign_stop(workspace)
         except Exception:
             pass
         try:
             import workspace_ui
-            workspace_ui.save_rules(self.workspace, dispatch_enabled=False)
+            workspace_ui.save_rules(workspace, dispatch_enabled=False)
         except Exception:
             try:
                 from bounty_hunter import campaign
                 setter = getattr(campaign, "set_dispatch", None)
                 if callable(setter):
-                    setter(self.workspace, False)
+                    setter(workspace, False)
             except Exception:
                 pass
         self._set_note("Stop requested. The campaign stops after the current step.")
@@ -921,26 +1013,29 @@ class Desktop:
 
     def _run_cycle(self):
         import threading
-        import workspace_ui
         if self._cycle_thread is not None and self._cycle_thread.is_alive():
             return
         try:
+            import workspace_ui
             workspace_ui.clear_campaign_stop(self.workspace)
         except Exception:
             pass
         self._cycle_error = None
-        thread = threading.Thread(target=self._cycle_worker, daemon=True, name="cybersnipe-cycle")
+        self._cycle_workspace = self.workspace
+        thread = threading.Thread(target=self._cycle_worker, args=(self.workspace,),
+                                   daemon=True, name="cybersnipe-cycle")
         self._cycle_thread = thread
         thread.start()
         self._set_note("Running one campaign cycle in the background…")
         self.draw()
 
-    def _cycle_worker(self):
+    def _cycle_worker(self, workspace=None):
         try:
             from bounty_hunter import campaign
-            campaign.run_cycle(self.workspace)
-        except Exception:
-            self._cycle_error = "Cycle stopped with an error. Check Setup diagnostics."
+            campaign.run_cycle(workspace or self.workspace)
+        except Exception as error:
+            self._cycle_error = ("Cycle stopped with an error: "
+                                 + _error_text(error, "unknown error") + ". Check Setup diagnostics.")
 
     # ------------------------------------------------------------------
     # Autonomy page
@@ -948,6 +1043,16 @@ class Desktop:
 
     def _card(self, parent, **kw):
         return tk.Frame(parent, bg=self.card, padx=18, pady=14, **kw)
+
+    def _campaign_state(self, status, ready):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        if self._campaign_running() and not (
+                isinstance(status.get("campaign"), dict) and status["campaign"].get("running")):
+            status = dict(status)
+            campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+            status["campaign"] = {**campaign, "running": True}
+        return autonomy_view.campaign_state(status, ready)
 
     def _page_autonomy(self, status):
         import autonomy_view
@@ -986,7 +1091,7 @@ class Desktop:
                     self._confirm_run_cycle, side="left", padx=(0, 8),
                     enabled=ready and not running and not cycling)
         self.button(buttons, "Open Findings", lambda: self._show_page("findings"), side="left", padx=(0, 8))
-        state = autonomy_view.campaign_state(status, ready)
+        state = self._campaign_state(status, ready)
         state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.muted
         self.label(buttons, state, 13, state_color, "bold").pack(side="right")
 
@@ -1011,7 +1116,7 @@ class Desktop:
             spend = float(status.get("daily_spend_usd", 0) or 0)
         except (TypeError, ValueError):
             spend = 0.0
-        state = autonomy_view.campaign_state(status, ready)
+        state = self._campaign_state(status, ready)
         state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.fg
         cards = [
             ("Campaign state", state, state_color, ""),
@@ -1245,16 +1350,40 @@ class Desktop:
                               anchor="w", justify="left", wraplength=wraplength)
 
     def _page_setup(self, status):
-        import workspace_ui
-        inner = self._scrollable_page()
         try:
-            editor = workspace_ui.build_provider_editor_state(self.workspace)
-        except Exception:
+            import workspace_ui
+        except Exception as error:
+            workspace_ui = None
+            import_error = _error_text(error, "workspace configuration helper unavailable")
+        else:
+            import_error = None
+        inner = self._scrollable_page()
+        if workspace_ui is None:
             editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
-                      "missing_env": [], "error": "Unable to read workspace configuration"}
+                      "missing_env": [],
+                      "error": "Unable to read workspace configuration: " + import_error}
+        else:
+            try:
+                editor = workspace_ui.build_provider_editor_state(self.workspace)
+                if not isinstance(editor, dict):
+                    editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
+                              "missing_env": [], "error": "Unable to read workspace configuration"}
+            except Exception as error:
+                editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
+                          "missing_env": [],
+                          "error": "Unable to read workspace configuration: "
+                                   + _error_text(error, "unknown error")}
         providers = editor.get("providers") if isinstance(editor.get("providers"), list) else []
         roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
-        provider_names = [item.get("name") for item in providers if isinstance(item, dict) and item.get("name")]
+        provider_names = []
+        for item in providers:
+            if isinstance(item, dict) and item.get("name"):
+                name = str(item.get("name"))
+                if name not in provider_names:
+                    provider_names.append(name)
+        standard_roles = tuple(getattr(workspace_ui, "STANDARD_ROLES", ())) if workspace_ui is not None else ()
+        known_lanes = tuple(getattr(workspace_ui, "KNOWN_LANES", ())) if workspace_ui is not None else ()
+        known_platforms = tuple(getattr(workspace_ui, "KNOWN_PLATFORMS", ())) if workspace_ui is not None else ()
 
         # 1. Workspace
         card = self._card(inner)
@@ -1336,7 +1465,7 @@ class Desktop:
         self.label(card, "Choose a provider and model for each role. second_opinion candidates are preserved "
                    "unless you set a provider/model here.", 11, self.muted, justify="left", wraplength=900).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
-        ordered = [name for name in workspace_ui.STANDARD_ROLES if name in roles]
+        ordered = [name for name in standard_roles if name in roles]
         ordered += [name for name in roles if name not in ordered]
         if not ordered:
             self.label(card, "No roles configured yet. Initialize a workspace to load example roles.", 12, self.muted).pack(anchor="w")
@@ -1356,8 +1485,12 @@ class Desktop:
                     self.label(box, "Candidates: " + summary, 11, self.muted).pack(anchor="w", pady=(2, 0))
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(4, 0))
-            provider_var = tk.StringVar(value=str(role.get("provider") or ""))
-            combo = ttk.Combobox(grid, textvariable=provider_var, values=[""] + provider_names,
+            current_provider = str(role.get("provider") or "")
+            provider_var = tk.StringVar(value=current_provider)
+            choices = [""] + list(provider_names)
+            if current_provider and current_provider not in choices:
+                choices.append(current_provider)
+            combo = ttk.Combobox(grid, textvariable=provider_var, values=choices,
                                  state="readonly", width=24, font=(self.family, -12))
             model_entry = self._entry(grid, role.get("model") or "", width=30)
             self._field_label(grid, "Provider").grid(row=0, column=0, sticky="w", padx=(0, 10))
@@ -1372,13 +1505,20 @@ class Desktop:
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 8))
         self.label(card, "Rules & platforms", 16, weight="bold").pack(anchor="w")
-        try:
-            pipeline_doc = workspace_ui.read_pipeline(self.workspace)
-        except ValueError:
+        pipeline_doc = {}
+        platforms_doc = {}
+        if workspace_ui is not None:
+            try:
+                pipeline_doc = workspace_ui.read_pipeline(self.workspace)
+            except Exception:
+                pipeline_doc = {}
+            try:
+                platforms_doc = workspace_ui.read_platforms(self.workspace)
+            except Exception:
+                platforms_doc = {}
+        if not isinstance(pipeline_doc, dict):
             pipeline_doc = {}
-        try:
-            platforms_doc = workspace_ui.read_platforms(self.workspace)
-        except ValueError:
+        if not isinstance(platforms_doc, dict):
             platforms_doc = {}
         pipe = pipeline_doc.get("pipeline") if isinstance(pipeline_doc.get("pipeline"), dict) else {}
         discovery = pipeline_doc.get("discovery") if isinstance(pipeline_doc.get("discovery"), dict) else {}
@@ -1398,9 +1538,12 @@ class Desktop:
         self._checkbox(card, "Pause scheduled cron jobs (safe default)", paused_var).pack(anchor="w")
         numbers = tk.Frame(card, bg=self.card)
         numbers.pack(fill="x", pady=(8, 4))
-        scope_entry = self._entry(numbers, str(pipe.get("max_scope_age_hours", 24)), width=8)
-        workers_entry = self._entry(numbers, str(concurrency.get("max_concurrent_workers", 4)), width=8)
-        leads_entry = self._entry(numbers, str(discovery.get("max_leads_per_cycle", 5)), width=8)
+        scope_value = pipe.get("max_scope_age_hours", 24)
+        workers_value = concurrency.get("max_concurrent_workers", 4)
+        leads_value = discovery.get("max_leads_per_cycle", 5)
+        scope_entry = self._entry(numbers, str(24 if scope_value is None else scope_value), width=8)
+        workers_entry = self._entry(numbers, str(4 if workers_value is None else workers_value), width=8)
+        leads_entry = self._entry(numbers, str(5 if leads_value is None else leads_value), width=8)
         for col, (caption, widget) in enumerate((
                 ("Max scope age (hours, <=24)", scope_entry),
                 ("Max concurrent workers", workers_entry),
@@ -1415,19 +1558,28 @@ class Desktop:
         lane_wrap = tk.Frame(card, bg=self.card)
         lane_wrap.pack(fill="x")
         self._setup_lane_vars = {}
-        for lane in workspace_ui.KNOWN_LANES:
-            lane_var = tk.BooleanVar(value=bool(lanes_cfg.get(lane, lane != "js_mining")))
-            self._setup_lane_vars[lane] = lane_var
-            self._checkbox(lane_wrap, lane, lane_var, wraplength=220).pack(side="left", padx=(0, 10))
+        for lane in known_lanes:
+            lane_name = str(lane)
+            lane_var = tk.BooleanVar(value=bool(lanes_cfg.get(lane_name, lane_name != "js_mining")))
+            self._setup_lane_vars[lane_name] = lane_var
+            self._checkbox(lane_wrap, lane_name, lane_var, wraplength=220).pack(side="left", padx=(0, 10))
         self.label(card, "Platforms", 12, self.muted, "bold").pack(anchor="w", pady=(8, 2))
         platform_wrap = tk.Frame(card, bg=self.card)
         platform_wrap.pack(fill="x")
         self._setup_platform_vars = {}
         platform_cfg = platforms_doc.get("platforms") if isinstance(platforms_doc.get("platforms"), dict) else {}
-        platform_names = list(workspace_ui.KNOWN_PLATFORMS)
-        platform_names += [name for name in platform_cfg if name not in platform_names]
+        platform_lookup = {str(name): entry for name, entry in platform_cfg.items()}
+        platform_names = []
+        for name in known_platforms:
+            text = str(name)
+            if text not in platform_names:
+                platform_names.append(text)
+        for name in platform_lookup:
+            if name not in platform_names:
+                platform_names.append(name)
         for platform in platform_names:
-            entry = platform_cfg.get(platform) if isinstance(platform_cfg.get(platform), dict) else {}
+            entry = platform_lookup.get(platform)
+            entry = entry if isinstance(entry, dict) else {}
             platform_var = tk.BooleanVar(value=bool(entry.get("enabled", True)))
             self._setup_platform_vars[platform] = platform_var
             self._checkbox(platform_wrap, platform, platform_var, wraplength=180).pack(side="left", padx=(0, 8))
@@ -1462,52 +1614,82 @@ class Desktop:
                        12, self.muted).pack(anchor="w", pady=(8, 0))
 
     def _save_providers(self):
-        import workspace_ui
+        try:
+            import workspace_ui
+        except Exception as error:
+            messagebox.showerror("Unable to save providers",
+                                 _error_text(error, "workspace configuration helper unavailable"),
+                                 parent=self.root)
+            return
         providers_patch = {}
         secrets_patch = {}
         for name, widgets in self._setup_provider_widgets.items():
             try:
                 local = bool(widgets["local"].get())
                 env_name = widgets["api_key_env"].get().strip()
-                providers_patch[name] = {
-                    "base_url": widgets["base_url"].get().strip(),
-                    "type": widgets["type"].get().strip(),
-                    "family": widgets["family"].get().strip(),
-                    "api_key_env": env_name,
-                    "local": local,
-                }
                 key_value = widgets["api_key"].get()
-                if key_value and env_name:
-                    secrets_patch[env_name] = key_value
-                elif key_value and not env_name:
-                    messagebox.showerror("API key env var required",
-                                         f"Enter the environment variable name for the {name} API key "
-                                         "(for example DEEPSEEK_API_KEY).",
-                                         parent=self.root)
-                    return
-            except Exception:
-                continue
+                base_url = widgets["base_url"].get().strip()
+                provider_type = widgets["type"].get().strip()
+                family = widgets["family"].get().strip()
+            except Exception as error:
+                messagebox.showerror("Unable to save providers",
+                                     f"Could not read settings for {name}: "
+                                     + _error_text(error, "widget unavailable"),
+                                     parent=self.root)
+                return
+            if key_value and not env_name:
+                messagebox.showerror("API key env var required",
+                                     f"Enter the environment variable name for the {name} API key "
+                                     "(for example DEEPSEEK_API_KEY).",
+                                     parent=self.root)
+                return
+            providers_patch[name] = {
+                "base_url": base_url,
+                "type": provider_type,
+                "family": family,
+                "api_key_env": env_name,
+                "local": local,
+            }
+            if key_value and env_name:
+                secrets_patch[env_name] = key_value
         try:
             workspace_ui.save_provider_settings(self.workspace, providers_patch, {}, secrets_patch)
         except ValueError as error:
             messagebox.showerror("Unable to save providers", str(error), parent=self.root)
             return
-        except OSError:
-            messagebox.showerror("Unable to save providers", "Workspace files could not be written.", parent=self.root)
+        except OSError as error:
+            detail = _error_text(error, "")
+            message = "Workspace files could not be written." + (f" {detail}" if detail else "")
+            messagebox.showerror("Unable to save providers", message, parent=self.root)
+            return
+        except Exception as error:
+            messagebox.showerror("Unable to save providers",
+                                 _error_text(error, "Unable to save providers."),
+                                 parent=self.root)
             return
         self._set_note("Provider settings saved. API keys are stored only in the private workspace .env.")
         self._fetch_status()
         self.draw()
 
     def _save_roles(self):
-        import workspace_ui
+        try:
+            import workspace_ui
+        except Exception as error:
+            messagebox.showerror("Unable to save roles",
+                                 _error_text(error, "workspace configuration helper unavailable"),
+                                 parent=self.root)
+            return
         roles_patch = {}
         for name, widgets in self._setup_role_widgets.items():
             try:
                 provider = widgets["provider"].get().strip()
                 model = widgets["model"].get().strip()
-            except Exception:
-                continue
+            except Exception as error:
+                messagebox.showerror("Unable to save roles",
+                                     f"Could not read settings for {name}: "
+                                     + _error_text(error, "widget unavailable"),
+                                     parent=self.root)
+                return
             patch = {}
             if provider:
                 patch["provider"] = provider
@@ -1520,8 +1702,15 @@ class Desktop:
         except ValueError as error:
             messagebox.showerror("Unable to save roles", str(error), parent=self.root)
             return
-        except OSError:
-            messagebox.showerror("Unable to save roles", "Workspace files could not be written.", parent=self.root)
+        except OSError as error:
+            detail = _error_text(error, "")
+            message = "Workspace files could not be written." + (f" {detail}" if detail else "")
+            messagebox.showerror("Unable to save roles", message, parent=self.root)
+            return
+        except Exception as error:
+            messagebox.showerror("Unable to save roles",
+                                 _error_text(error, "Unable to save roles."),
+                                 parent=self.root)
             return
         self._set_note("Role assignments saved.")
         self._fetch_status()
@@ -1529,7 +1718,13 @@ class Desktop:
 
     def _add_provider_dialog(self):
         import re
-        import workspace_ui
+        try:
+            import workspace_ui
+        except Exception as error:
+            messagebox.showerror("Unable to add provider",
+                                 _error_text(error, "workspace configuration helper unavailable"),
+                                 parent=self.root)
+            return
         dialog = tk.Toplevel(self.root, bg=self.card, padx=20, pady=16)
         dialog.title("Add provider")
         dialog.transient(self.root)
@@ -1557,7 +1752,7 @@ class Desktop:
             name = fields["name"].get().strip()
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name):
                 messagebox.showerror("Check provider name",
-                                     "Use letters, digits, underscore, dot or hyphen; start with a letter.",
+                                     "Use letters, digits, underscore, dot or hyphen; start with a letter or underscore.",
                                      parent=dialog)
                 return
             patch = {
@@ -1569,15 +1764,28 @@ class Desktop:
             }
             secrets = {}
             key_value = key_entry.get()
-            if key_value and patch["api_key_env"]:
+            if key_value and not patch["api_key_env"]:
+                messagebox.showerror("API key env var required",
+                                     f"Enter the environment variable name for the {name} API key "
+                                     "(for example DEEPSEEK_API_KEY).",
+                                     parent=dialog)
+                return
+            if key_value:
                 secrets[patch["api_key_env"]] = key_value
             try:
                 workspace_ui.save_provider_settings(self.workspace, {name: patch}, {}, secrets)
             except ValueError as error:
                 messagebox.showerror("Unable to add provider", str(error), parent=dialog)
                 return
-            except OSError:
-                messagebox.showerror("Unable to add provider", "Workspace files could not be written.", parent=dialog)
+            except OSError as error:
+                detail = _error_text(error, "")
+                message = "Workspace files could not be written." + (f" {detail}" if detail else "")
+                messagebox.showerror("Unable to add provider", message, parent=dialog)
+                return
+            except Exception as error:
+                messagebox.showerror("Unable to add provider",
+                                     _error_text(error, "Unable to add provider."),
+                                     parent=dialog)
                 return
             dialog.destroy()
             self._set_note("Provider added. Review roles and diagnostics.")
@@ -1589,14 +1797,27 @@ class Desktop:
         self.button(buttons, "Add provider", apply, True)
         self.button(buttons, "Cancel", dialog.destroy)
         dialog.bind("<Escape>", lambda _: dialog.destroy())
+        dialog.update_idletasks()
+        try:
+            dialog.grab_set()
+        except Exception:
+            pass
         fields["name"].focus_set()
-        dialog.grab_set()
 
     def _save_rules(self):
-        import workspace_ui
+        import math
+        try:
+            import workspace_ui
+        except Exception as error:
+            messagebox.showerror("Unable to save rules",
+                                 _error_text(error, "workspace configuration helper unavailable"),
+                                 parent=self.root)
+            return
         try:
             pipeline_doc = workspace_ui.read_pipeline(self.workspace)
-        except ValueError:
+        except Exception:
+            pipeline_doc = {}
+        if not isinstance(pipeline_doc, dict):
             pipeline_doc = {}
         old_pipe = pipeline_doc.get("pipeline") if isinstance(pipeline_doc.get("pipeline"), dict) else {}
         old_dispatch = old_pipe.get("dispatch_enabled") is True
@@ -1611,6 +1832,12 @@ class Desktop:
             scope_text = widgets["scope"].get().strip()
             workers_text = widgets["workers"].get().strip()
             leads_text = widgets["leads"].get().strip()
+        except Exception as error:
+            messagebox.showerror("Check rules",
+                                 "Could not read rule settings: " + _error_text(error, "widget unavailable"),
+                                 parent=self.root)
+            return
+        try:
             scope = float(scope_text)
             workers = int(workers_text)
             leads = int(leads_text)
@@ -1619,6 +1846,19 @@ class Desktop:
                                  "Enter numeric values: scope hours (<=24), workers (>=1), leads (>=0).",
                                  parent=self.root)
             return
+        if not math.isfinite(scope) or not 0 < scope <= 24 or workers < 1 or leads < 0:
+            messagebox.showerror("Check rules",
+                                 "Enter numeric values: scope hours (<=24), workers (>=1), leads (>=0).",
+                                 parent=self.root)
+            return
+
+        def reset_toggles():
+            try:
+                widgets["dispatch"].set(old_dispatch)
+                widgets["active_testing"].set(old_active)
+            except Exception:
+                pass
+
         if dispatch and not old_dispatch:
             if not messagebox.askyesno(
                     "Enable live dispatch gate?",
@@ -1626,6 +1866,7 @@ class Desktop:
                     "This allows the campaign to act within fail-closed scope. Public report submission "
                     "is never autonomous and still requires your approval.",
                     parent=self.root, default="no"):
+                reset_toggles()
                 return
         if active and not old_active:
             if not messagebox.askyesno(
@@ -1634,9 +1875,17 @@ class Desktop:
                     "This is off by default. Only enable with fresh scope and grants. "
                     "Public report submission still requires your approval.",
                     parent=self.root, default="no"):
+                reset_toggles()
                 return
-        lanes = {name: bool(var.get()) for name, var in self._setup_lane_vars.items()}
-        platforms = [name for name, var in self._setup_platform_vars.items() if bool(var.get())]
+        try:
+            lanes = {name: bool(var.get()) for name, var in self._setup_lane_vars.items()}
+            platforms = [name for name, var in self._setup_platform_vars.items() if bool(var.get())]
+        except Exception as error:
+            messagebox.showerror("Check rules",
+                                 "Could not read lane or platform settings: "
+                                 + _error_text(error, "widget unavailable"),
+                                 parent=self.root)
+            return
         try:
             workspace_ui.save_rules(
                 self.workspace,
@@ -1652,8 +1901,15 @@ class Desktop:
         except ValueError as error:
             messagebox.showerror("Unable to save rules", str(error), parent=self.root)
             return
-        except OSError:
-            messagebox.showerror("Unable to save rules", "Workspace files could not be written.", parent=self.root)
+        except OSError as error:
+            detail = _error_text(error, "")
+            message = "Workspace files could not be written." + (f" {detail}" if detail else "")
+            messagebox.showerror("Unable to save rules", message, parent=self.root)
+            return
+        except Exception as error:
+            messagebox.showerror("Unable to save rules",
+                                 _error_text(error, "Unable to save rules."),
+                                 parent=self.root)
             return
         self._set_note("Rules saved. Safe defaults stay off unless you explicitly enable them.")
         self._fetch_status()
@@ -1664,14 +1920,19 @@ class Desktop:
     # ------------------------------------------------------------------
 
     def _page_health(self, status):
-        import workspace_ui
+        try:
+            import workspace_ui
+        except Exception:
+            workspace_ui = None
         status = status if isinstance(status, dict) else {}
         report = status.get("diagnostics") if isinstance(status.get("diagnostics"), dict) else None
+        report_config = report.get("configuration") if report and isinstance(report.get("configuration"), dict) else {}
+        report_database = report.get("database") if report and isinstance(report.get("database"), dict) else {}
         config = status.get("config") if isinstance(status.get("config"), dict) else {}
-        failures = config.get("failures", (report or {}).get("configuration", {}).get("failures", 0))
-        warnings = config.get("warnings", (report or {}).get("configuration", {}).get("warnings", 0))
+        failures = config.get("failures", report_config.get("failures", 0))
+        warnings = config.get("warnings", report_config.get("warnings", 0))
         database = status.get("database") if isinstance(status.get("database"), dict) else {}
-        db_state = database.get("state") or ((report or {}).get("database", {}) or {}).get("state") or "unknown"
+        db_state = database.get("state") or report_database.get("state") or "unknown"
         healthy = status.get("healthy")
         if healthy is None and report is not None:
             healthy = report.get("healthy")
@@ -1720,16 +1981,11 @@ class Desktop:
         diagnostics_rows = []
         if isinstance(config.get("diagnostics"), list):
             diagnostics_rows = config["diagnostics"]
-        elif report is not None:
+        elif workspace_ui is not None:
             try:
                 editor = workspace_ui.build_provider_editor_state(self.workspace)
-                diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
-            except Exception:
-                diagnostics_rows = []
-        else:
-            try:
-                editor = workspace_ui.build_provider_editor_state(self.workspace)
-                diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
+                if isinstance(editor, dict) and isinstance(editor.get("diagnostics"), list):
+                    diagnostics_rows = editor["diagnostics"]
             except Exception:
                 diagnostics_rows = []
         if not diagnostics_rows:
@@ -1769,7 +2025,11 @@ def main():
     if args not in ([], ["--gui"], ["--self-test"]):
         if not os.environ.get("BOUNTY_WORKSPACE"):
             os.environ["BOUNTY_WORKSPACE"] = os.getcwd()
-        from bounty_hunter.cli import main as cli_main
+        try:
+            from bounty_hunter.cli import main as cli_main
+        except Exception as error:
+            print("CyberSnipe CLI unavailable: " + _error_text(error, "unknown error"), file=sys.stderr)
+            raise SystemExit(1) from None
         raise SystemExit(cli_main(args))
     _load_tk()
     if sys.platform == "win32":

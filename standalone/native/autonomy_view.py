@@ -58,13 +58,12 @@ def readiness(status) -> dict:
     if failures:
         blockers.append(f"Fix {failures} configuration failure(s) in Setup or run doctor.")
     providers = status.get("providers") if isinstance(status.get("providers"), list) else []
-    if not providers:
+    valid_providers = [provider for provider in providers if isinstance(provider, dict)]
+    if not valid_providers:
         blockers.append("Add at least one model provider in Setup.")
     else:
         missing_keys = []
-        for provider in providers:
-            if not isinstance(provider, dict):
-                continue
+        for provider in valid_providers:
             if provider.get("local"):
                 continue
             if not provider.get("configured"):
@@ -74,7 +73,12 @@ def readiness(status) -> dict:
         if missing_keys:
             blockers.append("Configure API keys in Setup for: " + ", ".join(missing_keys) + ".")
     roles = _mapping(status.get("roles"))
-    if not roles:
+    has_roles = any(
+        (isinstance(role, dict) and (role.get("provider") or role.get("model") or role.get("candidates")))
+        or (not isinstance(role, dict) and bool(role))
+        for role in roles.values()
+    )
+    if not has_roles:
         blockers.append("Assign model roles in Setup.")
     missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
     missing_names = sorted({_text(name, 80) for name in missing_env if _text(name, 80)})

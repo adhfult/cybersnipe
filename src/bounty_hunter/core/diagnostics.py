@@ -55,7 +55,12 @@ def dispatch_marker(root):
             return "Absent"
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 64:
             return "Unknown"
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         with os.fdopen(os.open(path, flags), "rb") as handle:
             if not os.path.samestat(info, os.fstat(handle.fileno())):
                 return "Unknown"

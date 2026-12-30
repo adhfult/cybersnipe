@@ -49,7 +49,12 @@ def _read_regular_bytes(path: Path, limit: int = MAX_ENV_BYTES) -> bytes:
         raise ValueError(".env must be a regular file")
     if info.st_size > limit:
         raise ValueError(".env is too large")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:

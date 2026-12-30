@@ -97,6 +97,9 @@ func copyFile(root *os.Root, entry *zip.File, name string) error {
 }
 
 func run(cli, check bool, args []string) (int, error) {
+	if cli || check {
+		attachParentConsole()
+	}
 	dir, err := os.MkdirTemp("", "CyberSnipe-")
 	if err != nil {
 		return 1, err
@@ -121,9 +124,6 @@ func run(cli, check bool, args []string) (int, error) {
 	}
 	if cli {
 		argv = append(argv, args...)
-	}
-	if cli || check {
-		attachParentConsole()
 	}
 	cmd := exec.Command(filepath.Join(python, exe), argv...)
 	if !cli {

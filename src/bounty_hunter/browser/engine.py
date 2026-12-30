@@ -124,7 +124,12 @@ def _unix_proxy_fetch(
     scope_client._append_headers(lines, dict(headers or {}))
     request_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if not hasattr(socket, "AF_UNIX"):
+        raise scope_client.ProxyUnavailable("AF_UNIX sockets are not supported on this platform")
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except (AttributeError, OSError) as exc:
+        raise scope_client.ProxyUnavailable(f"cannot open scope proxy socket: {exc}") from exc
     sock.settimeout(timeout)
     try:
         sock.connect(str(sock_path))
@@ -688,7 +693,11 @@ class LightpandaEngine(_CDPBrowserBase):
         if len(str(cdp_sock).encode("utf-8")) > proxy_manager.MAX_UNIX_SOCKET_PATH:
             raise EngineError(f"CDP socket path exceeds {proxy_manager.MAX_UNIX_SOCKET_PATH} bytes: {cdp_sock}")
         cdp_sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(cdp_sock.parent, 0o700)
+        try:
+            os.chmod(cdp_sock.parent, 0o700)
+        except OSError:
+            if os.name == "posix":
+                raise
         proxy_manager._clear_socket_dir(cdp_sock)
         if cdp_sock.exists():
             cdp_sock.unlink()
@@ -697,13 +706,16 @@ class LightpandaEngine(_CDPBrowserBase):
         argv = self.build_launch_argv(cdp_sock)
         env = os.environ.copy()
         env["LIGHTPANDA_DISABLE_TELEMETRY"] = "true"
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
         self._proc = subprocess.Popen(
             argv,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            start_new_session=True,
+            **popen_kwargs,
         )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -914,7 +926,7 @@ class ChromiumEngine(_CDPBrowserBase):
         }
         if preexec is not None:
             kwargs["preexec_fn"] = preexec
-        else:
+        elif os.name == "posix":
             kwargs["start_new_session"] = True
         self._proc = subprocess.Popen(launch_argv, **kwargs)
 
@@ -950,9 +962,15 @@ class ChromiumEngine(_CDPBrowserBase):
             proc = self._proc
             self._proc = None
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
+                killpg = getattr(os, "killpg", None)
+                killed = False
+                if killpg is not None:
+                    try:
+                        killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                        killed = True
+                    except OSError:
+                        pass
+                if not killed:
                     try:
                         proc.kill()
                     except OSError:

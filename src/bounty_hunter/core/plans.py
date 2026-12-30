@@ -29,6 +29,8 @@ def _validate_saved(plan):
 
 
 def _read(path):
+    if os.name != "posix":
+        raise ValueError("saved plans require POSIX")
     info = checked_path(path).stat()
     if info.st_nlink != 1 or info.st_mode & 0o077 or info.st_size > 16384 or info.st_uid != os.getuid():
         raise ValueError("expected private plan")
@@ -61,11 +63,12 @@ def _write(path, plan, due, state):
             os.replace(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def configure(root, plan, now, *, apply=False, replace=False):
