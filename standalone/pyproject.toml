@@ -7,7 +7,8 @@ name = "workspace-care"
 version = "0.4.2"
 description = "CyberSnipe for local workspace health, backup verification and diagnostic history"
 requires-python = ">=3.11"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = []
 
 [project.scripts]

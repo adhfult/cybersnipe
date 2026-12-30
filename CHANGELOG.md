@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Offer original CyberSnipe work under MIT or Apache-2.0, preserve earlier
+  MIT notices and document [third-party terms](docs/THIRD_PARTY_NOTICES.md).
+- Add a desktop tour, offline example, [contributor guide](CONTRIBUTING.md)
+  and [private disclosure instructions](SECURITY.md).
+
 - Make local `llama.cpp` (`local_llama_server`) optional: no local server or
   local AI/model is required, default example routing uses cloud providers, and
   unused or optional providers do not block readiness for cloud-only

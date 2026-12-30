@@ -50,7 +50,20 @@ _REVIEWED = {
 }
 
 
+# Reviewed screenshots and app artwork are repository-only. No binary
+# exception is added to the release exporter or the historical scan.
+_REVIEWED_IMAGES = {
+    ".github/assets/cases.png": "696a86bfcbe9fffb71f6a747ebcd9d2638102cfeb79dba0b5dc68baea30027a6",
+    ".github/assets/logo.png": "18b1d4b0bcad7c55a459363a3942fe8be0458545aee912461897942ae8b81222",
+    ".github/assets/review-light.png": "223c05c56f8f01543a2f7f299f963cc9d6a1596f7b2ef6528a4690037a46e938",
+    ".github/assets/review.png": "aa4341a67e9e3a8fd109ae6bfbc3756e646e96d6f69fe05880dedd80746d7201",
+    ".github/assets/welcome.png": "5e36fff9da6fb7c3daf8c71ba95cbfd44c601141da42ce9327343b033c57cf8b",
+}
+
+
 def _reviewed(name, data, finding):
+    if finding == "non-text release file":
+        return _REVIEWED_IMAGES.get(name) == hashlib.sha256(data).hexdigest()
     if name not in _REVIEWED:
         return False
     digest, category = _REVIEWED[name]
