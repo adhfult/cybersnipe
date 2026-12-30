@@ -10,6 +10,17 @@ code. A tester needs no terminal, Python installation, administrator access,
 Hermes profile, API key or local server/AI model to use the local dashboard and
 sample workflow.
 
+### Desktop controls
+
+**Setup guide** has three short sections covering the workspace, privacy and
+desktop tools. Use Tab and Enter to navigate and Escape to close the guide.
+The desktop follows the Windows animation setting. On any platform,
+`CYBERSNIPE_REDUCED_MOTION=1` disables animated transitions.
+
+The window uses CyberSnipe’s name and icon. On Windows it registers a dedicated
+taskbar identity before opening the first window. The bundled Python runtime
+can still appear in Task Manager.
+
 ### Product workflow
 
 1. Download the beta for your platform from the table below and open it.
@@ -71,13 +82,13 @@ not make model calls, contact targets or grant approval to submit anything.
 
 ### Offline case workflow details
 
-1. Choose **Guide → Try guided case**. On the first page, check the title
-   and scope and add comma-separated tags. On the second, compare expected
-   and observed values. **Back** keeps edits. **Compare** shows differences.
+1. Choose **Guide → Try guided case**. This fictional account has email
+   alerts turned off. Choose **Next**, then **Compare** to see the result.
+   **New case** starts with blank fields. **Back** keeps your edits.
 2. **Open** adds saved cases or projects to the current queue. **Choose files**
    compares a baseline and an observation file. In an existing queue the
    same action is **Compare files**.
-3. Search titles, scope and tags or filter by status. **Compare pending**
+3. When you have multiple cases, search titles, scope and tags or filter by status. **Compare pending**
    handles visible ready cases only. **History** compares consecutive
    snapshots, including missing and extra fields.
 4. Save as a new file before closing. All exports are plaintext. Use only
@@ -85,8 +96,8 @@ not make model calls, contact targets or grant approval to submit anything.
 
 | Save action | Contents |
 | --- | --- |
-| **Save project** | Entire queue, including hidden rows, tags, latest notes and up to 20 comparisons per case. Open it in a fresh session to resume. |
-| **Save case** | One editable set of inputs and the latest note. Tags and history belong to the project. |
+| **Save with history** or **Save all cases** | Entire queue, including hidden rows, tags, latest notes and up to 20 comparisons per case. Open it in a fresh session to resume. |
+| **Save inputs** | One editable set of inputs and the latest note. Tags and history belong to the project. |
 | **Save template** | Expected values only. Choose **New case → Next → Load template** to reuse it. |
 | **Export draft** | A local text report after manual review. |
 | **Guide → Feedback** | Only the selected area, steps, expected result and actual result. Saved locally for manual sharing. |
@@ -115,7 +126,7 @@ comparison to another project. Invalid inputs prevent partial saves. Use
 `feedback --help` for manual feedback export. Never enter secrets on the
 command line or include sensitive values in shared reports.
 
-For example, use `copies = 3` in expected.txt and `{"copies": 2}` in observed.json.
+For example, use `email alerts = On` in expected.txt and `{"email alerts": "Off"}` in observed.json.
 The result shows a difference and goes to **In review**. Open drill.json on
 the desktop to record a decision. CLI checks never import a review verdict.
 
@@ -329,8 +340,8 @@ The sample case workflow is available on the **Cases** page.
 1. Click **Try examples**, then **Compare pending**. Retention review shows a 30-day expectation
    and a 45-day observation. Backup verification needs evidence. Access
    review matches. The batch skips cases already reviewed.
-2. Select **Retention review** and check the evidence. Choose **Return**
-   to request changes, or **Accept draft**, enter a reason and choose
+2. Select **Retention review** and check the evidence. Choose **Request changes**
+   to send it back for edits. To keep it, choose **Create draft**, enter a reason and choose
    **Export draft** to save a local text report. The decision records
    one tester’s opinion. It grants no independent or submission approval.
 3. Select **Backup verification**, click **Edit** and add `restore = verified`
@@ -339,7 +350,7 @@ The sample case workflow is available on the **Cases** page.
    per line. Names ignore case. Values match exactly after trimming.
    Extra observations are listed outside the baseline. Missing values
    require evidence and differences require an impact statement.
-5. Use **Save case** to preserve inputs and the latest note in a new,
+5. Use **Save inputs** to preserve inputs and the latest note in a new,
    unencrypted JSON file. **Open** starts a fresh comparison and
    review cycle from those inputs. Editing also clears past conclusions.
    Export the draft separately if you want to keep the original decision.

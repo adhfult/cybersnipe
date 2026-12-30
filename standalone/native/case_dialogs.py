@@ -11,14 +11,14 @@ from bounty_hunter.local_cases import clean, controls, private_write, read_colum
 class Sheet:
     """Keep navigation outside the scroll region, including on short displays."""
 
-    def __init__(self, ui, title):
+    def __init__(self, ui, title, *, height=574):
         self.ui = ui
         self.wrapped = []
         win = self.win = tk.Toplevel(ui.root, bg=ui.card)
         win.title(title)
         win.transient(ui.root)
         width = min(648, win.winfo_screenwidth() - 36)
-        height = min(574, win.winfo_screenheight() - 108)
+        height = min(height, win.winfo_screenheight() - 108)
         win.minsize(min(width, 390), min(height, 310))
         x = max(0, min(ui.root.winfo_rootx() + (ui.root.winfo_width()-width)//2, win.winfo_screenwidth()-width))
         y = max(30, min(ui.root.winfo_rooty() + (ui.root.winfo_height()-height)//2, win.winfo_screenheight()-height-50))
@@ -29,7 +29,7 @@ class Sheet:
         self.nav.pack(fill="x")
         canvas = self.canvas = tk.Canvas(win, highlightthickness=0, bg=ui.card)
         bar = ttk.Scrollbar(win, command=canvas.yview)
-        canvas.configure(yscrollcommand=bar.set, yscrollincrement=12)
+        canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         canvas.pack(fill="both", expand=True)
         self.body = tk.Frame(canvas, bg=ui.card, padx=22, pady=15)
@@ -38,14 +38,10 @@ class Sheet:
         self.body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         for key, amount in (("<Prior>", -1), ("<Next>", 1)):
             win.bind(key, lambda _, n=amount: canvas.yview_scroll(n, "pages"))
-        for key in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            win.bind(key, self.wheel)
+        self.scroll = ui.surface.Scroll(win, ui.motion)
+        self.scroll.attach(canvas)
         win.bind("<Escape>", lambda _: win.destroy())
         win.grab_set()
-
-    def wheel(self, event):
-        direction = -1 if event.num == 4 or event.delta > 0 else 1
-        self.canvas.yview_scroll(3 * direction, "units")
 
     def resize(self, event):
         self.canvas.itemconfigure(self.panel, width=event.width)
@@ -57,6 +53,7 @@ class Sheet:
         for parent in (self.body, self.nav, self.footer):
             for widget in parent.winfo_children():
                 widget.destroy()
+        self.scroll.cancel()
         self.canvas.yview_moveto(0)
 
     def text(self, value, *, title=False, accent=False):
@@ -121,8 +118,8 @@ def editor(cases, data=None, *, editing=False):
         step(1, "DETAILS")
         sheet.text("What are you checking?", title=True)
         sheet.text("Name the check and the records it covers. Use sanitized examples only.")
-        title = sheet.field("Case title   ·   e.g. Backup check", fields.get("title", ""))
-        scope = sheet.field("Scope   ·   e.g. March records", fields.get("scope", ""))
+        title = sheet.field("Case title   ·   e.g. Sign-in notifications", fields.get("title", ""))
+        scope = sheet.field("Scope   ·   e.g. Example account", fields.get("scope", ""))
         label = sheet.field("Tags   ·   optional, separated by commas", labels)
 
         def proceed():
@@ -147,11 +144,11 @@ def editor(cases, data=None, *, editing=False):
 
     def evidence():
         step(2, "EVIDENCE")
-        sheet.text("Compare the same names", title=True)
-        sheet.text("Use one name = value per line. Try copies = 3 under Expected and copies = 2 under Observed.")
+        sheet.text("What did you expect to see?", title=True)
+        sheet.text("Use the same field name on both sides. Enter one setting per line, such as email alerts = On.")
         expected = sheet.field("Expected   ·   required", fields.get("expected", ""), 3)
-        observed = sheet.field("Observed   ·   leave blank if unknown", fields.get("observed", ""), 3)
-        impact = sheet.field("Impact   ·   why a difference matters", fields.get("impact", ""), 2)
+        observed = sheet.field("Observed   ·   what you actually saw", fields.get("observed", ""), 3)
+        impact = sheet.field("Why it matters   ·   required for a difference", fields.get("impact", ""), 2)
 
         def capture():
             for name, widget in (("expected", expected), ("observed", observed), ("impact", impact)):
@@ -203,13 +200,13 @@ def editor(cases, data=None, *, editing=False):
 
 GUIDE = (
     ("Start", "Your first comparison", (
-        ("1   Name a check", "A case describes one question. Choose New case and give it a title and a scope, such as Backup check and March records."),
-        ("2   Compare two values", "Enter copies = 3 in Expected and copies = 2 in Observed. Explain the missing copy under Impact, then select Compare."),
-        ("3   Review the difference", "Check the evidence. Return it for changes or add a reason to accept a local draft. Nothing is submitted."),
+        ("1   Try an example", "Try guided case opens a fictional account. The values are made up. Choose Next to see the sample settings."),
+        ("2   Compare the settings", "Email alerts should be on, but the example shows them off. Choose Compare to see what changed and why it matters."),
+        ("3   Decide what to keep", "Edit incorrect details or choose Create draft and add a review note. The draft stays local. Nothing is submitted."),
     )),
     ("Files", "What should I save?", (
-        ("Project", "Save project keeps all cases, tags, notes and the latest 20 comparisons per case in one new file. Open adds those cases to this session. Each requires fresh review."),
-        ("Case or draft", "Save case keeps just the inputs and latest note. Export draft creates a text report. Use a new filename each time. Files are unencrypted."),
+        ("Save with history", "Keep the case, tags, notes and last 20 comparisons. With multiple cases, Save all cases puts them together in one project file."),
+        ("Case or draft", "Save inputs keeps just the inputs and latest note. Export draft creates a text report. Use a new filename each time. Files are unencrypted."),
         ("Template", "Save template keeps expected values only. In New case, choose Load template on step two. Select History to see changes over time."),
     )),
     ("CLI", "Use the same files in a terminal", (
@@ -228,8 +225,9 @@ def guide(cases):
     def demo():
         sheet.win.destroy()
         ui.navigate("cases")
-        editor(cases, dict(title="Backup check", scope="March records", expected="copies = 3",
-                           observed="copies = 2", impact="One backup copy is missing."))
+        editor(cases, dict(title="Example · Sign-in notifications", scope="Fictional account",
+                           expected="email alerts = On", observed="email alerts = Off",
+                           impact="The account owner may miss an unfamiliar sign-in."))
 
     def show(index):
         sheet.clear()

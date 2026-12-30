@@ -213,7 +213,7 @@ def app_files(files):
     for name, data in sources(files).items():
         if name.startswith("src/"):
             app[name] = data
-    for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py",
+    for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py", "surface.py",
                  "workspace_ui.py", "autonomy_view.py"):
         app[name] = files[NATIVE + name]
     app["notices/CyberSnipe.txt"] = files["LICENSE"]
@@ -285,7 +285,7 @@ def case_sources(files):
         result[path] = files["src/" + path]
     for module in ("local_cases", "case_projects", "case_cli"):
         result[f"bounty_hunter/{module}.py"] = files[f"src/bounty_hunter/{module}.py"]
-    for name in ("case_view.py", "casebook.py", "case_dialogs.py"):
+    for name in ("case_view.py", "casebook.py", "case_dialogs.py", "surface.py"):
         result[name] = files[NATIVE + name]
     return result
 
