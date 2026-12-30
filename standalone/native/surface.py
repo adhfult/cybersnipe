@@ -142,14 +142,21 @@ def card(parent, color, radius=17, **kw):
     return frame
 
 
-def _pill(master, width, height, outer, fill, inset):
-    radius = (height - 2 * inset) // 2
+@lru_cache(maxsize=128)
+def _pill_edges(height, outer, fill, inset):
+    """Buttons of different widths share the same antialiased ends."""
     out, inside = rgb(outer), rgb(fill)
-    middle = inside * (width - height)
-    top = [out * width] * inset
-    for weights in _mask(radius):
+    rows = []
+    for weights in _mask(height // 2 - inset):
         edge = [mix(out, inside, a) if 0 < a < 1 else inside if a else out for a in weights]
-        top.append(out * inset + b"".join(edge) + middle + b"".join(reversed(edge)) + out * inset)
+        rows.append((out * inset + b"".join(edge), b"".join(reversed(edge)) + out * inset))
+    return rows
+
+
+def _pill(master, width, height, outer, fill, inset):
+    middle = rgb(fill) * (width - height)
+    top = [rgb(outer) * width] * inset
+    top.extend(left + middle + right for left, right in _pill_edges(height, outer, fill, inset))
     return ppm(master, width, height, b"".join(top + top[::-1]))
 
 

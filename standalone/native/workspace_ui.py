@@ -1084,7 +1084,7 @@ def _diagnostics_for(ws, env) -> tuple[list[dict], int, int]:
     return rows, failures, warnings
 
 
-def build_provider_editor_state(ws) -> dict:
+def build_provider_editor_state(ws, *, for_form=False) -> dict:
     """Return editable provider/role state with key status only, never secrets."""
     root = Path(ws).expanduser()
     state = {
@@ -1154,6 +1154,9 @@ def build_provider_editor_state(ws) -> dict:
     for name, role in roles_cfg.items():
         if isinstance(role, dict):
             state["roles"][str(name)] = _strip_secret_keys(role)
+    if for_form:
+        # Only Health needs full diagnostics. The form reads platforms separately.
+        return state
     try:
         platforms_cfg = read_platforms(root)
     except ValueError:
@@ -1566,7 +1569,8 @@ def _fallback_status(ws, error: str | None = None) -> dict:
                      and editor.get("failures", 1) == 0 and providers_ready and roles)
         result.update({
             "healthy": bool(report.get("healthy")),
-            "config": {"failures": failures, "warnings": warnings},
+            "config": {"failures": failures, "warnings": warnings,
+                       "diagnostics": editor.get("diagnostics", [])},
             "providers": providers,
             "roles": roles,
             "missing_env": missing_env,

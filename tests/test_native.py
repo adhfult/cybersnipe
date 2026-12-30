@@ -1281,7 +1281,7 @@ def test_desktop_settings_survive_redraw_and_diagnostics_exclude_private_data(tm
         workspace_initialized=lambda _: True,
         workspace_status=lambda _: {"config": {"warnings": 2, "failures": 0, "diagnostics": [marker]},
                                     "error": marker, "log_tail": [marker]},
-        build_provider_editor_state=lambda _: {"providers": [{"name": "sample"}],
+        build_provider_editor_state=lambda _, *, for_form: {"providers": [{"name": "sample"}],
                                                "roles": {"test": {"provider": "sample", "model": "one"}}},
         read_pipeline=lambda _: {}, read_platforms=lambda _: {})
     monkeypatch.setitem(sys.modules, "workspace_ui", fake)
@@ -1431,3 +1431,98 @@ def test_interrupted_exports_leave_no_partial_file(tmp_path, monkeypatch):
         _atomic_write_private(original, b"changed")
     assert original.read_bytes() == b"original"
     assert list(tmp_path.iterdir()) == [original]
+
+
+def test_setup_form_skips_validation_and_does_not_read_platforms_twice(tmp_path, monkeypatch):
+    ui = _workspace_ui()
+    ws = tmp_path / "demo"
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+
+    def unexpected(*args):
+        pytest.fail("the provider form requested an extra configuration pass")
+
+    monkeypatch.setattr(ui, "_diagnostics_for", unexpected)
+    monkeypatch.setattr(ui, "read_platforms", unexpected)
+    form = ui.build_provider_editor_state(ws, for_form=True)
+    assert form["ok"] and form["providers"] == [] and form["missing_env"] == []
+    assert not (ws / ".env").exists()
+
+
+def test_integration_summary_preserves_data_and_custom_failures():
+    from standalone.native.desktop import split_diagnostics
+
+    rows = [{"level": "warn", "file": "pipeline",
+             "message": f"job 'sample{i}': prompt file not found: 'jobs/sample{i}.md'"} for i in range(3)]
+    keys = [{"level": "warn", "file": "routing",
+             "message": f"provider '{key}' expects env var {key.upper()}_API_KEY (currently unset)"}
+            for key in ("openrouter", "deepseek")]
+    rows.extend(keys)
+    snapshot = json.dumps(rows)
+    visible, notes = split_diagnostics(rows, {"sample_routing": True})
+    assert not visible and len(notes) == 2
+    assert "3 job files" in notes[0] and "Clear sample providers" in notes[1]
+    assert json.dumps(rows) == snapshot
+    unsafe = {"level": "warn", "file": "pipeline", "message": "job 'x': prompt path refuses symlink"}
+    failure = {"level": "fail", "file": "config", "message": "failed to parse configuration"}
+    visible, notes = split_diagnostics(rows + [unsafe, failure], {})
+    assert visible == [*keys, unsafe, failure] and len(notes) == 1
+
+
+def test_desktop_empty_model_summary_does_not_enable_work(tmp_path):
+    from standalone.native.desktop import split_diagnostics
+
+    ui = _workspace_ui()
+    ws = tmp_path / "new"
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+    editor = ui.build_provider_editor_state(ws)
+    visible, notes = split_diagnostics(editor["diagnostics"], editor)
+    assert any("No provider selected" in note for note in notes)
+    assert not any(d.get("file") == "routing" for d in visible)
+    assert not _autonomy_view().readiness(editor)["ready"]
+    assert editor["failures"] >= 1
+    assert not ui.read_routing(ws)["providers"]
+
+
+def test_health_redraw_tracks_diagnostic_changes_but_ignores_activity_log():
+    from standalone.native.desktop import Desktop
+
+    app = Desktop.__new__(Desktop)
+    app.page_name = "health"
+    app.status = {"diagnostics": [{"message": "one"}], "campaign": {"running": False}}
+    first = app._status_signature()
+    app.status.update(log_tail=["activity"], recent_tasks=[{"title": "changed"}])
+    assert app._status_signature() == first
+    app.status["diagnostics"][0]["message"] = "two"
+    second = app._status_signature()
+    assert second != first
+    app.status["campaign"]["running"] = True
+    assert app._status_signature() != second
+
+
+def test_quick_tab_changes_coalesce_and_cancel_stale_reads():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from standalone.native.desktop import Desktop
+
+    app = Desktop.__new__(Desktop)
+    pending = {}
+    def after(delay, callback):
+        pending[callback] = callback
+        return callback
+
+    app.root = SimpleNamespace(after=after, after_cancel=pending.pop)
+    app._request_snapshot = Mock()
+    app._revision = 1
+    app._navigation_id = None
+    for page in ("autonomy", "findings", "health"):
+        app.page_name = page
+        app._revision += 1
+        app._queue_snapshot()
+    assert len(pending) == 1
+    pending.popitem()[1]()
+    app._request_snapshot.assert_called_once()
+    app._queue_snapshot()
+    app._revision += 1
+    app.page_name = "cases"
+    pending.popitem()[1]()
+    app._request_snapshot.assert_called_once()

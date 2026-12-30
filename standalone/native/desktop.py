@@ -280,6 +280,39 @@ def export(path, runs):
     private_write(path, json.dumps(content, indent=2))
 
 
+def split_diagnostics(rows, status):
+    """Group related integration messages for display only. Preserve the full report and counts."""
+    visible, notes = [], []
+    missing_files = 0
+    sample_keys = False
+    no_models = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        section, level = row.get("file"), row.get("level")
+        message = str(row.get("message", ""))
+        if (section == "pipeline" and level == "warn" and message.startswith("job ")
+                and ": prompt file not found: " in message):
+            missing_files += 1
+        elif (section == "routing" and level == "warn" and status.get("sample_routing")
+              and message.startswith("provider ") and " expects env var " in message):
+            sample_keys = True
+        elif (section == "routing" and status.get("providers") == []
+              and ((level == "warn" and message == "no providers configured")
+                   or (level == "fail" and message == "second_opinion has 0 distinct candidate families ([]), needs >= 2"))):
+            no_models = True
+        else:
+            visible.append(row)
+    if missing_files:
+        subject = "One job file is" if missing_files == 1 else f"{missing_files} job files are"
+        notes.append(f"{subject} missing from the workspace. See Integration details for paths.")
+    if no_models:
+        notes.append("No provider selected. Model review is unavailable. Offline cases need no model.")
+    if sample_keys:
+        notes.append("Sample assignments reference unset keys. Use Clear sample providers in Setup to remove the examples.")
+    return visible, notes
+
+
 class Desktop:
     file_error = staticmethod(file_error)
 
@@ -360,7 +393,8 @@ class Desktop:
         self._worker_error = None
         self._cycle_error = None
         self._auto_refresh_id = None
-        self._poll_id = None
+        self._poll_id = self._navigation_id = None
+        self._snapshot_requested = False
         self._revision = 0
         self.destroyed = False
         self._note_text = ""
@@ -380,9 +414,9 @@ class Desktop:
         if self.mode == "demo":
             self.draw()
         else:
-            if self._initialized():
-                self._fetch_status()
             self.draw()
+            if self._drawn_page != "welcome":
+                self._queue_snapshot()
             self._schedule_refresh()
 
     def _image(self, name):
@@ -404,13 +438,13 @@ class Desktop:
         self.destroyed = True
         self._draft.detach()
         self._draft.edits.clear()
-        for callback in (self._auto_refresh_id, self._poll_id):
+        for callback in (self._auto_refresh_id, self._poll_id, self._navigation_id):
             if callback is not None:
                 try:
                     self.root.after_cancel(callback)
                 except tk.TclError:
                     pass
-        self._auto_refresh_id = self._poll_id = None
+        self._auto_refresh_id = self._poll_id = self._navigation_id = None
 
     def close(self):
         if not self._can_leave_workspace():
@@ -724,6 +758,8 @@ class Desktop:
         try:
             import workspace_ui
             status = workspace_ui.workspace_status(workspace)
+            if isinstance(status, dict) and status.get("providers") and not status.get("ready"):
+                status = dict(status, sample_routing=workspace_ui.uses_example_routing(workspace))
         except Exception as error:
             status = {"workspace": str(workspace), "ready": False,
                       "error": "workspace status unavailable: " + _error_text(error, "unknown error")}
@@ -738,13 +774,31 @@ class Desktop:
     def _fetch_status(self):
         # Explicit reads after a user action supersede any in-flight snapshot.
         self._revision += 1
+        self._snapshot_requested = False
         self.status = self._read_status(self.workspace)
         return self.status
 
+    def _queue_snapshot(self):
+        """Let Tk finish the first paint and coalesce rapid tab switches."""
+        if self._navigation_id is not None:
+            self.root.after_cancel(self._navigation_id)
+        revision = self._revision
+
+        def begin():
+            self._navigation_id = None
+            if revision == self._revision and self.page_name in ("autonomy", "findings", "health"):
+                self._request_snapshot()
+
+        self._navigation_id = self.root.after(50, begin)
+
     def _request_snapshot(self):
         """One outstanding read at most. Only the Tk thread handles UI state."""
-        if self._poll_id is not None or self.destroyed:
+        if self.destroyed:
             return
+        if self._poll_id is not None:
+            self._snapshot_requested = True
+            return
+        self._snapshot_requested = False
         import queue
         import threading
         revision, workspace, page = self._revision, self.workspace, self.page_name
@@ -760,8 +814,12 @@ class Desktop:
             if results.empty() or self.scroll.job is not None:
                 self._poll_id = self.root.after(32, collect)
                 return
-            if (revision != self._revision or workspace != self.workspace
-                    or page != self.page_name or self._modal_open()):
+            if revision != self._revision or workspace != self.workspace or page != self.page_name:
+                if self._snapshot_requested and self.page_name in ("autonomy", "findings", "health"):
+                    self._request_snapshot()
+                return
+            if self._modal_open():
+                self._poll_id = self.root.after(100, collect)
                 return
             self.status = results.get_nowait()
             if self._status_signature() != self._last_status_sig:
@@ -783,11 +841,14 @@ class Desktop:
             "fallback": status.get("fallback"),
             "healthy": status.get("healthy"),
             "config": {"failures": config.get("failures"), "warnings": config.get("warnings")},
+            "sample_routing": status.get("sample_routing"),
+            "diagnostics": status.get("diagnostics") if isinstance(status.get("diagnostics"), list)
+                           else config.get("diagnostics"),
             "controls": controls,
             "dispatch_gate": status.get("dispatch_gate"),
             "dispatch_marker": status.get("dispatch_marker"),
             "providers": [
-                (p.get("name"), p.get("configured"), p.get("local"), p.get("api_key_env"))
+                (p.get("name"), p.get("configured"), p.get("local"), p.get("referenced"), p.get("api_key_env"))
                 for p in (status.get("providers") if isinstance(status.get("providers"), list) else [])
                 if isinstance(p, dict)
             ],
@@ -811,6 +872,12 @@ class Desktop:
             },
             "log_tail": status.get("log_tail"),
         }
+        if self.page_name == "health":
+            # Changes to activity logs and task lists do not change the Health page.
+            stable["campaign"] = {"running": campaign.get("running")}
+            for field in ("log_tail", "recent_tasks", "tasks_by_status", "findings", "roles",
+                          "tasks_total", "cases_total", "leads_total", "programs_total", "programs_cash_paying"):
+                stable.pop(field, None)
         try:
             return json.dumps(stable, sort_keys=True, default=str)
         except Exception:
@@ -876,8 +943,8 @@ class Desktop:
                 return
             if self._drawn_page == "welcome":
                 if self._initialized():
-                    self._fetch_status()
                     self.draw()
+                    self._queue_snapshot()
                 return
             self._request_snapshot()
         except tk.TclError:
@@ -924,6 +991,12 @@ class Desktop:
             return
         self.cases.visible = False
         self._live_footer()
+        if not self.status and self.page_name != "setup":
+            inner = self._scrollable_page()
+            self.surface.landscape(self, inner, "Checking workspace…",
+                                   "You can open Setup or Cases while checks finish.").pack(fill="x")
+            self._last_status_sig = None
+            return
         if self.page_name == "findings":
             self._page_findings(self.status)
         elif self.page_name == "setup":
@@ -975,11 +1048,12 @@ class Desktop:
         self.cases.visible = name == "cases"
         if name in ("autonomy", "findings", "health"):
             self._sync_threads()
-        if name == "autonomy":
-            self._fetch_status()
+        if name == "autonomy" and self.status.get("ready"):
+            # A previous snapshot must never enable start controls on re-entry.
+            self.status = dict(self.status, ready=False) if self._campaign_running() else {}
         self.draw()
-        if name in ("findings", "health"):
-            self._request_snapshot()
+        if name in ("autonomy", "findings", "health"):
+            self._queue_snapshot()
 
     def _live_footer(self):
         footer = tk.Frame(self.panel, bg=self.page)
@@ -1048,8 +1122,11 @@ class Desktop:
                                      _error_text(error, "Workspace preference could not be saved."),
                                      parent=self.root)
         self._onboarding_error = ""
-        self._fetch_status()
+        self._revision += 1
+        self.status = {}
         self.draw()
+        if self._drawn_page != "welcome":
+            self._queue_snapshot()
 
     def _choose_folder(self):
         start = self.workspace.parent if self.workspace.parent.is_dir() else Path.home()
@@ -1099,7 +1176,8 @@ class Desktop:
                                  _error_text(error, "Workspace preference could not be saved."),
                                  parent=self.root)
         self._set_note("Workspace ready. Offline work needs no model or API key.")
-        self._fetch_status()
+        self._revision += 1
+        self.status = {}
         self.page_name = "setup"
         self.draw()
 
@@ -1554,7 +1632,7 @@ class Desktop:
                       "error": "Unable to read workspace configuration: " + import_error}
         else:
             try:
-                editor = workspace_ui.build_provider_editor_state(self.workspace)
+                editor = workspace_ui.build_provider_editor_state(self.workspace, for_form=True)
                 if not isinstance(editor, dict):
                     editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
                               "missing_env": [], "error": "Unable to read workspace configuration"}
@@ -1598,8 +1676,9 @@ class Desktop:
         self.label(card, "Offline work needs no keys. Cloud providers may require a key for assigned roles. "
                    "Saved keys stay in the workspace’s private .env file.", 13, self.muted,
                    justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
-        if (not editor.get("error") and providers and hasattr(workspace_ui, "uses_example_routing")
-                and workspace_ui.uses_example_routing(self.workspace)):
+        sample_routing = (not editor.get("error") and providers and hasattr(workspace_ui, "uses_example_routing")
+                          and workspace_ui.uses_example_routing(self.workspace))
+        if sample_routing:
             sample = tk.Frame(card, bg=self.chip, padx=12, pady=8)
             sample.pack(fill="x", pady=(0, 8))
             self.button(sample, "Clear sample providers", self._clear_example_providers)
@@ -1629,6 +1708,8 @@ class Desktop:
                 status_text, status_color = "Local · no key needed", self.muted
             elif provider.get("configured"):
                 status_text, status_color = "Configured ✓", self.green
+            elif sample_routing:
+                status_text, status_color = "Sample · optional", self.muted
             elif "referenced" in provider and not provider.get("referenced"):
                 status_text, status_color = "Optional · unused by roles", self.muted
             else:
@@ -1810,33 +1891,12 @@ class Desktop:
             self._checkbox(platform_wrap, platform, platform_var, wraplength=180).pack(side="left", padx=(0, 8))
         self.button(card, "Save rules", self._save_rules, True, side="left", padx=(0, 0))
 
-        # 5. Diagnostics
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
-        self.surface.heading(self, card, "Configuration diagnostics", "pulse")
-        failures = editor.get("failures", 0)
-        warnings = editor.get("warnings", 0)
-        self.label(card, f"Failures   {failures}     ·     Warnings   {warnings}", 12, self.muted).pack(anchor="w", pady=(2, 6))
-        if editor.get("error"):
-            self.label(card, "Workspace: " + str(editor.get("error")), 12, self.red,
-                       justify="left", wraplength=900).pack(anchor="w", pady=1)
-        diagnostics_rows = editor.get("diagnostics") if isinstance(editor.get("diagnostics"), list) else []
-        if not diagnostics_rows:
-            self.label(card, "No diagnostics reported.", 12, self.muted).pack(anchor="w")
-        for item in diagnostics_rows:
-            if not isinstance(item, dict):
-                continue
-            level = str(item.get("level") or "warn")
-            color = self.red if level == "fail" else self.amber if level == "warn" else self.green
-            message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
-            self.label(card, message, 12, color, justify="left", wraplength=900).pack(anchor="w", pady=1)
-        missing_env = editor.get("missing_env") if isinstance(editor.get("missing_env"), list) else []
-        if missing_env:
-            self.label(card, "Unset variables for integrations · " + ", ".join(str(x) for x in missing_env),
-                       12, self.amber, justify="left", wraplength=900).pack(anchor="w", pady=(8, 0))
-        else:
-            self.label(card, "All referenced environment variable names are set or not required.",
-                       12, self.muted).pack(anchor="w", pady=(8, 0))
+        header = self.surface.heading(self, card, "Configuration checks", "pulse")
+        self.button(header, "Review in Health", lambda: self._show_page("health"))
+        self.label(card, "Health checks saved settings. Offline cases need no provider, API key or job files.",
+                   13, self.muted, justify="left", wraplength=820).pack(anchor="w", pady=(4, 0))
 
         self._watch_setup(workspace_header)
 
@@ -2036,7 +2096,7 @@ class Desktop:
             return
         existing_providers = []
         try:
-            editor = workspace_ui.build_provider_editor_state(self.workspace)
+            editor = workspace_ui.build_provider_editor_state(self.workspace, for_form=True)
             if isinstance(editor, dict) and isinstance(editor.get("providers"), list):
                 existing_providers = editor.get("providers")
         except Exception:
@@ -2294,10 +2354,6 @@ class Desktop:
     # ------------------------------------------------------------------
 
     def _page_health(self, status):
-        try:
-            import workspace_ui
-        except Exception:
-            workspace_ui = None
         status = status if isinstance(status, dict) else {}
         report = status.get("diagnostics") if isinstance(status.get("diagnostics"), dict) else None
         report_config = report.get("configuration") if report and isinstance(report.get("configuration"), dict) else {}
@@ -2305,15 +2361,20 @@ class Desktop:
         config = status.get("config") if isinstance(status.get("config"), dict) else {}
         failures = config.get("failures", report_config.get("failures", 0))
         warnings = config.get("warnings", report_config.get("warnings", 0))
+        diagnostics_rows = status.get("diagnostics")
+        if not isinstance(diagnostics_rows, list):
+            diagnostics_rows = config.get("diagnostics")
+        if not isinstance(diagnostics_rows, list):
+            diagnostics_rows = []
+        visible, integration = split_diagnostics(diagnostics_rows, status)
+        only_integrations = (bool(integration) and not visible and not status.get("error")
+                             and failures == sum(d.get("level") == "fail" for d in diagnostics_rows if isinstance(d, dict))
+                             and warnings == sum(d.get("level") == "warn" for d in diagnostics_rows if isinstance(d, dict)))
         database = status.get("database") if isinstance(status.get("database"), dict) else {}
         db_state = database.get("state") or report_database.get("state") or "unknown"
         healthy = status.get("healthy")
-        if healthy is None and report is not None:
-            healthy = report.get("healthy")
-        if healthy is None:
-            healthy = bool(status) and not failures and status.get("ready") is not False
-        if status.get("error"):
-            healthy = False
+        healthy = (status.get("ready") is True and healthy is not False
+                   and not failures and not status.get("error"))
         controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
         providers = status.get("providers") if isinstance(status.get("providers"), list) else []
         if any(isinstance(p, dict) and "referenced" in p for p in providers):
@@ -2328,7 +2389,7 @@ class Desktop:
         configured = sum(1 for provider in providers if isinstance(provider, dict)
                          and (provider.get("configured") or provider.get("local")))
         self.surface.stats(self, inner, [
-            ("Workspace", "Healthy" if healthy else "Needs attention", self.green if healthy else self.amber),
+            ("Integrations", "Ready" if healthy else "Not ready", self.green if healthy else self.muted),
             ("Database", str(db_state), self.fg),
             ("Providers configured", f"{configured} / {len(providers)}", self.fg),
             ("Daily spend (USD)", f"${spend:.2f}", self.fg),
@@ -2364,40 +2425,40 @@ class Desktop:
         self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
         diag_card = self._card(panels)
         diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
-        self.surface.heading(self, diag_card, "Diagnostics", "pulse")
-        counts = tk.Frame(diag_card, bg=self.card)
-        counts.pack(fill="x", pady=(4, 12))
-        for column, (name, value, color) in enumerate((
-                ("Failures", failures, self.red), ("Warnings", warnings, self.amber))):
-            counts.columnconfigure(column, weight=1, uniform="diag")
-            tile = self.surface.card(counts, self.soft, radius=13, padx=14, pady=12)
-            tile.grid(row=0, column=column, sticky="ew", padx=(10 if column else 0, 0))
-            self.label(tile, name, 13, self.muted).pack(anchor="w")
-            self.label(tile, str(value), 22, color if value else self.fg, "bold").pack(anchor="w")
-        diagnostics_rows = []
-        if isinstance(config.get("diagnostics"), list):
-            diagnostics_rows = config["diagnostics"]
-        elif workspace_ui is not None:
-            try:
-                editor = workspace_ui.build_provider_editor_state(self.workspace)
-                if isinstance(editor, dict) and isinstance(editor.get("diagnostics"), list):
-                    diagnostics_rows = editor["diagnostics"]
-            except Exception:
-                diagnostics_rows = []
+        self.surface.heading(self, diag_card, "Configuration checks", "pulse")
+        self.label(diag_card, "These checks include optional integrations. Cases run offline without keys or job files.",
+                   13, self.muted, justify="left", wraplength=385).pack(anchor="w", pady=(0, 8))
+        if not only_integrations:
+            counts = tk.Frame(diag_card, bg=self.card)
+            counts.pack(fill="x", pady=(4, 12))
+            for column, (name, value, color) in enumerate((
+                    ("Failures", failures, self.red), ("Warnings", warnings, self.amber))):
+                counts.columnconfigure(column, weight=1, uniform="diag")
+                tile = self.surface.card(counts, self.soft, radius=13, padx=14, pady=12)
+                tile.grid(row=0, column=column, sticky="ew", padx=(10 if column else 0, 0))
+                self.label(tile, name, 13, self.muted).pack(anchor="w")
+                self.label(tile, str(value), 22, color if value else self.fg, "bold").pack(anchor="w")
         if not diagnostics_rows and not status.get("error"):
             caption = "No diagnostic details available." if failures or warnings else "No diagnostics reported."
             self.label(diag_card, caption, 14, self.muted).pack(anchor="w")
-        for item in diagnostics_rows:
-            if not isinstance(item, dict):
-                continue
+        for item in visible:
             level = str(item.get("level") or "warn")
             color = self.red if level == "fail" else self.amber if level == "warn" else self.green
             message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
             self.label(diag_card, message, 12, color, justify="left", wraplength=385).pack(anchor="w", pady=1)
-        missing_env = status.get("missing_env") if isinstance(status.get("missing_env"), list) else []
-        if missing_env:
-            self.label(diag_card, "Unset variables for integrations · " + ", ".join(str(x) for x in missing_env),
-                       12, self.amber, justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
+        for description in integration:
+            self.label(diag_card, description, 13, self.muted, justify="left",
+                       wraplength=385).pack(anchor="w", pady=(4, 0))
+        missing_env = status.get("missing_env")
+        if integration or (isinstance(missing_env, list) and missing_env):
+            def show_details():
+                lines = [f"Failures {failures}   ·   Warnings {warnings}", ""]
+                lines.extend(f"[{str(row.get('level', '')).upper()}] {row.get('file', 'config')}: {row.get('message', '')}"
+                             for row in diagnostics_rows if isinstance(row, dict))
+                if isinstance(missing_env, list) and missing_env:
+                    lines.extend(["", "Unset integration variables", *map(str, missing_env)])
+                messagebox.showinfo("Integration details", "\n".join(lines), parent=self.root)
+            self.button(diag_card, "Integration details", show_details, side=None).pack(anchor="w", pady=(8, 0))
         if status.get("error"):
             self.label(diag_card, "Status unavailable. Check workspace access and refresh.", 13, self.amber,
                        justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
