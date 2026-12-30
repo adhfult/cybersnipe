@@ -1169,6 +1169,21 @@ def test_snapshot_reader_is_single_flight_and_rejects_stale_results(tmp_path, mo
     app.draw.assert_not_called()
 
 
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_desktop_provider_templates_are_unique_and_custom_is_blank(use_fallback):
+    from standalone.native.desktop import _provider_presets
+
+    presets = _provider_presets(None if use_fallback else _workspace_ui())
+    assert presets[0]["label"] == "Custom" and not presets[0].get("name")
+    labels = [preset["label"].removesuffix(" (name only)") for preset in presets]
+    for name in ("OpenCode", "OpenKodo", "Nexus Pro", "RouterPlus"):
+        assert labels.count(name) == 1
+    for name, identifier in (("OpenKodo", "openkodo"), ("Nexus Pro", "nexus_pro")):
+        item = presets[labels.index(name)]
+        assert item["name"] == identifier and item["label"] == name + " (name only)"
+        assert set(item) == {"name", "label", "description"}
+
+
 def test_provider_model_display_preserves_identifiers():
     from standalone.native.desktop import model_label
 

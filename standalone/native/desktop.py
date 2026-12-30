@@ -126,7 +126,8 @@ def _provider_presets(workspace_ui=None):
     if not presets:
         presets = [dict(item) for item in _FALLBACK_PROVIDER_PRESETS]
     # Name templates intentionally carry no endpoint, credential or protocol.
-    names = ("Anthropic", "Google Gemini", "Mistral", "Groq", "Cohere", "xAI", "DeepSeek", "OpenRouter")
+    names = ("Anthropic", "Google Gemini", "Mistral", "Groq", "Cohere", "xAI",
+             "DeepSeek", "OpenRouter", "OpenKodo", "Nexus Pro")
     existing = {str(item["label"]).casefold() for item in presets}
     templates = [{"label": name + " (name only)", "name": name.lower().replace(" ", "_"),
                   "description": "Name only. No account or connection settings are supplied."}

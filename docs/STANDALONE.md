@@ -85,8 +85,9 @@ not make model calls, contact targets or grant approval to submit anything.
 
 New desktop workspaces start with no providers, models or assigned credentials.
 The CLI example configuration is separate. Offline Cases need no keys.
-**Add provider** opens on **Custom** with empty fields. Entries marked
-**name only** are labels without connection settings. Changing presets clears
+**Add provider** opens on **Custom** with empty fields. OpenCode and
+RouterPlus have existing presets. OpenKodo and Nexus Pro are marked
+**name only** and leave connection settings blank. Changing presets clears
 any unsaved key in that dialog.
 
 For older workspaces, **Setup → Clear sample providers** appears only when
