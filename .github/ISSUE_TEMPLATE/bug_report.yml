@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a reproducible problem with a fictional example.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. For vulnerabilities or exposed data, use the [security policy](https://github.com/adhfult/cybersnipe/security/policy).
+        Never attach workspaces, credentials, raw logs or real case data.
+  - type: input
+    id: version
+    attributes:
+      label: CyberSnipe version or commit
+      description: In the desktop beta, look in About & Feedback.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and interface
+      placeholder: Windows 11 x64, desktop, 125% scaling
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce with fictional data
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+    validations:
+      required: true

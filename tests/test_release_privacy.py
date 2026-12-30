@@ -38,6 +38,43 @@ class ReleasePrivacy(unittest.TestCase):
             self.assertFalse(privacy_audit._reviewed("other.md", data, finding))
             self.assertFalse(privacy_audit._reviewed("sample.md", data, "possible token in release content"))
 
+    def test_gallery_review_is_exact_and_does_not_authorize_export(self):
+        from tools import privacy_audit
+        from tools.export_bundle import check_privacy
+
+        root = Path(__file__).resolve().parents[1]
+        if not (root / ".github").is_dir():
+            self.skipTest("Gallery is intentionally absent from source exports")
+        self.assertTrue(privacy_audit._REVIEWED_IMAGES)
+        for name, digest in privacy_audit._REVIEWED_IMAGES.items():
+            data = (root / name).read_bytes()
+            finding = privacy_audit._scan(name.encode() + b"\n" + data)
+            self.assertEqual(finding, "non-text release file")
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+            self.assertTrue(privacy_audit._reviewed(name, data, finding))
+            self.assertFalse(privacy_audit._reviewed(name, data + b"changed", finding))
+            self.assertFalse(privacy_audit._reviewed("other.png", data, finding))
+            self.assertFalse(privacy_audit._reviewed(name, data, "possible token in release content"))
+            with self.assertRaises(ValueError):
+                check_privacy(name, data)
+
+    def test_distributions_include_both_license_texts(self):
+        import tomllib
+
+        root = Path(__file__).resolve().parents[1]
+        notice = (root / "LICENSE").read_bytes()
+        self.assertIn(b"Copyright (c) bounty-hunter contributors", notice)
+        self.assertIn(b"END OF TERMS AND CONDITIONS", notice)
+        if (root / ".github").is_dir():
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                text = (root / name).read_bytes()
+                self.assertTrue(text.strip())
+                self.assertIn(text, notice)
+        for name in ("pyproject.toml", "standalone/pyproject.toml"):
+            project = tomllib.loads((root / name).read_text(encoding="utf-8"))["project"]
+            self.assertEqual(project["license"], "MIT OR Apache-2.0")
+            self.assertEqual(project["license-files"], ["LICENSE"])
+
     def test_export_only_reviewed_files_and_reproducible(self):
         for name in ("profiles/sample/notes.md", "profiles/sample/runtime.db", "profiles/sample/cases/a.txt",
                      "config/local.yaml", "PROJECT.md", "auth.json", ".env", "docs/extra.md"):

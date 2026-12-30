@@ -1,13 +1,47 @@
-# Security and privacy
+# Security policy
 
-## Reporting a problem
+## Report a vulnerability privately
 
-Use the repository's private vulnerability reporting channel if enabled.
-Otherwise contact a maintainer privately to arrange a secure channel before
-sharing details. Include the package version, Python version, platform,
-expected behavior and a minimal synthetic reproduction. Omit credentials,
-operator identifiers, third-party data, personal paths and live case material.
-No response time or supported release lifetime has been established.
+This policy covers vulnerabilities in CyberSnipe itself, its distributions
+and its handling of workspace data. If the problem belongs to another
+organization, use that organization's authorized disclosure channel.
+
+**Do not post vulnerability details, real evidence or credentials in public.**
+
+1. Open the [Security tab](https://github.com/adhfult/cybersnipe/security).
+   If **Report a vulnerability** is available, use that private form.
+2. If the button is absent, contact a maintainer through a verified private
+   channel. If you have no private contact, use a blank
+   [issue](https://github.com/adhfult/cybersnipe/issues/new) only to ask
+   for a private reporting channel. This request and your username will be
+   public. Do not identify the affected feature, severity or reproduction.
+3. Once a private channel is established, send the version or commit,
+   operating system, affected component, expected and observed behavior,
+   impact and a minimal reproduction using synthetic data. Include Python
+   version and build type if relevant. Coordinate disclosure privately.
+
+Omit personal paths, account identifiers, credentials, third-party data and
+live cases. Never attach a whole workspace, database, backup or environment
+file. If a credential was exposed, revoke it immediately.
+
+## Versions and response
+
+| Version | What to report |
+| --- | --- |
+| Current beta and main branch | Report suspected vulnerabilities with the exact build or commit. |
+| Older builds and forks | Identify the affected version and whether the current upstream code is affected, if known. |
+
+The project has no guaranteed response deadline, backport schedule or
+supported release lifetime. A passing CI run or disposable test signature
+does not establish independent review or production signing.
+
+## Data boundaries
+
+Local case comparisons use the values supplied by the user. External
+integrations may send data to a provider. Check what is enabled before using
+sensitive material. Workspace credentials can be stored in a local `.env`
+file. Protect that file with OS access controls. Preview diagnostic exports
+and redact identifiers, paths and private content before sharing.
 
 ## If private data entered a build
 
@@ -48,8 +82,8 @@ private data.
 
 The ordinary working tree and Git object database are outside the source
 export. Deleting personal references from the working tree leaves historical
-versions in Git. Treat the checkout as private. Review history separately
-before publishing an existing repository. Do not distribute a copy of
+versions in Git. Treat commits, forks and CI logs in a public repository as public. Review
+history separately before distributing a checkout. Do not distribute a copy of
 the Git directory with the package.
 
 The standalone wheel has a separate signing namespace. Follow the
@@ -98,8 +132,8 @@ prevent credentials from reaching GitHub. Rotate any exposed value
 immediately, even if it has since been removed.
 
 Run `python3 -m tools.privacy_audit --check-current` for a separate
-checkout review. Raw counts stay visible for two documentation examples
-and three synthetic test files. A change of file bytes, path or category
+checkout review. Raw counts stay visible for reviewed documentation examples,
+synthetic test files and the exact README gallery images. A change of file bytes, path or category
 requires a new review. These records grant no exemptions to Gitleaks or
 the release exporter. Without the flag the audit also reports historical
 patterns, including old fixtures and Python variable assignments, for
