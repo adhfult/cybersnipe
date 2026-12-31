@@ -1861,9 +1861,10 @@ def _fallback_status(ws, error: str | None = None) -> dict:
     result = {
         "workspace": str(root),
         "fallback": True,
+        "status_unavailable": True,
         "initialized": workspace_initialized(root),
         "ready": False,
-        "config": {"failures": 1, "warnings": 0},
+        "config": {"failures": 0, "warnings": 0},
         "providers": [],
         "roles": {},
         "missing_env": [],
@@ -1921,8 +1922,10 @@ def _fallback_status(ws, error: str | None = None) -> dict:
             "dispatch_marker": dispatch.get("marker", "Unknown"),
             "diagnostics": report,
             "ready": ready,
+            "status_unavailable": bool(error),
         })
     except Exception:
+        result["status_unavailable"] = True
         result["error"] = error or "workspace status unavailable"
     return result
 

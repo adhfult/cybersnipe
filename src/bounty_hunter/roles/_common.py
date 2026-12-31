@@ -115,6 +115,10 @@ def build_scope_dict(
 
     for asset in detail.assets:
         if asset.asset_type in ("source", "contract"):
+            # Fail closed: never authorize source/contract assets that are not
+            # explicitly bounty-eligible, even if the program mixes eligibility.
+            if asset.bounty_eligible is not True:
+                continue
             url = source_url_for_identifier(asset.identifier)
             if not url.startswith("https://"):
                 continue
@@ -128,7 +132,7 @@ def build_scope_dict(
                 {
                     "url": url,
                     "ref": ref,
-                    "bounty_eligible": bool(asset.bounty_eligible),
+                    "bounty_eligible": True,
                 }
             )
         elif allow_active_testing and asset.asset_type == "http" and asset.bounty_eligible:

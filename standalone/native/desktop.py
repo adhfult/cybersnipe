@@ -1377,11 +1377,10 @@ class Desktop:
                 self._worker_error = (
                     "Campaign stopped with an error: "
                     + _result_failure(result, "campaign reported a failure")
-                    + ". Check Setup diagnostics."
                 )
         except Exception as error:
             self._worker_error = ("Campaign stopped with an error: "
-                                  + _error_text(error, "campaign worker failed") + ". Check Setup diagnostics.")
+                                  + _error_text(error, "campaign worker failed"))
 
     def _stop_campaign(self):
         self._stop_requested = True
@@ -1404,7 +1403,7 @@ class Desktop:
                     setter(workspace, False)
             except Exception:
                 pass
-        self._set_note("Stop requested. The campaign stops after the current step.")
+        self._set_note("Stopping campaign now…")
         self._fetch_status()
         self.draw()
 
@@ -1444,11 +1443,10 @@ class Desktop:
                 self._cycle_error = (
                     "Cycle stopped with an error: "
                     + _result_failure(result, "cycle reported a failure")
-                    + ". Check Setup diagnostics."
                 )
         except Exception as error:
             self._cycle_error = ("Cycle stopped with an error: "
-                                 + _error_text(error, "cycle worker failed") + ". Check Setup diagnostics.")
+                                 + _error_text(error, "cycle worker failed"))
 
     # ------------------------------------------------------------------
     # Autonomy page
@@ -2720,7 +2718,7 @@ class Desktop:
                                      parent=dialog)
                 return
             dialog.destroy()
-            self._set_note("Provider added. Review roles and diagnostics.")
+            self._set_note("Provider added.")
             self._fetch_status()
             self.draw()
 

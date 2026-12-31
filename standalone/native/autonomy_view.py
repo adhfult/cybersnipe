@@ -514,13 +514,18 @@ def readiness(status) -> dict:
         blockers = []
     else:
         if not blockers:
-            if status.get("fallback"):
-                blockers.append("Live campaign status is unavailable; resolve setup diagnostics and refresh.")
+            unavailable = bool(status.get("fallback") or status.get("status_unavailable"))
+            if unavailable and error:
+                blockers.append(
+                    "Live campaign status is unavailable: "
+                    + _text(error, 200)
+                    + ". Refresh the workspace status."
+                )
             else:
-                blockers.append("Resolve setup diagnostics in Setup before starting a campaign.")
+                blockers.append("Workspace status is not ready yet. Refresh status or open Health for details.")
         ready = False
     if ready and warnings:
-        notes.append(f"{warnings} configuration warning(s) remain; review Setup diagnostics.")
+        notes.append(f"{warnings} configuration warning(s) remain; open Health for details.")
     return {"ready": ready, "blockers": blockers, "notes": notes}
 
 

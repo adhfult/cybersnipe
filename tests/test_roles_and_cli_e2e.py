@@ -1352,11 +1352,12 @@ class RolesEndToEndTests(unittest.TestCase):
                     writer.assert_not_called()
                 self.assertIsNotNone(pipe_res.second_opinion)
 
-                # A newly generated workspace has no registered owner decision.
+                # A newly generated workspace previews cleanly but has no registered owner decision.
                 rc_app2 = cli_main(
                     ["approve", "--workspace", str(ws), "--case-id", "case-runner-e2e", "--finding-id", "F-RUN"]
                 )
-                self.assertEqual(rc_app2, 1)
+                self.assertEqual(rc_app2, 0)
+                self.assertFalse((runner_case / "findings" / "F-RUN" / "approval.json").exists())
                 rc_ver = cli_main(
                     [
                         "verify",

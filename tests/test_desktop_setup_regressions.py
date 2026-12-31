@@ -82,7 +82,8 @@ def test_campaign_worker_surfaces_sanitized_blocked_and_error_results(tmp_path, 
     assert "blocked api_key=<redacted>" in app._worker_error
     assert FAKE_KEY not in app._worker_error
     assert "\n" not in app._worker_error
-    assert app._worker_error.endswith("Check Setup diagnostics.")
+    assert "Check Setup diagnostics." not in app._worker_error
+    assert app._worker_error.endswith("second line")
 
     app._worker_error = None
     monkeypatch.setattr(
@@ -106,7 +107,8 @@ def test_campaign_worker_surfaces_sanitized_blocked_and_error_results(tmp_path, 
     assert app._cycle_error.startswith("Cycle stopped with an error: ")
     assert "cycle failed with <redacted>" in app._cycle_error
     assert FAKE_KEY not in app._cycle_error
-    assert app._cycle_error.endswith("Check Setup diagnostics.")
+    assert "Check Setup diagnostics." not in app._cycle_error
+    assert app._cycle_error == "Cycle stopped with an error: cycle failed with <redacted>"
 
 
 @pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
@@ -249,6 +251,13 @@ def test_single_provider_with_fake_api_key_reaches_readiness(tmp_path, monkeypat
     assert provider["configured"] is True and provider["referenced"] is True
     status = workspace_ui.workspace_status(ws)
     assert status["ready"] is True
+    from standalone.native import autonomy_view
+    readiness = autonomy_view.readiness(status)
+    assert readiness["ready"] is True
+    assert readiness["blockers"] == []
+    assert readiness["notes"] == []
+    combined = " ".join(readiness["blockers"] + readiness["notes"]).casefold()
+    assert "setup" not in combined and "diagnostic" not in combined
     assert FAKE_KEY not in json.dumps(state)
     assert FAKE_KEY not in json.dumps(status)
     routing_text = (ws / "config/routing.yaml").read_text(encoding="utf-8")
@@ -256,6 +265,78 @@ def test_single_provider_with_fake_api_key_reaches_readiness(tmp_path, monkeypat
     env_path = ws / ".env"
     assert env_path.is_file() and stat.S_IMODE(os.stat(env_path).st_mode) == 0o600
     assert workspace_ui.read_env_keys(ws)["ROUTERPLUS_API_KEY"] == FAKE_KEY
+
+
+def test_fallback_status_does_not_fabricate_configuration_failures(tmp_path, monkeypatch):
+    from bounty_hunter.core import diagnostics
+    from standalone.native import autonomy_view
+
+    ws = tmp_path / "workspace"
+    assert workspace_ui.initialize_workspace(ws)["ok"]
+
+    def unavailable(root, include_controls=False):
+        raise RuntimeError("diagnostics unavailable")
+
+    monkeypatch.setattr(diagnostics, "status", unavailable)
+    fallback = workspace_ui._fallback_status(ws)
+    assert fallback["fallback"] is True
+    assert fallback["status_unavailable"] is True
+    assert fallback["ready"] is False
+    assert fallback["config"]["failures"] == 0
+    assert fallback["config"]["warnings"] == 0
+    assert fallback.get("error")
+    readiness = autonomy_view.readiness(fallback)
+    assert readiness["ready"] is False
+    assert not any("Fix 1 configuration failure" in line for line in readiness["blockers"])
+    assert not any("setup diagnostics" in line.casefold() for line in readiness["blockers"] + readiness["notes"])
+
+
+def test_readiness_fallback_without_blockers_does_not_blame_setup_diagnostics():
+    from standalone.native import autonomy_view
+
+    status = {
+        "initialized": True,
+        "ready": False,
+        "fallback": True,
+        "error": "campaign status unavailable",
+        "config": {"failures": 0, "warnings": 0},
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": True,
+                "referenced": True,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            }
+        ],
+        "roles": {"scout": {"provider": "deepseek", "model": "deepseek-chat"}},
+        "missing_env": [],
+    }
+    result = autonomy_view.readiness(status)
+    assert result["ready"] is False
+    assert result["blockers"] == [
+        "Live campaign status is unavailable: campaign status unavailable. Refresh the workspace status."
+    ]
+    assert not any("setup diagnostics" in line.casefold() for line in result["blockers"] + result["notes"])
+
+    generic = {**status, "error": "", "fallback": False}
+    result = autonomy_view.readiness(generic)
+    assert result["ready"] is False
+    assert result["blockers"] == [
+        "Workspace status is not ready yet. Refresh status or open Health for details."
+    ]
+
+    warning_only = {
+        **status,
+        "ready": True,
+        "fallback": False,
+        "error": "",
+        "config": {"failures": 0, "warnings": 2},
+    }
+    result = autonomy_view.readiness(warning_only)
+    assert result["ready"] is True and result["blockers"] == []
+    assert any("open Health for details" in note for note in result["notes"])
+    assert not any("Setup diagnostics" in note for note in result["notes"])
 
 
 def test_save_rules_delegates_dispatch_and_fails_closed(tmp_path, monkeypatch):

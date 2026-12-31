@@ -428,6 +428,17 @@ def _stop_requested(root: Path) -> bool:
         return False
 
 
+def _stop_now(root: Path, stop_event=None) -> bool:
+    """Return True when the stop marker exists or *stop_event* is set."""
+    if stop_event is not None:
+        try:
+            if stop_event.is_set():
+                return True
+        except Exception:
+            pass
+    return _stop_requested(root)
+
+
 def _remove_stop_marker(root: Path) -> None:
     state_dir = root / "state"
     info = _lstat(state_dir)
@@ -1581,34 +1592,77 @@ def _resolve_pinned_ref(asset: ScopeAsset, ref_map: Mapping[str, str]) -> str:
     return ""
 
 
+def _eligible_discovery_programs(
+    programs: Mapping[str, ProgramDetail],
+) -> dict[str, ProgramDetail]:
+    """Restrict discovery to verified, open, cash-paying programs."""
+    eligible: dict[str, ProgramDetail] = {}
+    for key, program in programs.items():
+        try:
+            if not (program.cash_paying and program.cash_bounty_verified):
+                continue
+            if str(program.summary.submission_state or "").strip().lower() != "open":
+                continue
+        except Exception:
+            continue
+        eligible[key] = program
+    return eligible
+
+
+def _repo_cache_dir(root: Path, cfg) -> Path:
+    pipeline = cfg.pipeline if isinstance(getattr(cfg, "pipeline", None), Mapping) else {}
+    storage = pipeline.get("storage") if isinstance(pipeline, Mapping) else {}
+    raw = str(storage.get("repo_cache_dir") or "state/repo-cache").strip() if isinstance(storage, Mapping) else "state/repo-cache"
+    path = Path(raw or "state/repo-cache").expanduser()
+    if not path.is_absolute():
+        path = root / path
+    return path
+
+
 def _scope_recon_leads(
     programs: Mapping[str, ProgramDetail],
     pinned_refs: Mapping[str, str],
     *,
     now: datetime,
+    should_stop=None,
+    resolver=None,
 ) -> list[Any]:
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
-    from bounty_hunter.roles._common import source_url_for_identifier
+    from bounty_hunter.discovery.source_pins import (
+        SourcePinResolver,
+        eligible_source_assets,
+        normalized_source_url,
+    )
 
+    if resolver is None:
+        resolver = SourcePinResolver(pinned_refs=pinned_refs, allow_remote=False)
     leads: list[Any] = []
     for program in programs.values():
-        source_assets = [
-            a for a in program.assets if str(a.asset_type).lower() in ("source", "contract")
-        ]
+        if should_stop is not None and should_stop():
+            break
+        source_assets = eligible_source_assets(program)
         if not source_assets:
             continue
         resolved: list[tuple[ScopeAsset, str, str]] = []
         missing = False
+        resolution = resolver.resolve_program(program)
+        if not resolution.complete:
+            continue
         for asset in source_assets:
-            url = source_url_for_identifier(asset.identifier)
-            ref = _resolve_pinned_ref(asset, pinned_refs)
+            if should_stop is not None and should_stop():
+                missing = True
+                break
+            url = normalized_source_url(asset)
+            ref = resolver.resolve_asset(asset)
             if not ref or not url:
                 missing = True
                 break
             resolved.append((asset, url, ref))
-        if missing:
+        if missing or not resolved:
             continue
-        ref_map = {url: ref for _asset, url, ref in resolved}
+        ref_map: dict[str, str] = {}
+        for _asset, url, ref in resolved:
+            ref_map[url.lower()] = ref
         primary_asset, primary_url, primary_ref = resolved[0]
         digest = hashlib.sha1(
             f"scope_recon:{program.program_key}:{primary_url}:{primary_ref}".encode("utf-8")
@@ -1651,20 +1705,34 @@ def _scope_recon_leads(
 
 def _source_repos(
     programs: Mapping[str, ProgramDetail],
+    *,
+    resolver=None,
 ) -> list[tuple[ProgramDetail, ScopeAsset, str, str]]:
-    from bounty_hunter.platforms.base import normalize_repo_slug
-    from bounty_hunter.roles._common import source_url_for_identifier
+    from bounty_hunter.discovery.source_pins import concrete_repo_slug, normalized_source_url
 
     seen: set[str] = set()
     rows: list[tuple[ProgramDetail, ScopeAsset, str, str]] = []
     for program in programs.values():
+        try:
+            if not (program.cash_paying and program.cash_bounty_verified):
+                continue
+            if str(program.summary.submission_state or "").strip().lower() != "open":
+                continue
+        except Exception:
+            continue
+        if resolver is not None:
+            try:
+                if not resolver.resolve_program(program).complete:
+                    continue
+            except Exception:
+                continue
         for asset in program.assets:
             if str(asset.asset_type).lower() not in ("source", "contract"):
                 continue
-            if not asset.bounty_eligible:
+            if asset.bounty_eligible is not True:
                 continue
-            slug = normalize_repo_slug(asset.identifier)
-            url = source_url_for_identifier(asset.identifier)
+            slug = concrete_repo_slug(asset.identifier)
+            url = normalized_source_url(asset)
             if not slug or not url:
                 continue
             key = f"{program.program_key}:{slug}"
@@ -1683,17 +1751,22 @@ def _ast_sweep_leads(
     max_repos: int,
     now: datetime,
     errors: list[str],
+    should_stop=None,
+    repo_cache_dir: Optional[Path] = None,
+    resolver=None,
 ) -> list[Any]:
     from bounty_hunter.discovery.ast_sweep import RepoCacheManager, UnifiedASTSweeper
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
 
     if max_repos <= 0:
         return []
-    manager = RepoCacheManager(root / "state" / "repo-cache")
+    manager = RepoCacheManager(repo_cache_dir or (root / "state" / "repo-cache"))
     sweeper = UnifiedASTSweeper()
     leads: list[Any] = []
     scanned = 0
-    for program, asset, slug, url in _source_repos(programs):
+    for program, asset, slug, url in _source_repos(programs, resolver=resolver):
+        if should_stop is not None and should_stop():
+            break
         if scanned >= max_repos:
             break
         try:
@@ -1703,22 +1776,32 @@ def _ast_sweep_leads(
         if not repo_dir.is_dir():
             if offline:
                 continue
+            if should_stop is not None and should_stop():
+                break
             try:
                 fetched = manager.ensure_repo(slug, clone_url=url)
             except Exception as exc:
                 errors.append(_sanitize_text(f"repo fetch {slug} failed: {type(exc).__name__}"))
                 continue
+            if should_stop is not None and should_stop():
+                break
             if fetched is None or not Path(fetched).is_dir():
                 continue
             repo_dir = Path(fetched)
+        if should_stop is not None and should_stop():
+            break
         scanned += 1
         try:
             report = sweeper.sweep_local_repo(repo_dir, repo=slug)
         except Exception as exc:
             errors.append(_sanitize_text(f"ast sweep {slug} failed: {type(exc).__name__}"))
             continue
+        if should_stop is not None and should_stop():
+            break
         fixability = float((report.fixability or {}).get("score", 0.0) or 0.0)
         for hit in report.promoted_hits:
+            if should_stop is not None and should_stop():
+                break
             digest = hashlib.sha1(
                 f"ast:{program.program_key}:{slug}:{hit.file}:{hit.line}:{hit.rule_id}".encode("utf-8")
             ).hexdigest()[:12]
@@ -1768,6 +1851,8 @@ def _fix_bypass_leads(
     max_repos: int,
     now: datetime,
     errors: list[str],
+    should_stop=None,
+    resolver=None,
 ) -> list[Any]:
     from bounty_hunter.discovery.advisory_miner import DiffEnrichedAdvisoryMiner
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
@@ -1777,7 +1862,9 @@ def _fix_bypass_leads(
     miner = DiffEnrichedAdvisoryMiner()
     leads: list[Any] = []
     seen_repos: set[str] = set()
-    for program, _asset, slug, url in _source_repos(programs):
+    for program, _asset, slug, url in _source_repos(programs, resolver=resolver):
+        if should_stop is not None and should_stop():
+            break
         if slug in seen_repos:
             continue
         if len(seen_repos) >= max_repos:
@@ -1790,7 +1877,11 @@ def _fix_bypass_leads(
         except Exception as exc:
             errors.append(_sanitize_text(f"advisory mine {slug} failed: {type(exc).__name__}"))
             continue
+        if should_stop is not None and should_stop():
+            break
         for candidate in candidates:
+            if should_stop is not None and should_stop():
+                break
             digest = hashlib.sha1(
                 f"fix:{program.program_key}:{candidate.repo}:{candidate.sha}".encode("utf-8")
             ).hexdigest()[:12]
@@ -1836,6 +1927,7 @@ def _js_mining_leads(
     max_repos: int,
     now: datetime,
     errors: list[str],
+    should_stop=None,
 ) -> list[Any]:
     from bounty_hunter.discovery.js_miner import PassiveJSMiner
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
@@ -1846,7 +1938,11 @@ def _js_mining_leads(
     leads: list[Any] = []
     seen_domains: set[str] = set()
     for program in programs.values():
+        if should_stop is not None and should_stop():
+            break
         for asset in program.assets:
+            if should_stop is not None and should_stop():
+                break
             if str(asset.asset_type).lower() != "http" or not asset.bounty_eligible:
                 continue
             origin = str(asset.origin or "")
@@ -1863,6 +1959,8 @@ def _js_mining_leads(
             except Exception as exc:
                 errors.append(_sanitize_text(f"js mining {host} failed: {type(exc).__name__}"))
                 continue
+            if should_stop is not None and should_stop():
+                break
             evidence = {
                 "domain": host,
                 "subdomains": list(report.subdomains[:50]),
@@ -2110,6 +2208,7 @@ def run_cycle(
     task_runner=None,
     job_name: str = CAMPAIGN_JOB,
     now: Optional[datetime] = None,
+    stop_event=None,
 ) -> dict[str, Any]:
     """Run one fail-closed campaign cycle: sync, discover, qualify, enqueue, drain."""
     root = _workspace_root(ws)
@@ -2126,6 +2225,7 @@ def run_cycle(
             task_runner=task_runner,
             job_name=job_name,
             now=now,
+            stop_event=stop_event,
         )
     except CampaignBlocked as exc:
         _record_cycle_not_started(
@@ -2153,6 +2253,7 @@ def _run_cycle_impl(
     task_runner=None,
     job_name: str = CAMPAIGN_JOB,
     now: Optional[datetime] = None,
+    stop_event=None,
 ) -> dict[str, Any]:
     root = _workspace_root(ws)
     _load_workspace_env_lazy(root)
@@ -2199,6 +2300,15 @@ def _run_cycle_impl(
         rejected: list[dict[str, Any]] = []
         phase_history: list[str] = ["scope_sync"]
         _start_cycle_progress(root, next_cycle, started)
+        stopped = False
+
+        def _check_stop() -> bool:
+            nonlocal stopped
+            if not stopped and _stop_now(root, stop_event):
+                stopped = True
+            return stopped
+
+        _check_stop()
         discovery_cfg = _discovery_config(cfg)
         lanes_cfg = discovery_cfg.get("lanes") if isinstance(discovery_cfg.get("lanes"), Mapping) else {}
         lanes = {
@@ -2227,8 +2337,20 @@ def _run_cycle_impl(
             except Exception:
                 fdir = Path(str(fixtures_dir))
 
+        repo_cache_dir = _repo_cache_dir(root, cfg)
+        pin_timeout = _cfg_float(discovery_cfg, "source_pin_timeout_seconds", 15.0, minimum=1.0)
+        from bounty_hunter.discovery.source_pins import SourcePinResolver
+
+        pin_resolver = SourcePinResolver(
+            pinned_refs=pinned_refs,
+            repo_cache_dir=repo_cache_dir,
+            allow_remote=not offline,
+            timeout=pin_timeout,
+            should_stop=_check_stop,
+        )
+
         reg = registry
-        if sync and reg is None:
+        if sync and reg is None and not stopped:
             reg = _build_registry(fixtures_dir=fdir, config=cfg)
 
         programs_map: dict[str, ProgramDetail] = {}
@@ -2236,10 +2358,21 @@ def _run_cycle_impl(
         programs_synced = 0
         diffs_detected = 0
         synced_details: list[ProgramDetail] = []
+        raw_leads: list[Any] = []
+        leads_generated = 0
+        leads_qualified = 0
+        leads_enqueued = 0
+        leads_skipped = 0
+        tasks_queued = 0
+        selected: list[Any] = []
+        dedupe_skipped = 0
+        qualified: list[Any] = []
 
-        if sync:
+        if not stopped and sync:
             adapters = reg.enabled_adapters() if hasattr(reg, "enabled_adapters") else {}
             for platform_id, adapter in adapters.items():
+                if _check_stop():
+                    break
                 try:
                     summaries = adapter.sync_catalog(limit=50)
                 except Exception as exc:
@@ -2248,9 +2381,13 @@ def _run_cycle_impl(
                     )
                     continue
                 for summary in summaries or []:
+                    if _check_stop():
+                        break
                     handle = str(getattr(summary, "handle", "") or "").strip()
                     if not handle:
                         continue
+                    if _check_stop():
+                        break
                     try:
                         detail = adapter.fetch_program_detail(handle, allow_mirror_fallback=False)
                     except Exception as exc:
@@ -2260,6 +2397,8 @@ def _run_cycle_impl(
                             )
                         )
                         continue
+                    if _check_stop():
+                        break
                     try:
                         diff = store.upsert_program(detail)
                     except Exception as exc:
@@ -2275,12 +2414,13 @@ def _run_cycle_impl(
                     if diff.added or diff.removed or diff.changed:
                         diffs_detected += 1
                         diff_pairs.append((detail, diff))
-            try:
-                snapshot = _snapshot_payload(synced_details, started)
-                _write_json_private(root / "state" / "catalog_snapshot.json", snapshot, 0o600)
-            except Exception as exc:
-                errors.append(_sanitize_text(f"snapshot write failed: {type(exc).__name__}"))
-        else:
+            if not stopped:
+                try:
+                    snapshot = _snapshot_payload(synced_details, started)
+                    _write_json_private(root / "state" / "catalog_snapshot.json", snapshot, 0o600)
+                except Exception as exc:
+                    errors.append(_sanitize_text(f"snapshot write failed: {type(exc).__name__}"))
+        elif not stopped:
             programs_map = _load_program_details_from_store(store)
 
         # Adapters stamp verified_at during sync; keep the qualification clock at
@@ -2295,230 +2435,274 @@ def _run_cycle_impl(
                 if verified > clock:
                     clock = verified
 
-        _set_cycle_phase(root, next_cycle, "discovery", started, phase_history)
-        raw_leads: list[Any] = []
-        if discover:
-            if lanes["day0_scope_diff"] and diff_pairs:
-                try:
-                    from bounty_hunter.discovery.scope_diff_sniper import ScopeDiffSniper
+        discovery_programs = _eligible_discovery_programs(programs_map)
+        if not _check_stop():
+            _set_cycle_phase(root, next_cycle, "discovery", started, phase_history)
+            if discover:
+                discovery_diffs = [
+                    (detail, diff)
+                    for detail, diff in diff_pairs
+                    if detail.program_key in discovery_programs
+                ]
+                if lanes["day0_scope_diff"] and discovery_diffs and not _check_stop():
+                    try:
+                        from bounty_hunter.discovery.scope_diff_sniper import ScopeDiffSniper
 
-                    raw_leads.extend(ScopeDiffSniper().snipe(diff_pairs, now=clock))
-                except Exception as exc:
-                    errors.append(_sanitize_text(f"day0 sniper failed: {type(exc).__name__}"))
-            if lanes["scope_recon"]:
-                try:
-                    raw_leads.extend(_scope_recon_leads(programs_map, pinned_refs, now=clock))
-                except Exception as exc:
-                    errors.append(_sanitize_text(f"scope_recon failed: {type(exc).__name__}"))
-            if lanes["ast_sweep"]:
-                raw_leads.extend(
-                    _ast_sweep_leads(
-                        root,
-                        programs_map,
-                        offline=offline,
-                        max_repos=max_repos,
-                        now=clock,
-                        errors=errors,
+                        raw_leads.extend(ScopeDiffSniper().snipe(discovery_diffs, now=clock))
+                    except Exception as exc:
+                        errors.append(_sanitize_text(f"day0 sniper failed: {type(exc).__name__}"))
+                if lanes["scope_recon"] and not _check_stop():
+                    try:
+                        raw_leads.extend(
+                            _scope_recon_leads(
+                                discovery_programs,
+                                pinned_refs,
+                                now=clock,
+                                should_stop=_check_stop,
+                                resolver=pin_resolver,
+                            )
+                        )
+                    except Exception as exc:
+                        errors.append(_sanitize_text(f"scope_recon failed: {type(exc).__name__}"))
+                if lanes["ast_sweep"] and not _check_stop():
+                    raw_leads.extend(
+                        _ast_sweep_leads(
+                            root,
+                            discovery_programs,
+                            offline=offline,
+                            max_repos=max_repos,
+                            now=clock,
+                            errors=errors,
+                            should_stop=_check_stop,
+                            repo_cache_dir=repo_cache_dir,
+                            resolver=pin_resolver,
+                        )
                     )
-                )
-            if lanes["fix_bypass"] and not offline:
-                raw_leads.extend(
-                    _fix_bypass_leads(
-                        programs_map, max_repos=max_repos, now=clock, errors=errors
+                if lanes["fix_bypass"] and not offline and not _check_stop():
+                    raw_leads.extend(
+                        _fix_bypass_leads(
+                            discovery_programs,
+                            max_repos=max_repos,
+                            now=clock,
+                            errors=errors,
+                            should_stop=_check_stop,
+                            resolver=pin_resolver,
+                        )
                     )
-                )
-            if lanes["js_mining"] and not offline:
-                raw_leads.extend(
-                    _js_mining_leads(
-                        programs_map, max_repos=max_repos, now=clock, errors=errors
+                if lanes["js_mining"] and not offline and not _check_stop():
+                    raw_leads.extend(
+                        _js_mining_leads(
+                            discovery_programs,
+                            max_repos=max_repos,
+                            now=clock,
+                            errors=errors,
+                            should_stop=_check_stop,
+                        )
                     )
-                )
 
-        _set_cycle_phase(root, next_cycle, "qualify_enqueue", started, phase_history)
+        if not _check_stop():
+            _set_cycle_phase(root, next_cycle, "qualify_enqueue", started, phase_history)
 
-        # Propagate operator-pinned source refs into lead metadata so the resulting
-        # case carries the exact pins downstream Scout/scope contracts require.
-        if pinned_refs:
+            # Attach fail-closed source pins (operator pins, cached local HEAD, or
+            # resolved remote HEAD) to every lead so downstream Scout/scope
+            # contracts receive the exact refs they require.
             from dataclasses import replace
 
-            from bounty_hunter.roles._common import source_url_for_identifier
-
             enriched: list[Any] = []
+            resolved_by_program: dict[str, Any] = {}
             for lead in raw_leads:
+                if _check_stop():
+                    break
                 metadata = dict(getattr(lead, "metadata", {}) or {})
-                if "pinned_refs" not in metadata:
-                    program = programs_map.get(getattr(lead, "program_key", ""))
-                    ref_map: dict[str, str] = {}
+                if not metadata.get("pinned_refs"):
+                    program_key = str(getattr(lead, "program_key", "") or "")
+                    program = discovery_programs.get(program_key)
                     if program is not None:
-                        for asset in program.assets:
-                            if str(asset.asset_type).lower() not in ("source", "contract"):
-                                continue
-                            url = source_url_for_identifier(asset.identifier)
-                            ref = _resolve_pinned_ref(asset, pinned_refs)
-                            if url and ref:
-                                ref_map[url] = ref
-                    if ref_map:
-                        metadata["pinned_refs"] = ref_map
-                        target = str(getattr(lead, "target_asset", "") or "")
-                        if target in ref_map:
-                            metadata["pinned_ref"] = ref_map[target]
-                        lead = replace(lead, metadata=metadata)
+                        if program_key not in resolved_by_program:
+                            resolved_by_program[program_key] = pin_resolver.resolve_program(program)
+                        resolution = resolved_by_program[program_key]
+                        if resolution.complete and resolution.refs:
+                            canonical_refs: dict[str, str] = {}
+                            for raw_key, raw_ref in resolution.refs.items():
+                                key = str(raw_key or "").strip().lower()
+                                value = str(raw_ref or "").strip()
+                                if key and value:
+                                    canonical_refs[key] = value
+                            metadata["pinned_refs"] = canonical_refs
+                            target = str(getattr(lead, "target_asset", "") or "").strip().lower()
+                            target_ref = canonical_refs.get(target, "")
+                            if target_ref:
+                                metadata["pinned_ref"] = target_ref
+                            lead = replace(lead, metadata=metadata)
                 enriched.append(lead)
             raw_leads = enriched
 
-        leads_generated = len(raw_leads)
-        raw_leads.sort(
-            key=lambda lead: (
-                int(getattr(lead, "priority", 0) or 0),
-                float(getattr(lead, "ev_score", 0.0) or 0.0),
-                float(getattr(lead, "freshness_score", 0.0) or 0.0),
-            ),
-            reverse=True,
-        )
-
-        selected: list[Any] = []
-        seen_programs: set[str] = set()
-        active_targets = _active_case_targets(store)
-        dedupe_skipped = 0
-        for lead in raw_leads:
-            if len(selected) >= effective_max_leads:
-                dedupe_skipped += 1
-                continue
-            try:
-                if store.get_task_by_key(f"lead:{lead.lead_id}") is not None:
-                    dedupe_skipped += 1
-                    continue
-            except Exception:
-                pass
-            if lead.program_key in seen_programs:
-                dedupe_skipped += 1
-                continue
-            if lead.target_asset in active_targets:
-                dedupe_skipped += 1
-                continue
-            selected.append(lead)
-            seen_programs.add(lead.program_key)
-            active_targets.add(lead.target_asset)
-
-        from bounty_hunter.discovery.lead_queue import LeadQueue
-
-        queue = LeadQueue(
-            cooldown_seconds=cooldown,
-            min_source_fixability=min_fixability,
-        )
-        qualified = queue.qualify_and_rank(selected, programs=programs_map, now=clock)
-        qualified_ids = {lead.lead_id for lead in qualified}
-        for lead in selected:
-            if lead.lead_id in qualified_ids:
-                continue
-            try:
-                ok, reason = queue.qualify_lead(
-                    lead, program=programs_map.get(lead.program_key), now=clock
+            if not _check_stop():
+                leads_generated = len(raw_leads)
+                raw_leads.sort(
+                    key=lambda lead: (
+                        int(getattr(lead, "priority", 0) or 0),
+                        float(getattr(lead, "ev_score", 0.0) or 0.0),
+                        float(getattr(lead, "freshness_score", 0.0) or 0.0),
+                    ),
+                    reverse=True,
                 )
-            except Exception as exc:
-                ok, reason = False, type(exc).__name__
-            rejected.append(
-                {
-                    "lead_id": lead.lead_id,
-                    "program_key": lead.program_key,
-                    "lane": lead.lane,
-                    "reason": _sanitize_text(reason, 200),
-                }
-            )
 
-        leads_qualified = len(qualified)
-        leads_skipped = dedupe_skipped + len(rejected)
-        fsm = StateMachine(store, scope_age=limits(cfg).scope)
-        for lead in qualified:
-            try:
-                task = queue.enqueue_to_store(
-                    lead,
-                    store=store,
-                    fsm=fsm,
-                    workspace_root=root / "cases",
-                    now=clock,
-                )
-                enqueued.append(
-                    {
-                        "lead_id": lead.lead_id,
-                        "case_id": f"case-{lead.lead_id}",
-                        "task_id": task.task_id,
-                        "program_key": lead.program_key,
-                        "lane": lead.lane,
-                        "target_asset": lead.target_asset,
-                    }
-                )
-            except Exception as exc:
-                errors.append(
-                    _sanitize_text(f"enqueue {lead.lead_id} failed: {type(exc).__name__}")
-                )
-        leads_enqueued = len(enqueued)
-        tasks_queued = leads_enqueued
+                seen_programs: set[str] = set()
+                active_targets = _active_case_targets(store)
+                for lead in raw_leads:
+                    if _check_stop():
+                        break
+                    if len(selected) >= effective_max_leads:
+                        dedupe_skipped += 1
+                        continue
+                    try:
+                        if store.get_task_by_key(f"lead:{lead.lead_id}") is not None:
+                            dedupe_skipped += 1
+                            continue
+                    except Exception:
+                        pass
+                    if lead.program_key in seen_programs:
+                        dedupe_skipped += 1
+                        continue
+                    if lead.target_asset in active_targets:
+                        dedupe_skipped += 1
+                        continue
+                    selected.append(lead)
+                    seen_programs.add(lead.program_key)
+                    active_targets.add(lead.target_asset)
 
-        _set_cycle_phase(root, next_cycle, "drain", started, phase_history)
-        if drain:
-            dispatcher = None
-            proxy_module = None
-            try:
-                dispatcher = _build_dispatcher(root, store, cfg)
-            except Exception as exc:
-                errors.append(_sanitize_text(f"dispatcher unavailable: {type(exc).__name__}"))
-            try:
-                from bounty_hunter.security import proxy_manager as proxy_module  # type: ignore[no-redef]
-            except Exception:
+            if not _check_stop():
+                from bounty_hunter.discovery.lead_queue import LeadQueue
+
+                queue = LeadQueue(
+                    cooldown_seconds=cooldown,
+                    min_source_fixability=min_fixability,
+                )
+                qualified = queue.qualify_and_rank(selected, programs=programs_map, now=clock)
+                qualified_ids = {lead.lead_id for lead in qualified}
+                for lead in selected:
+                    if _check_stop():
+                        break
+                    if lead.lead_id in qualified_ids:
+                        continue
+                    try:
+                        ok, reason = queue.qualify_lead(
+                            lead, program=programs_map.get(lead.program_key), now=clock
+                        )
+                    except Exception as exc:
+                        ok, reason = False, type(exc).__name__
+                    rejected.append(
+                        {
+                            "lead_id": lead.lead_id,
+                            "program_key": lead.program_key,
+                            "lane": lead.lane,
+                            "reason": _sanitize_text(reason, 200),
+                        }
+                    )
+
+            leads_qualified = len(qualified)
+            leads_skipped = dedupe_skipped + len(rejected)
+            if not _check_stop():
+                fsm = StateMachine(store, scope_age=limits(cfg).scope)
+                for lead in qualified:
+                    if _check_stop():
+                        break
+                    try:
+                        task = queue.enqueue_to_store(
+                            lead,
+                            store=store,
+                            fsm=fsm,
+                            workspace_root=root / "cases",
+                            now=clock,
+                        )
+                        enqueued.append(
+                            {
+                                "lead_id": lead.lead_id,
+                                "case_id": f"case-{lead.lead_id}",
+                                "task_id": task.task_id,
+                                "program_key": lead.program_key,
+                                "lane": lead.lane,
+                                "target_asset": lead.target_asset,
+                            }
+                        )
+                    except Exception as exc:
+                        errors.append(
+                            _sanitize_text(f"enqueue {lead.lead_id} failed: {type(exc).__name__}")
+                        )
+            leads_enqueued = len(enqueued)
+            tasks_queued = leads_enqueued
+
+        if not _check_stop():
+            _set_cycle_phase(root, next_cycle, "drain", started, phase_history)
+            if drain:
+                dispatcher = None
                 proxy_module = None
-            try:
-                from bounty_hunter.core.orchestrator import Orchestrator
+                try:
+                    dispatcher = _build_dispatcher(root, store, cfg)
+                except Exception as exc:
+                    errors.append(_sanitize_text(f"dispatcher unavailable: {type(exc).__name__}"))
+                try:
+                    from bounty_hunter.security import proxy_manager as proxy_module  # type: ignore[no-redef]
+                except Exception:
+                    proxy_module = None
+                try:
+                    from bounty_hunter.core.orchestrator import Orchestrator
 
-                if task_runner is not None:
-                    runner = task_runner
-                else:
-                    if reg is None:
-                        reg = _build_registry(fixtures_dir=fdir, config=cfg)
-                    runner = _build_task_runner(
-                        root,
+                    if task_runner is not None:
+                        runner = task_runner
+                    else:
+                        if reg is None:
+                            reg = _build_registry(fixtures_dir=fdir, config=cfg)
+                        runner = _build_task_runner(
+                            root,
+                            store,
+                            fsm,
+                            cfg,
+                            job_name=job_name,
+                            router=router,
+                            registry=reg,
+                        )
+                    orchestrator = Orchestrator(
                         store,
                         fsm,
-                        cfg,
-                        job_name=job_name,
-                        router=router,
-                        registry=reg,
+                        runner=runner,
+                        max_workers=cfg.max_concurrent_workers,
+                        min_free_ram_mb_per_worker=cfg.min_free_ram_mb_per_worker,
                     )
-                orchestrator = Orchestrator(
-                    store,
-                    fsm,
-                    runner=runner,
-                    max_workers=cfg.max_concurrent_workers,
-                    min_free_ram_mb_per_worker=cfg.min_free_ram_mb_per_worker,
-                )
-                try:
-                    asyncio.run(orchestrator.run_until_empty())
-                except ExceptionGroup as exc:
-                    errors.append(
-                        _sanitize_text(f"orchestrator failed: {type(exc).__name__}")
-                    )
+                    try:
+                        asyncio.run(
+                            orchestrator.run_until_empty(
+                                stop_check=lambda: _stop_now(root, stop_event)
+                            )
+                        )
+                    except ExceptionGroup as exc:
+                        errors.append(
+                            _sanitize_text(f"orchestrator failed: {type(exc).__name__}")
+                        )
+                    except Exception as exc:
+                        errors.append(
+                            _sanitize_text(f"orchestrator failed: {type(exc).__name__}")
+                        )
                 except Exception as exc:
-                    errors.append(
-                        _sanitize_text(f"orchestrator failed: {type(exc).__name__}")
-                    )
-            except Exception as exc:
-                errors.append(_sanitize_text(f"orchestrator setup failed: {type(exc).__name__}"))
-            finally:
-                if dispatcher is not None:
-                    try:
-                        dispatcher.flush()
-                    except Exception as exc:
-                        errors.append(
-                            _sanitize_text(f"dispatcher flush failed: {type(exc).__name__}")
-                        )
-                if proxy_module is not None:
-                    try:
-                        proxy_module.reap_stale_proxies(set(), workspace=root)
-                    except Exception as exc:
-                        errors.append(
-                            _sanitize_text(f"proxy reap failed: {type(exc).__name__}")
-                        )
+                    errors.append(_sanitize_text(f"orchestrator setup failed: {type(exc).__name__}"))
+                finally:
+                    if dispatcher is not None:
+                        try:
+                            dispatcher.flush()
+                        except Exception as exc:
+                            errors.append(
+                                _sanitize_text(f"dispatcher flush failed: {type(exc).__name__}")
+                            )
+                    if proxy_module is not None:
+                        try:
+                            proxy_module.reap_stale_proxies(set(), workspace=root)
+                        except Exception as exc:
+                            errors.append(
+                                _sanitize_text(f"proxy reap failed: {type(exc).__name__}")
+                            )
 
+        _check_stop()
         _set_cycle_phase(root, next_cycle, "finalize", started, phase_history)
         tasks_by_status: dict[str, int] = {}
         try:
@@ -2546,7 +2730,10 @@ def _run_cycle_impl(
         )
         finished = utc_now()
         ok = not errors
-        status = "completed" if ok else "failed"
+        if stopped:
+            status = "stopped"
+        else:
+            status = "completed" if ok else "failed"
         report: dict[str, Any] = {
             "ok": ok,
             "status": status,
@@ -2581,6 +2768,8 @@ def _run_cycle_impl(
                     "last_error": errors[0] if errors else None,
                     "updated_at": finished.isoformat(),
                     "running": bool(current_state.get("running", False)),
+                    "stop_requested": bool(current_state.get("stop_requested"))
+                    or _stop_now(root, stop_event),
                     "active_cycle": None,
                     "active_phase": None,
                     "active_started_at": None,
@@ -2674,7 +2863,7 @@ def _invoke_on_cycle(callback, report: dict[str, Any]) -> None:
 def _sleep_interruptible(seconds: float, stop_event, root: Path) -> None:
     deadline = time.monotonic() + max(0.0, float(seconds))
     while True:
-        if _stop_requested(root) or (stop_event is not None and stop_event.is_set()):
+        if _stop_now(root, stop_event):
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2779,6 +2968,7 @@ def run_campaign(
                 registry=registry,
                 task_runner=task_runner,
                 job_name=job_name,
+                stop_event=stop_event,
             )
         except CampaignBlocked as exc:
             return {
@@ -2843,7 +3033,7 @@ def run_campaign(
     last_cycle: Optional[dict[str, Any]] = None
     try:
         while True:
-            if _stop_requested(root) or (stop_event is not None and stop_event.is_set()):
+            if _stop_now(root, stop_event):
                 break
             try:
                 report = run_cycle(
@@ -2854,6 +3044,7 @@ def run_campaign(
                     registry=registry,
                     task_runner=task_runner,
                     job_name=job_name,
+                    stop_event=stop_event,
                 )
                 cycles += 1
                 last_cycle = report
@@ -2868,6 +3059,8 @@ def run_campaign(
                             )
                         except Exception:
                             pass
+                if report.get("status") == "stopped" or _stop_now(root, stop_event):
+                    break
             except CampaignBlocked as exc:
                 message = _sanitize_text(str(exc))
                 try:
@@ -2877,7 +3070,7 @@ def run_campaign(
                         {
                             "running": False,
                             "updated_at": utc_now().isoformat(),
-                            "stop_requested": _stop_requested(root),
+                            "stop_requested": _stop_now(root, stop_event),
                             "last_status": "blocked",
                             "last_error": message,
                             "active_cycle": None,
@@ -2917,7 +3110,7 @@ def run_campaign(
                     _write_campaign_state(root, state)
                 except Exception:
                     pass
-            if _stop_requested(root) or (stop_event is not None and stop_event.is_set()):
+            if _stop_now(root, stop_event):
                 break
             _sleep_interruptible(effective_interval, stop_event, root)
     except KeyboardInterrupt:
@@ -2930,7 +3123,7 @@ def run_campaign(
                 {
                     "running": False,
                     "updated_at": utc_now().isoformat(),
-                    "stop_requested": _stop_requested(root),
+                    "stop_requested": _stop_now(root, stop_event),
                     "active_cycle": None,
                     "active_phase": None,
                     "active_started_at": None,

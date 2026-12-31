@@ -58,6 +58,7 @@ class Orchestrator:
         self.min_free_ram_mb_per_worker = max(128, int(min_free_ram_mb_per_worker))
         self._wakeup = asyncio.Event()
         self._active: set[asyncio.Task[None]] = set()
+        self._cancel_reason: Optional[str] = None
 
     def notify(self) -> None:
         """Wake the dispatch loop immediately when a lead is queued or settles."""
@@ -106,7 +107,7 @@ class Orchestrator:
         try:
             outcome = await self.runner(running_task)
         except asyncio.CancelledError:
-            self._settle_failure(task.task_id, "runner cancelled")
+            self._settle_failure(task.task_id, self._cancel_reason or "runner cancelled")
             raise
         except Exception as exc:  # noqa: BLE001 — fail closed and transition running -> failed
             self._settle_failure(task.task_id, f"{type(exc).__name__}: {exc}")
@@ -174,15 +175,69 @@ class Orchestrator:
             self._active.add(worker)
             worker.add_done_callback(self._settled)
 
-    async def run_until_empty(self) -> None:
-        """Drain dispatchable tasks and propagate transition failures to the caller."""
+    async def run_until_empty(
+        self,
+        *,
+        stop_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Drain dispatchable tasks and propagate transition failures to the caller.
+
+        When *stop_check* is supplied it is polled while waiting for active
+        workers.  Once it reports True, no new tasks are started and active
+        worker tasks are cancelled; cancelled workers settle their RUNNING task
+        to FAILED with a visible cancellation reason while queued tasks remain
+        queued.
+        """
+        self._cancel_reason = None
+        stopped = False
+
+        def _should_stop() -> bool:
+            if stop_check is None:
+                return False
+            try:
+                return bool(stop_check())
+            except Exception:
+                return False
+
         async with asyncio.TaskGroup() as group:
             while True:
+                if _should_stop():
+                    stopped = True
+                    break
                 self._wakeup.clear()
                 self._start_ready(group)
                 if not self._active:
                     return
-                await self._wakeup.wait()
+                if stop_check is None:
+                    await self._wakeup.wait()
+                    continue
+                wait_wake = asyncio.create_task(self._wakeup.wait())
+                try:
+                    while True:
+                        done, _pending = await asyncio.wait(
+                            {wait_wake}, timeout=0.05
+                        )
+                        if done:
+                            break
+                        if _should_stop():
+                            stopped = True
+                            break
+                finally:
+                    if not wait_wake.done():
+                        wait_wake.cancel()
+                    await asyncio.gather(wait_wake, return_exceptions=True)
+                if stopped:
+                    break
+            if stopped:
+                self._cancel_reason = "cancelled: campaign stop requested"
+                active = list(self._active)
+                for worker in active:
+                    if not worker.done():
+                        worker.cancel()
+                if active:
+                    await asyncio.gather(*active, return_exceptions=True)
+                for worker in active:
+                    self._active.discard(worker)
 
     async def run_forever(
         self,
