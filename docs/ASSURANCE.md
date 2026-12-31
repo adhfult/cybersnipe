@@ -25,7 +25,9 @@ An absent marker means off. The CLI requires agreement between
 `pipeline.dispatch_enabled` and the bounded regular file
 `state/scout_dispatch.enabled`. Missing declarations, malformed or linked
 markers and disagreements block the CLI and fail the health check.
-With dispatch off, ordinary tick and run requests also use preview mode.
+In the desktop app, saving the dispatch gate writes `pipeline.dispatch_enabled`
+and the marker consistently and verifies both, surfacing failures instead of
+reporting success. With dispatch off, ordinary tick and run requests also use preview mode.
 The checkpoint includes the marker state. A change requires review and
 reconciliation requires verified disabled dispatch. Previously recorded
 checkpoints with no marker remain comparable. The CLI gate is evaluated
@@ -122,7 +124,7 @@ CLI, while no arguments or `--gui` opens the local dashboard. Public submission
 remains manual and approval-gated.
 
 1. Inspect the final report, reproduction notes, evidence, independent review,
-   second opinions and intended recipient. Check the program rules separately.
+   any configured second opinions and intended recipient. Check the program rules separately.
 2. Run `bounty-hunter approve --workspace "$BOUNTY_WORKSPACE" --case-id "$CASE" --finding-id "$FINDING"`.
    The preview lists the recipient, filenames, hashes and effective time limits.
    Treat the preview as confidential. Include every attachment under the

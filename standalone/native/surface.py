@@ -263,6 +263,7 @@ class FormDraft:
     def __init__(self):
         self.edits = {}
         self.bindings = {}
+        self.baselines = {}
 
     def attach(self, key, field, changed):
         if isinstance(field, tk.Variable):
@@ -270,13 +271,13 @@ class FormDraft:
         else:
             variable = tk.StringVar(master=field, value=field.get())
             field.configure(textvariable=variable)
-        initial = variable.get()
+        self.baselines[key] = variable.get()
         if key in self.edits:
             variable.set(self.edits[key])
 
         def track(*_):
             value = variable.get()
-            if value == initial:
+            if value == self.baselines.get(key):
                 self.edits.pop(key, None)
             else:
                 self.edits[key] = value
@@ -288,10 +289,12 @@ class FormDraft:
         for variable, token in self.bindings.values():
             variable.trace_remove("write", token)
         self.bindings.clear()
+        self.baselines.clear()
 
     def saved(self, section):
-        for key in self.bindings:
+        for key, (variable, _token) in self.bindings.items():
             if key[0] == section:
+                self.baselines[key] = variable.get()
                 self.edits.pop(key, None)
 
 

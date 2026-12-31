@@ -67,9 +67,16 @@ class SubmitterRole:
         now: Optional[datetime] = None,
     ) -> tuple[str, str]:
         """Run full fail-closed ``contracts.submit_gate`` without submitting."""
-        disclosure.require(second_opinion_required is True, "second opinion is required")
-        receipt = disclosure.verify(self.store, case_dir, finding_dir, now or utc_now(),
-                                    supplied=approval, review=review, author=author, family=researcher_family)
+        disclosure.require(
+            isinstance(second_opinion_required, bool),
+            "second_opinion_required must be a bool",
+        )
+        stamp = now or utc_now()
+        receipt = disclosure.verify(
+            self.store, Path(case_dir), Path(finding_dir), stamp,
+            supplied=approval, review=review, author=author, family=researcher_family,
+            second_opinion_required=second_opinion_required,
+        )
         disclosure.require(case_id == receipt["case_id"], "case mismatch")
         return receipt["finding_id"], receipt["approval_id"]
 
@@ -112,12 +119,17 @@ class SubmitterRole:
         cdir, fdir = Path(case_dir), Path(finding_dir)
         disclosure.require(mode == "inspect_and_draft" and not target_submit_url,
                            "only local drafts are supported")
-        disclosure.require(case_id == cdir.name and approval is not None and second_opinion_required is True
+        disclosure.require(isinstance(second_opinion_required, bool),
+                           "second_opinion_required must be a bool")
+        disclosure.require(case_id == cdir.name and approval is not None
                            and approval_path in (None, fdir / "approval.json"), "invalid decision context")
         stamp = now or utc_now()
-        receipt = disclosure.verify(self.store, cdir, fdir, stamp, consume=True, supplied=approval,
-                                    review=review, author=author, family=researcher_family,
-                                    recipient=(platform_id, handle))
+        receipt = disclosure.verify(
+            self.store, cdir, fdir, stamp, consume=True, supplied=approval,
+            review=review, author=author, family=researcher_family,
+            recipient=(platform_id, handle),
+            second_opinion_required=second_opinion_required,
+        )
         finding_id, approval_id = fdir.name, receipt["approval_id"]
         staged = {
             "material_hash": receipt["material_hash"],

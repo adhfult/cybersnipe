@@ -22,7 +22,12 @@ from typing import Any, Mapping, Optional, Sequence
 
 from bounty_hunter.browser.engine import find_chromium_binary, find_lightpanda_binary
 from bounty_hunter.core.budget_scaler import BudgetScaler
-from bounty_hunter.core.config import LoadedConfig, load_workspace_config, validate_configs
+from bounty_hunter.core.config import (
+    LoadedConfig,
+    load_workspace_config,
+    second_opinion_is_assigned,
+    validate_configs,
+)
 from bounty_hunter.core.config_io import load_yaml_file
 from bounty_hunter.core.diagnostics import INPUT_ERRORS, dispatch_policy
 from bounty_hunter.core.env import load_workspace_env
@@ -1115,8 +1120,14 @@ def _run_approve(args: argparse.Namespace) -> int:
     try:
         case = ws / "cases" / validate_case_id(args.case_id.strip())
         finding = case / "findings" / validate_case_id(args.finding_id.strip())
+        second_opinion_required = second_opinion_is_assigned(
+            load_workspace_config(ws, allow_example_fallback=False)
+        )
         with closing(Store(_db_path(ws))) as store:
-            result = disclosure.approve(store, case, finding, args.accept, utc_now())
+            result = disclosure.approve(
+                store, case, finding, args.accept, utc_now(),
+                second_opinion_required=second_opinion_required,
+            )
     except Exception:
         print(json.dumps({"error": "approval_denied"}) if args.json else
               "DENIED: verify the workspace, scope, independent review and material digest.")
@@ -1153,9 +1164,16 @@ def _run_verify(args: argparse.Namespace) -> int:
             from bounty_hunter.security import disclosure
             if case_dir is None or finding_dir is None or args.case_id not in (None, case_dir.name):
                 raise contracts.ContractDenied("exact case and finding required")
-            with closing(Store(_db_path(case_dir.parent.parent))) as store:
-                disclosure.verify(store, case_dir, finding_dir, utc_now(), author=args.author,
-                                  family=args.researcher_family)
+            workspace = case_dir.parent.parent
+            second_opinion_required = second_opinion_is_assigned(
+                load_workspace_config(workspace, allow_example_fallback=False)
+            )
+            with closing(Store(_db_path(workspace))) as store:
+                disclosure.verify(
+                    store, case_dir, finding_dir, utc_now(), author=args.author,
+                    family=args.researcher_family,
+                    second_opinion_required=second_opinion_required,
+                )
             ok, message = True, "Current approval verified for manual review only"
     except Exception as exc:  # noqa: BLE001
         ok = False

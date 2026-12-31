@@ -6,12 +6,15 @@
 # requires a specific account or API key. Open the desktop Setup page (or edit
 # this file) to enable a provider and assign models to your roles. Offline Cases
 # need no provider or key. Autonomous campaigns fail closed until at least one
-# provider and the required role assignments are configured.
+# provider and the required role assignments are configured; one provider and
+# API key are enough to start a campaign when `second_opinion` is unassigned.
 #
 # Credentials are environment variables named by `api_key_env` (never stored in
 # YAML); an API key and its env var are optional for keyless/local endpoints.
-# Role assignments are optional. If you assign `second_opinion`, it requires at
-# least two distinct non-reviewer model families. Per-role
+# Role assignments are optional. When `second_opinion` is unassigned it is
+# skipped after the reviewer PASS and does not block campaigns. When assigned,
+# it requires at least two distinct non-reviewer model families and fails
+# closed on provider errors, dissent or insufficient consensus. Per-role
 # `prompt_files`/`prompt_append` and job overlays compose prompts; preview them
 # with `bounty-hunter prompt show`. Cost caps and circuit breakers are set below.
 
@@ -145,7 +148,10 @@ roles:
     exclude_family_of_role: researcher
     temperature: 0.1
   second_opinion:
-    # Optional role. If you assign it, two distinct non-reviewer families are required. Example:
+    # Optional role. Skipped after reviewer PASS when no provider/candidates are
+    # assigned. If you assign it, two distinct non-reviewer families are
+    # required and provider errors, dissent or insufficient consensus fail
+    # closed. Example:
     # candidates:
     #   - provider: openai
     #     model: gpt-5

@@ -259,16 +259,58 @@ def desktop_error(root, error):
     messagebox.showerror("CyberSnipe could not finish this action", detail, parent=root)
 
 
+def _sanitize_error_text(value, limit=300):
+    import workspace_ui
+    return workspace_ui.sanitize_error_text(value, fallback="", limit=limit)
+
+
 def _error_text(error, fallback="unexpected error", limit=300):
     if isinstance(error, OSError):
         return file_error(error)
     if isinstance(error, BaseException):
-        return fallback or "Unexpected error"
-    text = str(error or "").strip()
-    text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+        name = type(error).__name__
+        message = _sanitize_error_text(str(error), limit=limit)
+        if message:
+            return _sanitize_error_text(f"{name}: {message}", limit=limit)
+        return _sanitize_error_text(fallback or "Unexpected error", limit=limit)
+    text = _sanitize_error_text(error, limit=limit)
     if not text:
-        text = fallback
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+        text = _sanitize_error_text(fallback, limit=limit)
+    return text
+
+
+def _result_failure(result, default="reported an error"):
+    if not isinstance(result, dict):
+        return default
+    error = result.get("error")
+    if not error:
+        errors = result.get("errors")
+        if isinstance(errors, (list, tuple)):
+            error = next((item for item in errors if str(item or "").strip()), None)
+    last = result.get("last_cycle")
+    if not error and isinstance(last, dict):
+        error = last.get("error")
+        if not error:
+            last_errors = last.get("errors")
+            if isinstance(last_errors, (list, tuple)):
+                error = next((item for item in last_errors if str(item or "").strip()), None)
+    if error:
+        text = _error_text(error, "")
+        if text:
+            return text
+    status = str(result.get("status") or "").strip()
+    if status:
+        return f"result status was {status}"
+    return default
+
+
+def _result_failed(result):
+    if not isinstance(result, dict):
+        return False
+    if result.get("ok") is not True:
+        return True
+    status = str(result.get("status") or "").strip().casefold()
+    return status in ("blocked", "error", "failed", "failure")
 
 
 def _normalize_workspace(path):
@@ -781,7 +823,7 @@ class Desktop:
                 status = dict(status, sample_routing=workspace_ui.uses_example_routing(workspace))
         except Exception as error:
             status = {"workspace": str(workspace), "ready": False,
-                      "error": "workspace status unavailable: " + _error_text(error, "unknown error")}
+                      "error": "workspace status unavailable: " + _error_text(error, "status check failed")}
         if not isinstance(status, dict) or not status:
             status = {"workspace": str(workspace), "ready": False,
                       "error": "workspace status unavailable: no status returned"}
@@ -1175,7 +1217,7 @@ class Desktop:
             import workspace_ui
             payload = workspace_ui.initialize_desktop_workspace(self.workspace)
         except Exception as error:
-            message = "Workspace setup failed: " + _error_text(error, "unknown error")
+            message = "Workspace setup failed: " + _error_text(error, "workspace creation failed")
             self._onboarding_error = message
             messagebox.showerror("Unable to create workspace", message, parent=self.root)
             self.draw()
@@ -1256,10 +1298,16 @@ class Desktop:
     def _campaign_worker(self, stop_event, workspace=None):
         try:
             from bounty_hunter import campaign
-            campaign.run_campaign(workspace or self.workspace, stop_event=stop_event)
+            result = campaign.run_campaign(workspace or self.workspace, stop_event=stop_event)
+            if _result_failed(result):
+                self._worker_error = (
+                    "Campaign stopped with an error: "
+                    + _result_failure(result, "campaign reported a failure")
+                    + ". Check Setup diagnostics."
+                )
         except Exception as error:
             self._worker_error = ("Campaign stopped with an error: "
-                                  + _error_text(error, "unknown error") + ". Check Setup diagnostics.")
+                                  + _error_text(error, "campaign worker failed") + ". Check Setup diagnostics.")
 
     def _stop_campaign(self):
         self._stop_requested = True
@@ -1317,10 +1365,16 @@ class Desktop:
     def _cycle_worker(self, workspace=None):
         try:
             from bounty_hunter import campaign
-            campaign.run_cycle(workspace or self.workspace)
+            result = campaign.run_cycle(workspace or self.workspace)
+            if _result_failed(result):
+                self._cycle_error = (
+                    "Cycle stopped with an error: "
+                    + _result_failure(result, "cycle reported a failure")
+                    + ". Check Setup diagnostics."
+                )
         except Exception as error:
             self._cycle_error = ("Cycle stopped with an error: "
-                                 + _error_text(error, "unknown error") + ". Check Setup diagnostics.")
+                                 + _error_text(error, "cycle worker failed") + ". Check Setup diagnostics.")
 
     # ------------------------------------------------------------------
     # Autonomy page
@@ -1659,7 +1713,7 @@ class Desktop:
                 editor = {"providers": [], "roles": {}, "diagnostics": [], "failures": 1, "warnings": 0,
                           "missing_env": [],
                           "error": "Unable to read workspace configuration: "
-                                   + _error_text(error, "unknown error")}
+                                   + _error_text(error, "settings could not be read")}
         providers = editor.get("providers") if isinstance(editor.get("providers"), list) else []
         roles = editor.get("roles") if isinstance(editor.get("roles"), dict) else {}
         provider_names = []
@@ -2089,16 +2143,12 @@ class Desktop:
                                      + _error_text(error, "widget unavailable"),
                                      parent=self.root)
                 return
-            patch = {}
-            if provider:
-                patch["provider"] = provider
-            if model:
-                patch["model"] = model
+            patch = {"provider": provider, "model": model}
             if "candidates" in widgets:
                 import re
                 raw_candidates = widgets["candidates"].get().strip()
+                candidates = []
                 if raw_candidates:
-                    candidates = []
                     for chunk in re.split(r"[,\n]+", raw_candidates):
                         chunk = chunk.strip()
                         if not chunk:
@@ -2124,9 +2174,8 @@ class Desktop:
                         if candidate_model:
                             candidate["model"] = candidate_model
                         candidates.append(candidate)
-                    patch["candidates"] = candidates
-            if patch:
-                roles_patch[name] = patch
+                patch["candidates"] = candidates
+            roles_patch[name] = patch
         try:
             workspace_ui.save_provider_settings(self.workspace, {}, roles_patch, {})
         except ValueError as error:
@@ -2385,7 +2434,7 @@ class Desktop:
                                  parent=self.root)
             return
         try:
-            workspace_ui.save_rules(
+            result = workspace_ui.save_rules(
                 self.workspace,
                 dispatch_enabled=dispatch,
                 allow_active_testing_default=active,
@@ -2396,6 +2445,9 @@ class Desktop:
                 max_leads_per_cycle=leads,
                 enabled_platforms=platforms,
             )
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                detail = result.get("error") if isinstance(result, dict) else None
+                raise ValueError(_error_text(detail, "Rules could not be saved."))
         except ValueError as error:
             messagebox.showerror("Unable to save rules", str(error), parent=self.root)
             return
@@ -2551,7 +2603,7 @@ def main():
         try:
             from bounty_hunter.cli import main as cli_main
         except Exception as error:
-            print("CyberSnipe CLI unavailable: " + _error_text(error, "unknown error"), file=sys.stderr)
+            print("CyberSnipe CLI unavailable: " + _error_text(error, "CLI import failed"), file=sys.stderr)
             raise SystemExit(1) from None
         raise SystemExit(cli_main(args))
     import surface

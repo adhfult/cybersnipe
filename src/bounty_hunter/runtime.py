@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from bounty_hunter.core.budget_scaler import BudgetScaler
-from bounty_hunter.core.config import LoadedConfig
+from bounty_hunter.core.config import LoadedConfig, second_opinion_is_assigned
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import (
     ProgramDetail,
@@ -271,6 +271,7 @@ def _build_task_runner(
         workspace=ws,
         config=config,
     )
+    second_opinion_required = second_opinion_is_assigned(config)
 
     def _find_role_task(case_id: str, role: Role) -> Optional[TaskRecord]:
         try:
@@ -728,10 +729,11 @@ def _build_task_runner(
                         f"review_passed:{task.case_id}:{fdir.name}",
                         {"case_id": task.case_id, "finding_id": fdir.name, "verdict": "pass"},
                     )
+                    next_role = Role.SECOND_OPINION if second_opinion_required else Role.SUBMITTER
                     queued = _queue_task(
                         task.case_id,
                         case_dir,
-                        Role.SECOND_OPINION,
+                        next_role,
                         parent_id=task.task_id,
                         priority=task.priority,
                         ev_score=task.ev_score,
@@ -740,6 +742,22 @@ def _build_task_runner(
                 return TaskStatus.BLOCKED
 
             if task.role == Role.SECOND_OPINION:
+                if not second_opinion_required:
+                    # Legacy pending second-opinion task while the role is unassigned:
+                    # skip straight to the owner-gated submitter stage.
+                    reviewer_task = _find_role_task(task.case_id, Role.REVIEWER)
+                    parent_id = reviewer_task.task_id if reviewer_task is not None else task.parent_id
+                    if parent_id is None:
+                        return TaskStatus.BLOCKED
+                    queued = _queue_task(
+                        task.case_id,
+                        case_dir,
+                        Role.SUBMITTER,
+                        parent_id=parent_id,
+                        priority=task.priority,
+                        ev_score=task.ev_score,
+                    )
+                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
                 fdir = _first_finding_dir(case_dir)
                 if fdir is None:
                     return TaskStatus.BLOCKED

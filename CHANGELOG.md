@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Treat `second_opinion` as optional at runtime: when unassigned in routing
+  configuration it is skipped after the reviewer PASS and does not block
+  campaigns, so one configured model provider/API key can start a campaign.
+  When explicitly assigned, it still requires two distinct non-reviewer model
+  families and fails closed on provider errors, dissent or insufficient
+  consensus. Public report submission still always requires independent review
+  and explicit per-report owner approval.
+- In desktop Setup, clearing provider, model or second-opinion candidate fields
+  removes the saved assignments, and saving a section reliably clears its
+  unsaved-changes indicator. Campaign and status errors show sanitized,
+  actionable details instead of "unknown error".
+- Make the desktop live dispatch gate save `pipeline.dispatch_enabled` and the
+  `state/scout_dispatch.enabled` marker consistently and verify both, surfacing
+  write or verification failures instead of reporting success, rolling back
+  other rule edits from the same failed save. Safe defaults (dispatch off,
+  cron paused, active testing off) are unchanged.
+- Harden Windows file handling for private configuration, state and dispatch
+  marker writes, and for dispatch marker verification.
 - Revamp the README around autonomous bug-bounty research, discovery lanes,
   the multi-role pipeline, sandbox/scope safety and owner-gated submission.
 - Copy packaged `config/prompts/**` overlays into workspaces during CLI and
