@@ -518,6 +518,38 @@ def test_desktop_initialization_starts_without_providers(tmp_path):
     assert not any("Fix 1 configuration failure(s)" in line for line in readiness["blockers"])
 
 
+def test_desktop_readiness_allows_optional_second_opinion_and_keyless_provider(tmp_path, monkeypatch):
+    ui = _workspace_ui()
+    autonomy = _autonomy_view()
+    monkeypatch.delenv("INTERNAL_KEY", raising=False)
+    ws = tmp_path / "keyless"
+    assert ui.initialize_desktop_workspace(ws)["ok"]
+    state = ui.save_provider_settings(
+        ws,
+        {
+            "internal": {
+                "type": "openai_compat",
+                "base_url": "https://internal.example.test/v1",
+                "family": "internal",
+                "api_key_env": "",
+                "local": False,
+            }
+        },
+        {"scout": {"provider": "internal", "model": "local-model"}},
+        {},
+    )
+    assert state["failures"] == 0, state["diagnostics"]
+    assert state["warnings"] == 0, state["diagnostics"]
+    assert state["missing_env"] == []
+    providers = {item["name"]: item for item in state["providers"]}
+    assert providers["internal"]["configured"] is True
+    assert providers["internal"]["referenced"] is True
+    status = ui.workspace_status(ws)
+    assert status["ready"] is True
+    assert autonomy.readiness(status)["blockers"] == []
+    assert ui.default_api_key_env("custom-provider.v2") == "CUSTOM_PROVIDER_V2_API_KEY"
+
+
 def test_desktop_workspace_reaches_readiness_with_two_model_families(tmp_path, monkeypatch):
     ui = _workspace_ui()
     autonomy = _autonomy_view()

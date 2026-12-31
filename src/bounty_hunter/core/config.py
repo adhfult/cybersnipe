@@ -179,20 +179,25 @@ def _provider_references(role: Mapping):
                 yield label, str(entry["provider"])
 
 
-def _routing_has_assignments(roles: Mapping) -> bool:
-    for role in roles.values():
-        if not isinstance(role, Mapping):
-            continue
-        if role.get("provider") or role.get("model") or role.get("family"):
-            return True
-        for key in ("candidates", "fallbacks"):
-            entries = role.get(key)
-            if isinstance(entries, Mapping):
-                if entries:
-                    return True
-            elif isinstance(entries, (list, tuple)) and entries:
+def _role_has_assignments(role: Mapping) -> bool:
+    if role.get("provider") or role.get("model") or role.get("family"):
+        return True
+    for key in ("candidates", "fallbacks"):
+        entries = role.get(key)
+        if isinstance(entries, Mapping):
+            if entries:
                 return True
+        elif isinstance(entries, (list, tuple)) and entries:
+            return True
     return False
+
+
+def _routing_has_assignments(roles: Mapping) -> bool:
+    return any(
+        _role_has_assignments(role)
+        for role in roles.values()
+        if isinstance(role, Mapping)
+    )
 
 
 def _validate_routing(cfg: LoadedConfig, environ: Mapping[str, str]) -> list[ConfigDiagnostic]:
@@ -236,7 +241,7 @@ def _validate_routing(cfg: LoadedConfig, environ: Mapping[str, str]) -> list[Con
             msg = f"provider {name!r} expects env var {key} (currently unset)"
             diagnostics.append(ConfigDiagnostic("warn", "routing", msg))
     opinion = roles.get("second_opinion")
-    if isinstance(opinion, Mapping) and has_assignments:
+    if isinstance(opinion, Mapping) and _role_has_assignments(opinion):
         diagnostics.extend(_validate_families(opinion, providers))
     return diagnostics
 

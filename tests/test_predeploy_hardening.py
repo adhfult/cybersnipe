@@ -237,6 +237,26 @@ class PreDeployHardeningTests(unittest.TestCase):
         self.assertIn("distinct model families", failures[0].message)
         self.assertIn("needs >= 2", failures[0].message)
 
+    def test_second_opinion_role_is_optional_when_other_roles_are_assigned(self) -> None:
+        ws = Path(tempfile.gettempdir()) / "synthetic-workspace"
+        combined = LoadedConfig(
+            ws,
+            ws,
+            routing={
+                "providers": {
+                    "local": {"family": "llama_cpp", "local": True},
+                },
+                "roles": {
+                    "scout": {"provider": "local", "model": "default"},
+                    "second_opinion": {"min_distinct_families": 2},
+                },
+            },
+        )
+        failures = [d for d in validate_loaded(combined) if d.level == "fail"]
+        warnings = [d for d in validate_loaded(combined) if d.level == "warn"]
+        self.assertEqual(failures, [], failures)
+        self.assertEqual(warnings, [], warnings)
+
     def test_validate_configs_rejects_broken_escalate_and_loosened_freshness(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)

@@ -85,9 +85,12 @@ not make model calls, contact targets or grant approval to submit anything.
 
 New desktop and CLI workspaces start with no providers, models or assigned
 credentials, and `.env.example` lists only variables referenced by active
-integrations. Provider and role examples are commented and optional; the app
-never requires any provider account to open the desktop, complete setup or
-compare offline cases. **Add provider** opens on **Custom** with empty fields.
+integrations. Provider and role examples are commented and optional, including
+`second_opinion`; the app never requires any provider account, API key,
+`api_key_env` value or role assignment to open the desktop, complete setup or
+compare offline cases. If you enter an API key without an env var name, Setup
+derives one from the provider name. **Add provider** opens on **Custom** with
+empty fields.
 OpenCode and RouterPlus have existing presets. OpenKodo and Nexus Pro are
 marked **name only** and leave connection settings blank. Changing presets
 clears any unsaved key in that dialog.
@@ -226,7 +229,7 @@ does not create `state/`.
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. API keys and `api_key_env` are optional for keyless or local providers; role assignments, including `second_opinion`, are optional (if assigned, `second_opinion` needs two distinct non-reviewer families). Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |

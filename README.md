@@ -247,9 +247,11 @@ Credentials are environment variables named by `api_key_env` (for example
 and role examples, including optional local `llama.cpp`
 (`local_llama_server`), are commented in `config/routing.example.yaml`; they
 are used only after you configure them. Unused or optional providers do not
-block readiness. When roles are assigned, `second_opinion` requires at least
-two distinct non-reviewer model families. Use `prompt show` to preview composed
-per-role, per-model and per-job prompts.
+block readiness, and API keys/`api_key_env` are optional for keyless or local
+providers. Role assignments are optional, including `second_opinion`; if you
+assign `second_opinion`, it requires at least two distinct non-reviewer model
+families. Use `prompt show` to preview composed per-role, per-model and per-job
+prompts.
 
 See the [setup guide](docs/SETUP.md) and
 [desktop and standalone guide](docs/STANDALONE.md) for the full workspace

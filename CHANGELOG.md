@@ -18,6 +18,12 @@
 - Add a desktop tour, offline example, [contributor guide](CONTRIBUTING.md)
   and [private disclosure instructions](SECURITY.md).
 
+- Make the `second_opinion` role assignment and provider API-key/`api_key_env`
+  inputs entirely optional. Unassigned `second_opinion` no longer fails config
+  validation when other roles are assigned (explicitly assigned
+  `second_opinion` still requires two distinct non-reviewer families), and
+  Setup derives an env var name when a key is entered without one. Blank
+  `api_key_env` providers are treated as keyless and do not block readiness.
 - Start example routing with no active providers or role assignments so clean
   CLI and desktop workspaces require no provider credentials and emit no
   provider-key warnings. Provider and role examples, including optional local

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 tk = filedialog = font = messagebox = simpledialog = ttk = None
@@ -99,7 +100,7 @@ _FALLBACK_PROVIDER_PRESETS = (
         "id": "openai_compat", "label": "OpenAI-compatible (custom endpoint)", "name": "custom_openai",
         "type": "openai_compat", "base_url": "", "family": "custom",
         "api_key_env": "OPENAI_COMPAT_API_KEY", "local": False,
-        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL, name and key env var.",
+        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL and name. API key and env var are optional.",
     },
 )
 
@@ -161,6 +162,24 @@ def _known_api_key_envs(workspace_ui=None, providers=()):
         if isinstance(provider, dict):
             add(provider.get("api_key_env"))
     return names
+
+
+def _default_api_key_env(workspace_ui=None, provider_name=""):
+    getter = getattr(workspace_ui, "default_api_key_env", None)
+    if callable(getter):
+        try:
+            value = str(getter(provider_name) or "").strip()
+        except Exception:
+            value = ""
+        if value:
+            return value
+    name = str(provider_name or "").strip()
+    base = re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_").upper()
+    if not base or not base[0].isalpha():
+        base = "PROVIDER_" + base
+    suffix = "_API_KEY"
+    candidate = base if base.endswith(suffix) else base[: 64 - len(suffix)].rstrip("_") + suffix
+    return candidate if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate) else "PROVIDER_API_KEY"
 
 
 def _version():
@@ -1707,7 +1726,8 @@ class Desktop:
             if provider.get("local"):
                 status_text, status_color = "Local · no key needed", self.muted
             elif provider.get("configured"):
-                status_text, status_color = "Configured ✓", self.green
+                status_text, status_color = ("No API key configured" if not provider.get("api_key_env")
+                                             else "Configured ✓"), self.muted if not provider.get("api_key_env") else self.green
             elif sample_routing:
                 status_text, status_color = "Sample · optional", self.muted
             elif "referenced" in provider and not provider.get("referenced"):
@@ -1728,8 +1748,8 @@ class Desktop:
             self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
             self._field_label(grid, "Type").grid(row=0, column=1, sticky="w", padx=(0, 8))
             self._field_label(grid, "Family").grid(row=0, column=2, sticky="w", padx=(0, 8))
-            self._field_label(grid, "API key env var").grid(row=0, column=3, sticky="w", padx=(0, 8))
-            self._field_label(grid, "API key (saved to private .env)").grid(row=0, column=4, sticky="w")
+            self._field_label(grid, "API key env var (optional)").grid(row=0, column=3, sticky="w", padx=(0, 8))
+            self._field_label(grid, "API key (optional, saved to private .env)").grid(row=0, column=4, sticky="w")
             base_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 6))
             type_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(2, 6))
             family_entry.grid(row=1, column=2, sticky="ew", padx=(0, 8), pady=(2, 6))
@@ -1754,7 +1774,7 @@ class Desktop:
         if empty_roles:
             roles = {}
         elif roles:
-            self.label(card, "Role assignments are saved here. Second opinion requires at least two distinct non-reviewer model families.",
+            self.label(card, "Role assignments are saved here. Second opinion is optional; if configured, it requires at least two distinct non-reviewer model families.",
                        13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
         self._model_labels = {}
@@ -1805,7 +1825,7 @@ class Desktop:
                 )
                 self._field_label(
                     grid,
-                    "Second-opinion candidates (provider/model, comma-separated; two distinct families required)",
+                    "Second-opinion candidates (optional; provider/model, comma-separated; if set, two distinct families required)",
                 ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
                 candidate_entry = self._entry(grid, candidate_text, width=64)
                 candidate_entry.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
@@ -2020,10 +2040,7 @@ class Desktop:
                                      parent=self.root)
                 return
             if key_value and not env_name:
-                messagebox.showerror("API key env var required",
-                                     f"Enter the environment variable name for the {name} API key.",
-                                     parent=self.root)
-                return
+                env_name = _default_api_key_env(workspace_ui, name)
             providers_patch[name] = {
                 "base_url": base_url,
                 "type": provider_type,
@@ -2189,7 +2206,7 @@ class Desktop:
         family_entry.pack(fill="x")
         fields["family"] = family_entry
 
-        self._field_label(dialog, "API key env var").pack(anchor="w", pady=(6, 1))
+        self._field_label(dialog, "API key env var (optional)").pack(anchor="w", pady=(6, 1))
         env_var = tk.StringVar(value="")
         env_combo = ttk.Combobox(dialog, textvariable=env_var, values=env_suggestions,
                                  state="normal", width=44, font=(self.family, -12))
@@ -2198,6 +2215,12 @@ class Desktop:
 
         local_var = tk.BooleanVar(value=False)
         self._checkbox(dialog, "Local provider (no API key required)", local_var).pack(anchor="w", pady=(8, 0))
+        self._label_note = self.label(
+            dialog,
+            "If you enter a key without an env var name, Setup derives one from the provider name.",
+            11, self.muted, justify="left", wraplength=520,
+        )
+        self._label_note.pack(anchor="w", pady=(2, 0))
         self._field_label(dialog, "API key (optional, stored in private .env)").pack(anchor="w", pady=(6, 1))
         key_entry = self._entry(dialog, "", width=46, show="*")
         key_entry.pack(fill="x")
@@ -2244,10 +2267,7 @@ class Desktop:
             secrets = {}
             key_value = key_entry.get()
             if key_value and not patch["api_key_env"]:
-                messagebox.showerror("API key env var required",
-                                     f"Enter the environment variable name for the {name} API key.",
-                                     parent=dialog)
-                return
+                patch["api_key_env"] = _default_api_key_env(workspace_ui, name)
             if key_value:
                 secrets[patch["api_key_env"]] = key_value
             try:
