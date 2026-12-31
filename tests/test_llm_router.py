@@ -743,6 +743,43 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
         self.assertEqual(mapping_router.cost_tracker.pricing_per_million["list-model"], (0.25, 0.75))
         self.assertNotIn("malformed", mapping_router.cost_tracker.pricing_per_million)
 
+    def test_request_json_sets_default_user_agent_without_httpx(self) -> None:
+        import sys
+
+        from bounty_hunter import __version__
+        from bounty_hunter.llm.providers.base import request_json
+
+        def handler(req: _RecordedRequest) -> tuple[int, dict[str, str], Any]:
+            return 200, {}, {"ok": True}
+
+        srv = _LoopbackServer(handler)
+        self.addCleanup(srv.close)
+
+        with mock.patch.dict(sys.modules, {"httpx": None}):
+            status, _, data, _ = asyncio.run(
+                request_json("GET", f"{srv.base_url}/models", raise_for_status=False)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(data, {"ok": True})
+            self.assertEqual(srv.requests[-1].headers.get("user-agent"), f"CyberSnipe/{__version__}")
+
+            status, _, _, _ = asyncio.run(
+                request_json(
+                    "GET",
+                    f"{srv.base_url}/models",
+                    headers={"User-Agent": "CustomClient/1.0"},
+                    raise_for_status=False,
+                )
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(srv.requests[-1].headers.get("user-agent"), "CustomClient/1.0")
+
+        status, _, _, _ = asyncio.run(
+            request_json("GET", f"{srv.base_url}/models", raise_for_status=False)
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(srv.requests[-1].headers.get("user-agent"), f"CyberSnipe/{__version__}")
+
     def test_failover_on_429_500_and_circuit_breaker_transitions(self) -> None:
         primary_calls = 0
         fallback_calls = 0
