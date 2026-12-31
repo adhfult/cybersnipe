@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -1011,6 +1012,107 @@ def _run_campaign(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _sanitize_status_text(value: Any, *, limit: int = 200) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("\x00", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\b\s*[:=]\s*\S+",
+        r"\1=<redacted>",
+        text,
+    )
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer <redacted>", text)
+    if len(text) > limit:
+        return text[: max(0, limit - 3)].rstrip() + "..."
+    return text
+
+
+def _format_campaign_status(status: Mapping[str, Any]) -> str:
+    payload: Mapping[str, Any] = status if isinstance(status, Mapping) else {}
+    raw_runtime = payload.get("campaign")
+    runtime: Mapping[str, Any] = raw_runtime if isinstance(raw_runtime, Mapping) else {}
+    raw_findings = payload.get("findings")
+    findings_count = len(raw_findings) if isinstance(raw_findings, (list, tuple)) else 0
+
+    lines = [
+        f"Workspace: {payload.get('workspace')} | Ready: {payload.get('ready')} | "
+        f"Dispatch: {payload.get('dispatch_gate')} | Running: {runtime.get('running', False)} | "
+        f"Tasks: {payload.get('tasks_total', 0)} | Findings: {findings_count}"
+    ]
+
+    def _field(key: str) -> Any:
+        value = runtime.get(key)
+        return payload.get(key) if value is None else value
+
+    progress: list[str] = []
+    cycle = _field("cycle")
+    if cycle is not None:
+        progress.append(f"Cycle: {_sanitize_status_text(cycle, limit=40)}")
+    active_cycle = runtime.get("active_cycle")
+    if active_cycle is not None:
+        progress.append(f"Active cycle: {_sanitize_status_text(active_cycle, limit=40)}")
+    active_phase = runtime.get("active_phase")
+    if active_phase:
+        progress.append(f"Active phase: {_sanitize_status_text(active_phase, limit=60)}")
+    last_status = _field("last_status")
+    if last_status:
+        progress.append(f"Last status: {_sanitize_status_text(last_status, limit=80)}")
+    last_error = _field("last_error")
+    if last_error:
+        progress.append(f"Last error: {_sanitize_status_text(last_error, limit=200)}")
+    if progress:
+        lines.append("Campaign: " + " | ".join(progress))
+
+    last_cycle = _field("last_cycle")
+    if isinstance(last_cycle, Mapping):
+        count_fields = (
+            ("status", "status"),
+            ("cycle", "cycle"),
+            ("programs_synced", "programs_synced"),
+            ("diffs_detected", "diffs_detected"),
+            ("leads_generated", "leads_generated"),
+            ("leads_qualified", "leads_qualified"),
+            ("leads_enqueued", "leads_enqueued"),
+            ("leads_skipped", "leads_skipped"),
+            ("tasks_queued", "tasks_queued"),
+        )
+        counts: list[str] = []
+        for key, label in count_fields:
+            value = last_cycle.get(key)
+            if value is None or isinstance(value, (Mapping, list, tuple, set)):
+                continue
+            counts.append(f"{label}={_sanitize_status_text(value, limit=40)}")
+        if counts:
+            lines.append("Last cycle: " + " | ".join(counts))
+        errors = last_cycle.get("errors")
+        if isinstance(errors, (list, tuple)) and errors:
+            bounded = [
+                _sanitize_status_text(err, limit=160) or "unknown"
+                for err in list(errors)[:3]
+            ]
+            if len(errors) > 3:
+                bounded.append(f"+{len(errors) - 3} more")
+            lines.append("Last cycle errors: " + "; ".join(bounded))
+        rejected = last_cycle.get("rejected")
+        if isinstance(rejected, (list, tuple)) and rejected:
+            reason_counts: dict[str, int] = {}
+            for entry in rejected:
+                raw_reason: Any = entry
+                if isinstance(entry, Mapping):
+                    raw_reason = entry.get("reason") or entry.get("code")
+                reason = _sanitize_status_text(raw_reason, limit=120) or "unknown"
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            top = sorted(reason_counts.items(), key=lambda item: (-item[1], item[0]))[:3]
+            if top:
+                rendered = "; ".join(f"{reason} (x{count})" for reason, count in top)
+                if len(reason_counts) > len(top):
+                    rendered += f"; +{len(reason_counts) - len(top)} more"
+                lines.append("Rejected: " + rendered)
+    return "\n".join(lines)
+
+
 def _run_campaign_status(args: argparse.Namespace) -> int:
     ws = _default_workspace(getattr(args, "workspace", None))
     # Validate the database binding through the read-only preview path first so
@@ -1023,12 +1125,7 @@ def _run_campaign_status(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(status, indent=2, default=str))
     else:
-        runtime = status.get("campaign") if isinstance(status.get("campaign"), Mapping) else {}
-        print(
-            f"Workspace: {status.get('workspace')} | Ready: {status.get('ready')} | "
-            f"Dispatch: {status.get('dispatch_gate')} | Running: {runtime.get('running', False)} | "
-            f"Tasks: {status.get('tasks_total', 0)} | Findings: {len(status.get('findings') or [])}"
-        )
+        print(_format_campaign_status(status))
     return 0
 
 

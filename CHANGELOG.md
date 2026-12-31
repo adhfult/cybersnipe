@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Make autonomous campaign progress and dead ends visible: while a cycle is
+  running, log and persist the active cycle/phase with a heartbeat, and show the
+  active phase, last-cycle counts, cycle errors, rejected/skipped lead reasons
+  and failed/blocked task details on the desktop **Autonomy** page. Scout
+  no-selection now surfaces the blocked reason instead of ending as a silent
+  `done`; unpinned source leads are rejected before enqueue with an actionable
+  reason; stale completed cases no longer block their target from new leads.
+  Existing fail-closed safeguards and safe defaults (dispatch off, cron paused,
+  active testing off, approval-gated submission) are unchanged.
 - Make Windows desktop campaign start and dispatch saves reliable: load
   `scope_proxy` lazily and fail closed when Python lacks
   `socketserver.ThreadingUnixStreamServer`, so campaign/runtime imports no

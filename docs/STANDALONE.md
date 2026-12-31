@@ -63,7 +63,9 @@ Choose a new filename each time. Nothing is sent automatically.
    requires explicit dispatch opt-in; the GUI confirmation writes
    `pipeline.dispatch_enabled: true` and the consistent
    `state/scout_dispatch.enabled` marker.
-5. Watch the live activity log and task/finding metrics, then review
+5. Watch the live activity log, current cycle/phase and task/finding metrics.
+   The **Autonomy** progress card also shows the last cycle's counts and errors,
+   rejected/skipped lead reasons, and blocked/no-progress notes. Review
    **Findings** and use **Health**, **Cases** and **Maintenance** as needed.
 6. Public report submission is never autonomous. Review each finding and give
    explicit per-report owner approval before submission.
@@ -129,7 +131,11 @@ or authorize external work.
   entered here are stored only in the workspace `.env` (mode `0600`) and never
   in YAML.
 - **Autonomy**: **Start** and **Stop** the autonomous campaign, view the live
-  activity log, and inspect task and finding metrics. Start requires explicit
+  activity log, and inspect task and finding metrics. While a cycle is running,
+  the progress card shows its active cycle and phase; otherwise it shows the
+  last cycle's counts and errors. Rejected/skipped lead reasons, failed or
+  blocked task details, and blocked/no-progress notes explain why a running
+  campaign has not produced new cases or findings. Start requires explicit
   confirmation; Stop ends the active loop and never submits reports. Campaign
   and status failures show sanitized, actionable error details instead of a
   generic error.
@@ -262,7 +268,22 @@ The GUI **Autonomy** page and the CLI share the same campaign engine:
 and enabled discovery lanes (Day-0 scope diff, verified source-asset recon,
 cached AST sweep, fix-bypass, and optional advisory/JS lanes), qualifies and
 ranks leads in the `LeadQueue`, enqueues cases/tasks and drains the
-orchestrator. `campaign-status` reports campaign state and metrics.
+orchestrator. `campaign-status` reports campaign state and metrics, including
+the active cycle/phase and heartbeat while running, plus `last_cycle`,
+`last_status`, `last_error` and recent task errors. While a cycle is running the
+campaign log and state record its current phase and refresh the heartbeat as the
+cycle advances, so a long sync, discovery, drain or finalize step is not silent.
+
+To see why a campaign is running but producing no cases or findings, check the
+desktop **Autonomy** progress card for the active phase, the previous/last
+cycle counts and errors, rejected/skipped lead reasons, and the blocked or
+no-progress notes (for example, no new leads or no qualifying leads). Failed
+and blocked tasks show their recorded error reason in the activity/recent-task
+area, and `campaign-status --json` plus `state/campaign.log` expose the same
+last-cycle, heartbeat and task details from the CLI. A Scout case that selects
+no program now reports its blocked reason instead of finishing as a silent
+`done`, and stale completed cases no longer keep blocking their target from new
+leads.
 
 The campaign is fail-closed and requires explicit dispatch opt-in. `--enable`
 (or GUI Start confirmation) writes `pipeline.dispatch_enabled: true` and the
@@ -280,7 +301,10 @@ Discovery lanes and caps live in the optional `discovery:` section of
 `scope_recon`, `ast_sweep`, `fix_bypass`, `js_mining`; JS mining is off by
 default) and optional `pinned_refs`. Source assets need exact pinned refs
 (tag/commit), configured as a map from source asset URL to tag/commit; unpinned
-source assets fail closed and are not processed.
+source assets fail closed and are not processed. Unpinned source leads are
+rejected during qualification before enqueue with an actionable reason naming
+the missing pinned refs, so the rejection is visible in the cycle report and
+**Autonomy** page instead of failing silently later.
 
 ### Autonomy and safety controls
 
@@ -350,11 +374,12 @@ temporary files.
   `prompt show` and `notify flush`.
 - Autonomous campaign engine: scope sync, discovery lanes with per-cycle caps
   and pinned source refs, `LeadQueue` qualification/ranking, case/task enqueue
-  and orchestrator drain, with explicit dispatch opt-in and safe defaults.
+  and orchestrator drain, with live cycle/phase heartbeat progress, visible
+  rejected/blocked reasons, explicit dispatch opt-in and safe defaults.
 - Desktop GUI product workflow: workspace onboarding, **Setup** for
-  providers/keys/roles/rules, **Autonomy** Start/Stop with live activity log
-  and task/finding metrics, and **Findings**, **Health**, **Cases** and
-  **Maintenance** pages.
+  providers/keys/roles/rules, **Autonomy** Start/Stop with live activity log,
+  campaign progress and last-cycle/rejected/blocked details, task/finding
+  metrics, and **Findings**, **Health**, **Cases** and **Maintenance** pages.
 - Discovery modules: `ast_sweep`, `js_miner`, `exposure_scanner`,
   `advisory_miner`, `scope_diff_sniper` and `lead_queue`.
 - Intel adapters: `crtsh`, `github_gitlab`, `nvd_epss`, `osv`, `wayback` and
@@ -393,7 +418,8 @@ the sample workflow remain available by default.
   requires two distinct non-reviewer model families and fails closed on errors,
   dissent or insufficient consensus.
 - Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
-  unpinned source assets fail closed.
+  unpinned source assets fail closed, and unpinned source leads are rejected
+  before enqueue with an actionable reason.
 - Browser automation on Linux x64 and macOS Intel/Apple Silicon desktop builds
   has Lightpanda 1.0.11 bundled in the extracted runtime at `bin/lightpanda`.
   Windows x64 and ARM64 desktop builds bundle Chromium Headless Shell

@@ -634,7 +634,8 @@ class PreDeployHardeningTests(unittest.TestCase):
                 asyncio.run(orch.run_until_empty())
                 finished = store.get_task(task.task_id)
                 self.assertIsNotNone(finished)
-                self.assertEqual(finished.status, TaskStatus.DONE)
+                self.assertEqual(finished.status, TaskStatus.BLOCKED)
+                self.assertIn("scout no selection", finished.last_error or "")
                 self.assertTrue((case_dir / "handoff.json").is_file())
             finally:
                 store.close()

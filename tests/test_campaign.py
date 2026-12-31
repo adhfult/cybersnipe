@@ -478,12 +478,16 @@ def test_offline_cycle_syncs_enqueues_dedupes_and_updates_status(tmp_path: Path,
     )
     assert second["ok"] is True, second["errors"]
     assert second["cycle"] == 2
-    assert second["leads_enqueued"] == 0
-    assert second["tasks_queued"] == 0
-    assert second["leads_skipped"] >= 1
+    # Completed Scout-only cases without findings are stale and no longer block
+    # new recon leads on the same target.
+    assert second["leads_enqueued"] >= 1
+    assert second["tasks_queued"] == second["leads_enqueued"]
+    assert second["leads_skipped"] == 0
     store = Store(ws / "state" / "pipeline.db")
     try:
-        assert len(store.list_tasks()) == first["leads_enqueued"]
+        assert len(store.list_tasks()) == (
+            first["leads_enqueued"] + second["leads_enqueued"]
+        )
     finally:
         store.close()
 
@@ -492,21 +496,26 @@ def test_offline_cycle_syncs_enqueues_dedupes_and_updates_status(tmp_path: Path,
     assert state["running"] is False
     assert state["last_cycle"]["cycle"] == 2
     log_text = (ws / "state" / "campaign.log").read_text(encoding="utf-8")
-    assert "cycle=1" in log_text
-    assert "cycle=2" in log_text
-    assert len(log_text.splitlines()) == 2
+    log_lines = log_text.splitlines()
+    assert any("cycle=1 started" in line for line in log_lines)
+    assert any("cycle=2 started" in line for line in log_lines)
+    assert any("cycle=1" in line and "status=completed" in line for line in log_lines)
+    assert any("cycle=2" in line and "status=completed" in line for line in log_lines)
+    assert any("cycle=1" in line and "phase=discovery" in line for line in log_lines)
+    assert any("cycle=2" in line and "phase=discovery" in line for line in log_lines)
 
     status = campaign.campaign_status(ws)
     assert status["initialized"] is True
-    assert status["tasks_total"] == first["leads_enqueued"]
-    assert status["tasks_by_status"].get("done") == first["leads_enqueued"]
-    assert status["cases_total"] == first["leads_enqueued"]
+    total_enqueued = first["leads_enqueued"] + second["leads_enqueued"]
+    assert status["tasks_total"] == total_enqueued
+    assert status["tasks_by_status"].get("done") == total_enqueued
+    assert status["cases_total"] == total_enqueued
     assert status["programs_total"] >= 2
     assert status["programs_cash_paying"] >= 2
     assert status["recent_tasks"]
     assert status["campaign"]["cycle"] == 2
     assert status["campaign"]["running"] is False
-    assert len(status["log_tail"]) == 2
+    assert len(status["log_tail"]) == len(log_lines)
     assert status["dispatch_gate"] == "Enabled"
 
 

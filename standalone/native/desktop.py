@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 tk = filedialog = font = messagebox = simpledialog = ttk = None
 
@@ -279,6 +280,22 @@ def _error_text(error, fallback="unexpected error", limit=300):
     return text
 
 
+def _display_text(value, limit=240):
+    """Sanitize status-provided text for display, falling back to safe truncation."""
+    text = ""
+    try:
+        text = _sanitize_error_text(value, limit=limit)
+    except Exception:
+        text = ""
+    if not text:
+        try:
+            import autonomy_view
+            text = autonomy_view.safe_field(value, limit)
+        except Exception:
+            text = str(value or "").replace("\r", " ").replace("\n", " ").strip()[:limit]
+    return text
+
+
 def _result_failure(result, default="reported an error"):
     if not isinstance(result, dict):
         return default
@@ -461,6 +478,10 @@ class Desktop:
         self._note_text = ""
         self._onboarding_error = ""
         self._last_status_sig = None
+        self._last_snapshot_duration = 0.0
+        self._next_refresh_delay = 1500
+        self._autonomy_widgets = None
+        self._autonomy_structure_key = None
         self._setup_provider_widgets = {}
         self._setup_role_widgets = {}
         self._setup_rule_widgets = {}
@@ -819,7 +840,8 @@ class Desktop:
         try:
             import workspace_ui
             status = workspace_ui.workspace_status(workspace)
-            if isinstance(status, dict) and status.get("providers") and not status.get("ready"):
+            if (isinstance(status, dict) and status.get("providers") and not status.get("ready")
+                    and "sample_routing" not in status):
                 status = dict(status, sample_routing=workspace_ui.uses_example_routing(workspace))
         except Exception as error:
             status = {"workspace": str(workspace), "ready": False,
@@ -864,27 +886,40 @@ class Desktop:
         import threading
         revision, workspace, page = self._revision, self.workspace, self.page_name
         results = queue.SimpleQueue()
+        started_at = time.monotonic()
+        self._snapshot_started_at = started_at
+        polls = 0
 
         def read():
             results.put(Desktop._read_status(workspace))
 
         def collect():
+            nonlocal polls
             self._poll_id = None
             if self.destroyed:
                 return
             if results.empty() or self.scroll.job is not None:
-                self._poll_id = self.root.after(32, collect)
+                polls += 1
+                delay = min(500, 32 * (2 ** min(polls - 1, 4)))
+                if self.scroll.job is not None:
+                    delay = max(delay, 96)
+                self._poll_id = self.root.after(delay, collect)
                 return
             if revision != self._revision or workspace != self.workspace or page != self.page_name:
+                self._last_snapshot_duration = time.monotonic() - started_at
                 if self._snapshot_requested and self.page_name in ("autonomy", "findings", "health"):
                     self._request_snapshot()
                 return
             if self._modal_open():
-                self._poll_id = self.root.after(100, collect)
+                self._poll_id = self.root.after(250, collect)
                 return
-            self.status = results.get_nowait()
+            result = results.get_nowait()
+            self._last_snapshot_duration = time.monotonic() - started_at
+            self._snapshot_requested = False
+            self.status = result
             if self._status_signature() != self._last_status_sig:
-                self.draw()
+                if not self._update_autonomy_in_place():
+                    self.draw()
 
         threading.Thread(target=read, name="desktop-status", daemon=True).start()
         self._poll_id = self.root.after(32, collect)
@@ -894,6 +929,15 @@ class Desktop:
         campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
         config = status.get("config") if isinstance(status.get("config"), dict) else {}
         controls = status.get("controls") if isinstance(status.get("controls"), dict) else {}
+        tasks_by_status = status.get("tasks_by_status")
+        if tasks_by_status is None:
+            tasks_by_status = campaign.get("tasks_by_status")
+        recent_tasks = status.get("recent_tasks")
+        if recent_tasks is None:
+            recent_tasks = campaign.get("recent_tasks")
+        last_cycle = campaign.get("last_cycle")
+        if not isinstance(last_cycle, dict):
+            last_cycle = status.get("last_cycle")
         stable = {
             "workspace": status.get("workspace"),
             "initialized": status.get("initialized"),
@@ -915,7 +959,7 @@ class Desktop:
             ],
             "roles": status.get("roles"),
             "missing_env": status.get("missing_env"),
-            "tasks_by_status": status.get("tasks_by_status"),
+            "tasks_by_status": tasks_by_status,
             "tasks_total": status.get("tasks_total"),
             "cases_total": status.get("cases_total"),
             "leads_total": status.get("leads_total"),
@@ -924,20 +968,35 @@ class Desktop:
             "daily_spend_usd": status.get("daily_spend_usd"),
             "database_state": (status.get("database") or {}).get("state")
             if isinstance(status.get("database"), dict) else status.get("database"),
-            "recent_tasks": status.get("recent_tasks"),
+            "recent_tasks": recent_tasks,
             "findings": status.get("findings"),
+            "last_cycle": status.get("last_cycle") if isinstance(status.get("last_cycle"), dict) else None,
             "campaign": {
                 "running": campaign.get("running"),
                 "cycle": campaign.get("cycle"),
+                "active_cycle": campaign.get("active_cycle"),
+                "active_phase": campaign.get("active_phase"),
+                "active_started_at": campaign.get("active_started_at"),
+                "updated_at": campaign.get("updated_at"),
+                "last_status": campaign.get("last_status"),
+                "last_error": campaign.get("last_error"),
                 "stop_requested": campaign.get("stop_requested"),
+                "last_cycle": campaign.get("last_cycle") if isinstance(campaign.get("last_cycle"), dict) else None,
             },
             "log_tail": status.get("log_tail"),
         }
         if self.page_name == "health":
-            # Changes to activity logs and task lists do not change the Health page.
+            # Changes to activity logs, phases and task lists do not change the Health page.
             stable["campaign"] = {"running": campaign.get("running")}
             for field in ("log_tail", "recent_tasks", "tasks_by_status", "findings", "roles",
-                          "tasks_total", "cases_total", "leads_total", "programs_total", "programs_cash_paying"):
+                          "tasks_total", "cases_total", "leads_total", "programs_total",
+                          "programs_cash_paying", "last_cycle"):
+                stable.pop(field, None)
+        elif self.page_name == "findings":
+            # Findings only shows the findings list; campaign activity updates stay in place.
+            stable["campaign"] = {"running": campaign.get("running")}
+            for field in ("log_tail", "recent_tasks", "tasks_by_status", "tasks_total",
+                          "last_cycle", "dispatch_marker"):
                 stable.pop(field, None)
         try:
             return json.dumps(stable, sort_keys=True, default=str)
@@ -978,7 +1037,8 @@ class Desktop:
         if self.mode != "live" or self.destroyed or self._auto_refresh_id is not None:
             return
         try:
-            self._auto_refresh_id = self.root.after(1500, self._auto_refresh)
+            delay = max(250, int(getattr(self, "_next_refresh_delay", 1500) or 1500))
+            self._auto_refresh_id = self.root.after(delay, self._auto_refresh)
         except Exception:
             self._auto_refresh_id = None
 
@@ -992,6 +1052,7 @@ class Desktop:
         self._auto_refresh_id = None
         if self.destroyed or self.mode != "live":
             return
+        delay = 1500
         try:
             if not self.root.winfo_exists():
                 return
@@ -999,18 +1060,29 @@ class Desktop:
             return
         try:
             self._sync_threads()
-            if (self.page_name in ("setup", "cases") or self._modal_open()
+            page = getattr(self, "page_name", "")
+            if (page in ("setup", "cases") or self._modal_open()
                     or not self.root.winfo_viewable()):
+                delay = 2500 if page in ("setup", "cases") else 3000
                 return
             if self._drawn_page == "welcome":
                 if self._initialized():
                     self.draw()
                     self._queue_snapshot()
                 return
-            self._request_snapshot()
+            if self._poll_id is not None:
+                # An in-flight snapshot is slow; coalesce and back off instead of stacking.
+                started = getattr(self, "_snapshot_started_at", None)
+                elapsed = max(0.0, time.monotonic() - started) if isinstance(started, (int, float)) else 0.0
+                delay = min(6000, max(1500, int(elapsed * 1000)))
+            else:
+                latency = getattr(self, "_last_snapshot_duration", 0.0) or 0.0
+                delay = 1500 if latency < 1.0 else min(6000, max(1500, int(latency * 2000)))
+                self._request_snapshot()
         except tk.TclError:
             return
         finally:
+            self._next_refresh_delay = delay
             self._schedule_refresh()
 
     def _draw_live(self):
@@ -1028,6 +1100,8 @@ class Desktop:
             if child is not self._header:
                 child.destroy()
         self.note = None
+        self._autonomy_widgets = None
+        self._autonomy_structure_key = None
         self._apply_theme()
         self.panel.configure(bg=self.page)
         if page == "welcome":
@@ -1400,6 +1474,9 @@ class Desktop:
         ready = bool(readiness.get("ready"))
         running = self._campaign_running()
         cycling = self._cycle_thread is not None and self._cycle_thread.is_alive()
+        widgets = {"metrics": {}}
+        self._autonomy_widgets = widgets
+        self._autonomy_structure_key = self._autonomy_layout_key(status, readiness, ready)
 
         inner = self._scrollable_page()
         self.surface.landscape(self, inner, "CyberSnipe Campaign Creator",
@@ -1408,6 +1485,41 @@ class Desktop:
         card.pack(fill="x", pady=(0, 14))
         banner = tk.Frame(card, bg=self.card)
         banner.pack(fill="x")
+        widgets["banner"] = banner
+        self._render_autonomy_banner(banner, readiness, ready)
+
+        tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
+        buttons = tk.Frame(card, bg=self.card)
+        buttons.pack(fill="x")
+        widgets["start"] = self.button(buttons, "Start autonomous campaign", self._confirm_start_campaign, True,
+                                       side="left", padx=(0, 8), enabled=ready and not running)
+        widgets["stop"] = self.button(buttons, "Stop campaign", self._stop_campaign, side="left", padx=(0, 8),
+                                      enabled=running)
+        widgets["run"] = self.button(buttons, "Run one cycle" if not cycling else "Running cycle…",
+                                     self._confirm_run_cycle, side="left", padx=(0, 8),
+                                     enabled=ready and not running and not cycling)
+        self.button(buttons, "Open Findings", lambda: self._show_page("findings"), side="left", padx=(0, 8))
+        state = self._campaign_state(status, ready)
+        state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.muted
+        widgets["state"] = self.label(buttons, state, 13, state_color, "bold")
+        widgets["state"].pack(side="right")
+
+        self._autonomy_metrics(inner, status, widgets)
+        self._autonomy_progress(inner, status, ready=ready, widgets=widgets)
+        self._autonomy_activity(inner, status, widgets)
+
+    def _autonomy_layout_key(self, status, readiness, ready):
+        return json.dumps({
+            "ready": bool(ready),
+            "readiness": readiness,
+            "running": self._campaign_running(),
+            "cycling": bool(self._cycle_thread is not None and self._cycle_thread.is_alive()),
+            "leads": status.get("leads_total") if isinstance(status, dict) else None,
+        }, sort_keys=True, default=str)
+
+    def _render_autonomy_banner(self, banner, readiness, ready):
+        for child in banner.winfo_children():
+            child.destroy()
         message = tk.Frame(banner, bg=self.card)
         message.pack(side="left", fill="x", expand=True)
         if ready:
@@ -1424,27 +1536,16 @@ class Desktop:
         for line in readiness.get("notes", []):
             self.label(message, line, 11, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
 
-        tk.Frame(card, height=1, bg=self.edge).pack(fill="x", pady=12)
-        buttons = tk.Frame(card, bg=self.card)
-        buttons.pack(fill="x")
-        self.button(buttons, "Start autonomous campaign", self._confirm_start_campaign, True,
-                    side="left", padx=(0, 8), enabled=ready and not running)
-        self.button(buttons, "Stop campaign", self._stop_campaign, side="left", padx=(0, 8),
-                    enabled=running)
-        self.button(buttons, "Run one cycle" if not cycling else "Running cycle…",
-                    self._confirm_run_cycle, side="left", padx=(0, 8),
-                    enabled=ready and not running and not cycling)
-        self.button(buttons, "Open Findings", lambda: self._show_page("findings"), side="left", padx=(0, 8))
-        state = self._campaign_state(status, ready)
-        state_color = self.green if state == "Running" else self.amber if state == "Blocked" else self.muted
-        self.label(buttons, state, 13, state_color, "bold").pack(side="right")
-
-        self._autonomy_metrics(inner, status)
-        self._autonomy_activity(inner, status)
-
-    def _autonomy_metrics(self, parent, status):
+    def _autonomy_metric_items(self, status):
         status = status if isinstance(status, dict) else {}
         campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+        import autonomy_view
+        running = self._campaign_running()
+        active_cycle = autonomy_view.active_cycle(status)
+        if running and active_cycle is not None:
+            cycle_value = str(active_cycle)
+        else:
+            cycle_value = str(campaign.get("cycle", 0) or 0)
         findings = status.get("findings") if isinstance(status.get("findings"), list) else []
         programs_total = status.get("programs_total", 0)
         cash_paying = status.get("programs_cash_paying", 0)
@@ -1458,17 +1559,210 @@ class Desktop:
             spend = float(status.get("daily_spend_usd", 0) or 0)
         except (TypeError, ValueError):
             spend = 0.0
-        self.surface.stats(self, parent, [
-            ("Cycle", str(campaign.get("cycle", 0) or 0), self.fg),
+        return [
+            ("Cycle", cycle_value, self.fg),
             ("Programs tracked", str(programs_total), self.fg),
             ("Cash-paying", str(cash_paying), self.fg),
             ("Cases / leads" if leads is not None else "Cases", cases_value, self.fg),
             ("Findings", str(len(findings)), self.fg),
             ("Daily spend (USD)", f"${spend:.2f}", self.fg),
-        ])
+        ]
 
-    def _autonomy_activity(self, parent, status):
+    def _autonomy_metrics(self, parent, status, widgets=None):
+        refs = {}
+        self.surface.stats(self, parent, self._autonomy_metric_items(status), refs=refs)
+        if isinstance(widgets, dict):
+            widgets["metrics"] = refs
+
+    def _update_autonomy_metrics(self, refs, status):
+        if not isinstance(refs, dict):
+            return False
+        items = self._autonomy_metric_items(status)
+        if set(refs) != {name for name, _, _ in items}:
+            return False
+        for name, value, color in items:
+            widget = refs.get(name)
+            if widget is None:
+                return False
+            try:
+                if str(widget.cget("text")) != value:
+                    widget.configure(text=value)
+                if str(widget.cget("fg")) != color:
+                    widget.configure(fg=color)
+            except tk.TclError:
+                return False
+        return True
+
+    def _autonomy_progress_content(self, status, ready=False):
         import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+        running = self._campaign_running()
+        active_cycle = autonomy_view.active_cycle(status)
+        phase = autonomy_view.active_phase(status)
+        last = autonomy_view.last_cycle(status)
+        if running:
+            cycle_value = active_cycle if active_cycle is not None else campaign.get("cycle", 0)
+            phase_text = phase or "Starting cycle"
+            headline = f"Cycle {cycle_value}  ·  {phase_text}"
+            started = campaign.get("active_started_at") or campaign.get("updated_at") or status.get("updated_at")
+            since = ("Active since " + _display_text(started, 40)) if started else ""
+            empty = ""
+        else:
+            last_cycle_number = campaign.get("cycle", 0) or 0
+            headline = f"Idle  ·  last completed cycle {last_cycle_number}"
+            since = ""
+            empty = "" if last else "No completed cycle yet. Start a campaign or run one cycle to see results."
+        summary = autonomy_view.last_cycle_summary(status)
+        if summary:
+            prefix = "Previous cycle: " if running else "Last cycle: "
+            summary_text = prefix + _display_text(summary, 360)
+            counts = autonomy_view.last_cycle_counts(status)
+            detail = (
+                f"Programs synced {counts['programs_synced']}   ·   Diffs {counts['diffs_detected']}   ·   "
+                f"Leads {counts['leads_generated']} generated / {counts['leads_qualified']} qualified / "
+                f"{counts['leads_enqueued']} enqueued / {counts['leads_skipped']} skipped   ·   "
+                f"Errors {counts['errors']}"
+            )
+            detail_text = _display_text(detail, 360)
+        else:
+            summary_text = detail_text = ""
+        phase_missing = ("Active phase has not been reported by the campaign yet."
+                         if running and not phase else "")
+        reasons = tuple(
+            "• " + _display_text(reason, 220) for reason in autonomy_view.rejected_reasons(status)[:4]
+        )
+        errors = tuple(
+            "• " + _display_text(error, 240) for error in autonomy_view.cycle_errors(status)[:4]
+        )
+        notes = tuple(
+            "• " + _display_text(note, 260)
+            for note in autonomy_view.no_progress_reasons(status, ready=ready)[:5]
+        )
+        return {
+            "running": bool(running),
+            "headline": headline,
+            "since": since,
+            "summary": summary_text,
+            "detail": detail_text,
+            "empty": empty,
+            "phase_missing": phase_missing,
+            "reasons": reasons,
+            "errors": errors,
+            "notes": notes,
+        }
+
+    def _render_autonomy_progress(self, body, content):
+        for child in body.winfo_children():
+            child.destroy()
+        running_label_color = self.green if content.get("running") else self.muted
+        text = content["headline"]
+        if content["empty"]:
+            self.label(body, text, 14, running_label_color, "bold").pack(anchor="w")
+            self.label(body, content["empty"], 12, self.muted).pack(anchor="w", pady=(4, 0))
+        else:
+            self.label(body, text, 14, running_label_color, "bold").pack(anchor="w")
+        if content["since"]:
+            self.label(body, content["since"], 11, self.muted).pack(anchor="w", pady=(2, 0))
+        if content["summary"]:
+            self.label(body, content["summary"], 12, self.fg,
+                       justify="left", wraplength=820).pack(anchor="w", pady=(4, 0))
+            self.label(body, content["detail"], 12, self.muted,
+                       justify="left", wraplength=820).pack(anchor="w", pady=(2, 0))
+        if content["phase_missing"]:
+            self.label(body, content["phase_missing"], 12, self.muted).pack(anchor="w", pady=(2, 0))
+        if content["reasons"]:
+            self.label(body, "Rejected / skipped leads", 12, self.amber, "bold").pack(anchor="w", pady=(10, 0))
+            for line in content["reasons"]:
+                self.label(body, line, 12, self.muted,
+                           justify="left", wraplength=820).pack(anchor="w", pady=(1, 0))
+        if content["errors"]:
+            self.label(body, "Cycle errors", 12, self.amber, "bold").pack(anchor="w", pady=(10, 0))
+            for line in content["errors"]:
+                self.label(body, line, 12, self.muted,
+                           justify="left", wraplength=820).pack(anchor="w", pady=(1, 0))
+        if content["notes"]:
+            self.label(body, "Blocked / no progress", 12, self.amber, "bold").pack(anchor="w", pady=(10, 0))
+            for line in content["notes"]:
+                self.label(body, line, 12, self.muted,
+                           justify="left", wraplength=820).pack(anchor="w", pady=(1, 0))
+
+    def _autonomy_progress(self, parent, status, ready=False, widgets=None):
+        card = self._card(parent)
+        card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, card, "Campaign progress", "pulse")
+        body = tk.Frame(card, bg=self.card)
+        body.pack(fill="x")
+        content = self._autonomy_progress_content(status, ready=ready)
+        self._render_autonomy_progress(body, content)
+        if isinstance(widgets, dict):
+            widgets["progress_body"] = body
+            widgets["progress_content"] = content
+
+    def _autonomy_activity_findings(self, status):
+        import autonomy_view
+        findings = status.get("findings") if isinstance(status.get("findings"), list) else []
+        return tuple(autonomy_view.finding_title(finding) for finding in findings[:5])
+
+    def _autonomy_activity_rows(self, status):
+        import autonomy_view
+        campaign = status.get("campaign") if isinstance(status.get("campaign"), dict) else {}
+        tasks = status.get("recent_tasks")
+        if not isinstance(tasks, list):
+            tasks = campaign.get("recent_tasks") if isinstance(campaign.get("recent_tasks"), list) else []
+        rows = []
+        for task in tasks[:6]:
+            item = autonomy_view.task_row(task)
+            line = f"{item['role'][:16]:16}  {item['status'][:10]:10}  {item['case'][:18]:18}"
+            if item["error"]:
+                line += f"\n    {_display_text(item['error'], 120)}"
+            rows.append(line)
+        return tuple(rows)
+
+    def _autonomy_activity_lines(self, status):
+        tail = status.get("log_tail") if isinstance(status.get("log_tail"), list) else []
+        lines = [str(line) for line in tail[-200:]]
+        if not lines:
+            lines = ["No activity yet."]
+        return tuple(lines)
+
+    @staticmethod
+    def _replace_text_widget(widget, text, *, follow_end=True):
+        try:
+            at_end = True
+            top = 0.0
+            if follow_end:
+                try:
+                    first, last = widget.yview()
+                    at_end = float(last) >= 0.999
+                    top = float(first)
+                except Exception:
+                    at_end = True
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
+            widget.configure(state="disabled")
+            if at_end:
+                widget.see("end")
+            elif top:
+                widget.yview_moveto(top)
+        except tk.TclError:
+            pass
+
+    def _render_findings_preview(self, body, titles):
+        for child in body.winfo_children():
+            child.destroy()
+        if not titles:
+            self.label(body, "No findings yet.", 14, self.muted,
+                       justify="left", wraplength=360).pack(anchor="w")
+            return
+        for title in titles:
+            self.label(body, title, 12, self.fg,
+                       justify="left", wraplength=360).pack(anchor="w", pady=(0, 3))
+
+    def _autonomy_activity(self, parent, status, widgets=None):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
         bottom = tk.Frame(parent, bg=self.page)
         bottom.pack(fill="x", pady=(0, 8))
         bottom.columnconfigure(0, weight=3, uniform="activity")
@@ -1488,47 +1782,138 @@ class Desktop:
         log.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         log.pack(fill="both", expand=True)
-        tail = status.get("log_tail") if isinstance(status.get("log_tail"), list) else []
-        lines = [str(line) for line in tail[-200:]]
-        if not lines:
-            lines = ["No activity yet."]
-        log.insert("1.0", "\n".join(lines))
+        log_lines = self._autonomy_activity_lines(status)
+        log.insert("1.0", "\n".join(log_lines))
         log.configure(state="disabled")
         log.see("end")
 
         tasks_card = self._card(side)
         tasks_card.pack(fill="x", pady=(0, 14))
         head = self.surface.heading(self, tasks_card, "Recent tasks", "list")
-        self.label(head, f"{autonomy_view.tasks_total(status)} total", 13, self.muted).pack(side="right")
+        total_label = self.label(head, f"{autonomy_view.tasks_total(status)} total", 13, self.muted)
+        total_label.pack(side="right")
         counts = autonomy_view.task_counts(status)
-        summary = "   ·   ".join(f"{count} {name}" for name, count in counts.items())
-        self.label(tasks_card, summary, 12, self.muted, wraplength=310, justify="left").pack(anchor="w")
-        tasks = status.get("recent_tasks") if isinstance(status.get("recent_tasks"), list) else []
-        if tasks:
-            rows = []
-            for task in tasks[:6]:
-                item = autonomy_view.task_row(task)
-                line = f"{item['role'][:16]:16}  {item['status'][:10]:10}  {item['case'][:18]:18}"
-                if item["error"]:
-                    line += f"  {item['error'][:48]}"
-                rows.append(line)
-            tasks_text = tk.Text(tasks_card, height=7, width=56, bg=self.soft, fg=self.fg,
-                                 borderwidth=0, highlightthickness=0, wrap="none",
-                                 font=(self.mono, -10), padx=6, pady=5)
-            tasks_text.insert("1.0", "\n".join(rows))
-            tasks_text.configure(state="disabled")
+        summary = autonomy_view.task_summary(status)
+        color = self.amber if counts.get("failed") or counts.get("blocked") else self.muted
+        summary_label = self.label(tasks_card, summary, 12, color, wraplength=310, justify="left")
+        summary_label.pack(anchor="w")
+        tasks_text = tk.Text(tasks_card, height=9, width=56, bg=self.soft, fg=self.fg,
+                             borderwidth=0, highlightthickness=0, wrap="word",
+                             font=(self.mono, -10), padx=6, pady=5)
+        rows = self._autonomy_activity_rows(status)
+        tasks_text.insert("1.0", "\n".join(rows))
+        tasks_text.configure(state="disabled")
+        if rows:
             tasks_text.pack(fill="x")
         findings_card = self._card(side)
         findings_card.pack(fill="both", expand=True)
         self.surface.heading(self, findings_card, "Latest findings", "report")
-        findings = status.get("findings") if isinstance(status.get("findings"), list) else []
-        if not findings:
-            self.label(findings_card, "No findings yet.", 14, self.muted,
-                       justify="left", wraplength=360).pack(anchor="w")
-        else:
-            for finding in findings[:5]:
-                self.label(findings_card, autonomy_view.finding_title(finding), 12, self.fg,
-                           justify="left", wraplength=360).pack(anchor="w", pady=(0, 3))
+        findings_body = tk.Frame(findings_card, bg=self.card)
+        findings_body.pack(fill="both", expand=True)
+        findings_titles = self._autonomy_activity_findings(status)
+        self._render_findings_preview(findings_body, findings_titles)
+        if isinstance(widgets, dict):
+            widgets.update({
+                "log": log,
+                "log_content": log_lines,
+                "tasks_total": total_label,
+                "tasks_summary": summary_label,
+                "tasks_text": tasks_text,
+                "tasks_content": rows,
+                "findings_body": findings_body,
+                "findings_content": findings_titles,
+            })
+
+    def _update_autonomy_activity(self, widgets, status):
+        import autonomy_view
+        status = status if isinstance(status, dict) else {}
+        log_lines = self._autonomy_activity_lines(status)
+        if log_lines != widgets.get("log_content"):
+            self._replace_text_widget(widgets["log"], "\n".join(log_lines))
+            widgets["log_content"] = log_lines
+        total_label = widgets.get("tasks_total")
+        if total_label is not None:
+            total_text = f"{autonomy_view.tasks_total(status)} total"
+            if str(total_label.cget("text")) != total_text:
+                total_label.configure(text=total_text)
+        counts = autonomy_view.task_counts(status)
+        summary = autonomy_view.task_summary(status)
+        color = self.amber if counts.get("failed") or counts.get("blocked") else self.muted
+        summary_label = widgets.get("tasks_summary")
+        if summary_label is not None:
+            if str(summary_label.cget("text")) != summary:
+                summary_label.configure(text=summary)
+            if str(summary_label.cget("fg")) != color:
+                summary_label.configure(fg=color)
+        rows = self._autonomy_activity_rows(status)
+        tasks_text = widgets.get("tasks_text")
+        if tasks_text is not None:
+            if rows != widgets.get("tasks_content"):
+                self._replace_text_widget(tasks_text, "\n".join(rows))
+                widgets["tasks_content"] = rows
+            mapped = bool(tasks_text.winfo_manager())
+            if rows and not mapped:
+                tasks_text.pack(fill="x")
+            elif not rows and mapped:
+                tasks_text.pack_forget()
+        titles = self._autonomy_activity_findings(status)
+        findings_body = widgets.get("findings_body")
+        if findings_body is not None and titles != widgets.get("findings_content"):
+            self._render_findings_preview(findings_body, titles)
+            widgets["findings_content"] = titles
+
+    def _update_autonomy_in_place(self):
+        """Refresh only the dynamic Autonomy content, keeping layout and scroll state."""
+        if getattr(self, "mode", None) != "live":
+            return False
+        if getattr(self, "page_name", None) != "autonomy" or getattr(self, "_drawn_page", None) != "autonomy":
+            return False
+        widgets = getattr(self, "_autonomy_widgets", None)
+        status = self.status if isinstance(self.status, dict) else None
+        if not isinstance(widgets, dict) or not widgets or status is None:
+            return False
+        canvas = getattr(getattr(self, "scroll", None), "canvas", None)
+        top_y = None
+        if canvas is not None:
+            try:
+                top_y = canvas.canvasy(0)
+            except Exception:
+                top_y = None
+        try:
+            if not widgets["progress_body"].winfo_exists():
+                return False
+            import autonomy_view
+            readiness = autonomy_view.readiness(status)
+            ready = bool(readiness.get("ready"))
+            if self._autonomy_layout_key(status, readiness, ready) != getattr(self, "_autonomy_structure_key", None):
+                return False
+            if not self._update_autonomy_metrics(widgets.get("metrics"), status):
+                return False
+            content = self._autonomy_progress_content(status, ready=ready)
+            if content != widgets.get("progress_content"):
+                self._render_autonomy_progress(widgets["progress_body"], content)
+                widgets["progress_content"] = content
+            self._update_autonomy_activity(widgets, status)
+            if canvas is not None and top_y:
+                try:
+                    canvas.update_idletasks()
+                    region = str(canvas.cget("scrollregion")).split()
+                    if len(region) == 4:
+                        top, bottom = float(region[1]), float(region[3])
+                        height = bottom - top
+                        if height > 0:
+                            canvas.yview_moveto(max(0.0, min(0.999, (float(top_y) - top) / height)))
+                except Exception:
+                    pass
+        except tk.TclError:
+            return False
+        except Exception:
+            return False
+        try:
+            self._last_status_sig = self._status_signature()
+        except Exception:
+            self._last_status_sig = None
+        return True
 
     # ------------------------------------------------------------------
     # Findings page

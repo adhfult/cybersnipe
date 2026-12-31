@@ -59,7 +59,34 @@ _STATE_DEFAULTS: dict[str, Any] = {
     "last_status": None,
     "last_error": None,
     "stop_requested": False,
+    "active_cycle": None,
+    "active_phase": None,
+    "active_started_at": None,
 }
+
+CYCLE_PHASES: tuple[str, ...] = (
+    "scope_sync",
+    "discovery",
+    "qualify_enqueue",
+    "drain",
+    "finalize",
+)
+
+# Task statuses that mean work is queued or in-flight for a case. A case
+# whose tasks are all terminal and which has no finding packet is stale and
+# must not block future leads on the same target.
+_OPEN_TASK_STATUSES: frozenset[str] = frozenset(
+    {
+        TaskStatus.PENDING.value,
+        TaskStatus.QUEUED.value,
+        TaskStatus.PROVISIONING.value,
+        TaskStatus.READY.value,
+        TaskStatus.RUNNING.value,
+        TaskStatus.VALIDATING.value,
+        TaskStatus.TRIAGE.value,
+        TaskStatus.NEEDS_PIVOT.value,
+    }
+)
 
 
 class CampaignBlocked(RuntimeError):
@@ -467,6 +494,169 @@ def _append_campaign_log(root: Path, message: Any) -> None:
         os.write(fd, (line + "\n").encode("utf-8"))
     finally:
         os.close(fd)
+
+
+def _write_cycle_progress_state(
+    root: Path,
+    *,
+    cycle: int,
+    phase: str,
+    started_at: datetime,
+    updated_at: Optional[str] = None,
+) -> None:
+    current, _ = _read_campaign_state(root)
+    state = dict(current)
+    state.update(
+        {
+            "active_cycle": int(cycle),
+            "active_phase": _sanitize_text(phase, 60),
+            "active_started_at": started_at.isoformat(),
+            "updated_at": updated_at or utc_now().isoformat(),
+        }
+    )
+    _write_json_private(campaign_state_path(root), state, 0o600)
+
+
+def _start_cycle_progress(root: Path, cycle: int, started_at: datetime) -> None:
+    started_iso = started_at.isoformat()
+    try:
+        _write_cycle_progress_state(
+            root,
+            cycle=cycle,
+            phase="scope_sync",
+            started_at=started_at,
+            updated_at=started_iso,
+        )
+    except Exception:
+        pass
+    try:
+        _append_campaign_log(
+            root, f"[{started_iso}] cycle={cycle} started phase=scope_sync"
+        )
+    except Exception:
+        pass
+
+
+def _set_cycle_phase(
+    root: Path,
+    cycle: int,
+    phase: str,
+    started_at: datetime,
+    phases: list[str],
+) -> None:
+    if phase in CYCLE_PHASES and phase not in phases:
+        phases.append(phase)
+    now_iso = utc_now().isoformat()
+    try:
+        _write_cycle_progress_state(
+            root,
+            cycle=cycle,
+            phase=phase,
+            started_at=started_at,
+            updated_at=now_iso,
+        )
+    except Exception:
+        pass
+    try:
+        _append_campaign_log(root, f"[{now_iso}] cycle={cycle} phase={phase}")
+    except Exception:
+        pass
+
+
+def _record_cycle_failure(root: Path, exc: BaseException) -> None:
+    """Clear active progress and persist last_error when a cycle raises."""
+    try:
+        current, _ = _read_campaign_state(root)
+    except Exception:
+        return
+    if current.get("active_cycle") is None and current.get("active_phase") is None:
+        return
+    active_cycle = current.get("active_cycle")
+    last_phase = _sanitize_text(current.get("active_phase") or "", 60)
+    detail = str(exc)
+    message = _sanitize_text(
+        f"cycle failed: {type(exc).__name__}: {detail}" if detail else f"cycle failed: {type(exc).__name__}",
+        300,
+    )
+    failed_at = utc_now().isoformat()
+    state = dict(current)
+    state.update(
+        {
+            "active_cycle": None,
+            "active_phase": None,
+            "active_started_at": None,
+            "last_status": "failed",
+            "last_error": message,
+            "updated_at": failed_at,
+        }
+    )
+    try:
+        _write_json_private(campaign_state_path(root), state, 0o600)
+    except Exception:
+        pass
+    try:
+        _append_campaign_log(
+            root,
+            (
+                f"[{failed_at}] cycle={active_cycle} status=failed "
+                f"phase={last_phase} error={message}"
+            ),
+        )
+    except Exception:
+        pass
+
+
+def _record_cycle_not_started(
+    root: Path,
+    *,
+    status: str,
+    message: str,
+    cycle: Optional[int] = None,
+    timestamp: Optional[str] = None,
+    require_workspace: bool = False,
+) -> None:
+    """Best-effort state/log update when a cycle could not start.
+
+    Never raises or acquires the workspace lock.  Existing running/cycle/
+    last_cycle fields are preserved while stale active progress is cleared.
+    """
+    try:
+        if require_workspace and not _workspace_initialized(root):
+            if _lstat(campaign_state_path(root)) is None:
+                return
+        current, _ = _read_campaign_state(root)
+        now_iso = timestamp or utc_now().isoformat()
+        clean_message = _sanitize_text(message, 300)
+        state = dict(current)
+        state.update(
+            {
+                "active_cycle": None,
+                "active_phase": None,
+                "active_started_at": None,
+                "last_status": _sanitize_text(status, 40) or "failed",
+                "last_error": clean_message,
+                "updated_at": now_iso,
+            }
+        )
+        try:
+            _write_json_private(campaign_state_path(root), state, 0o600)
+        except Exception:
+            pass
+        if cycle is None:
+            raw_cycle = current.get("cycle", 0)
+            try:
+                cycle = max(0, int(raw_cycle or 0))
+            except (TypeError, ValueError, OverflowError):
+                cycle = 0
+        try:
+            _append_campaign_log(
+                root,
+                f"[{now_iso}] cycle={cycle} status={status} error={clean_message}",
+            )
+        except Exception:
+            pass
+    except Exception:
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -1233,12 +1423,33 @@ def campaign_status(ws) -> dict[str, Any]:
         errors.append(state_error)
     stop_marker = _stop_requested(root)
     heartbeat_age = _heartbeat_age(state)
+    raw_active_cycle = state.get("active_cycle")
+    active_cycle = (
+        raw_active_cycle
+        if isinstance(raw_active_cycle, int) and not isinstance(raw_active_cycle, bool)
+        else None
+    )
+    raw_active_phase = state.get("active_phase")
+    active_phase = (
+        raw_active_phase.strip()
+        if isinstance(raw_active_phase, str) and raw_active_phase.strip()
+        else None
+    )
+    raw_active_started = state.get("active_started_at")
+    active_started_at = (
+        raw_active_started
+        if isinstance(raw_active_started, str) and raw_active_started.strip()
+        else None
+    )
     campaign = {
         "running": bool(state.get("running", False)),
         "cycle": int(state.get("cycle", 0) or 0),
         "pid": state.get("pid"),
         "started_at": state.get("started_at"),
         "updated_at": state.get("updated_at"),
+        "active_cycle": active_cycle,
+        "active_phase": active_phase,
+        "active_started_at": active_started_at,
         "last_cycle": state.get("last_cycle"),
         "last_status": state.get("last_status"),
         "last_error": state.get("last_error"),
@@ -1703,23 +1914,103 @@ def _js_mining_leads(
 # Cycle execution
 # ---------------------------------------------------------------------------
 
-def _active_case_targets(store: Store) -> set[str]:
+def _case_has_finding_packet(case_dir: Optional[Path]) -> bool:
+    if case_dir is None:
+        return False
+    try:
+        case_info = _lstat(case_dir)
+    except Exception:
+        return False
+    if (
+        case_info is None
+        or stat.S_ISLNK(case_info.st_mode)
+        or not stat.S_ISDIR(case_info.st_mode)
+    ):
+        return False
+    findings_dir = case_dir / "findings"
+    findings_info = _lstat(findings_dir)
+    if (
+        findings_info is None
+        or stat.S_ISLNK(findings_info.st_mode)
+        or not stat.S_ISDIR(findings_info.st_mode)
+    ):
+        return False
+    try:
+        entries = sorted(findings_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return False
+    for entry in entries:
+        entry_info = _lstat(entry)
+        if (
+            entry_info is None
+            or stat.S_ISLNK(entry_info.st_mode)
+            or not stat.S_ISDIR(entry_info.st_mode)
+        ):
+            continue
+        finding_json = entry / "finding.json"
+        json_info = _lstat(finding_json)
+        if (
+            json_info is not None
+            and not stat.S_ISLNK(json_info.st_mode)
+            and stat.S_ISREG(json_info.st_mode)
+            and json_info.st_size > 0
+        ):
+            return True
+    return False
+
+
+def _active_case_targets(store: Store, root: Optional[Path] = None) -> set[str]:
+    """Return targets with genuinely in-flight cases or durable finding packets.
+
+    Completed Scout-only cases with no open task and no finding packet are
+    treated as stale so they do not block future leads on the same target.
+    """
     targets: set[str] = set()
+    open_statuses = tuple(sorted(_OPEN_TASK_STATUSES))
+    placeholders = ",".join("?" for _ in open_statuses)
     try:
         rows = store.conn.execute(
-            "SELECT metadata_json FROM cases WHERE status = 'active'"
+            "SELECT c.case_id, c.metadata_json, c.workspace_path, "
+            "(SELECT COUNT(*) FROM tasks t WHERE t.case_id = c.case_id "
+            f"AND t.status IN ({placeholders})) AS open_tasks "
+            "FROM cases c WHERE c.status = 'active'",
+            open_statuses,
         ).fetchall()
     except Exception:
         return targets
+    root_path = Path(root).expanduser() if root is not None else None
+    if root_path is None:
+        try:
+            root_path = Path(store.db_path).expanduser().parent.parent
+        except Exception:
+            root_path = None
     for row in rows:
+        case_id = str(row["case_id"])
         try:
             metadata = json.loads(row["metadata_json"] or "{}")
         except Exception:
             continue
-        if isinstance(metadata, dict):
-            target = metadata.get("target_asset")
-            if isinstance(target, str) and target.strip():
-                targets.add(target.strip())
+        if not isinstance(metadata, dict):
+            continue
+        target = metadata.get("target_asset")
+        if not isinstance(target, str) or not target.strip():
+            continue
+        has_open_tasks = int(row["open_tasks"] or 0) > 0
+        if not has_open_tasks:
+            candidate_dirs: list[Path] = []
+            raw_ws = str(row["workspace_path"] or "").strip()
+            if raw_ws:
+                case_dir = Path(raw_ws).expanduser()
+                if not case_dir.is_absolute() and root_path is not None:
+                    case_dir = root_path / case_dir
+                candidate_dirs.append(case_dir)
+            if root_path is not None:
+                default_dir = root_path / "cases" / case_id
+                if default_dir not in candidate_dirs:
+                    candidate_dirs.append(default_dir)
+            if not any(_case_has_finding_packet(path) for path in candidate_dirs):
+                continue
+        targets.add(target.strip())
     return targets
 
 
@@ -1822,6 +2113,48 @@ def run_cycle(
 ) -> dict[str, Any]:
     """Run one fail-closed campaign cycle: sync, discover, qualify, enqueue, drain."""
     root = _workspace_root(ws)
+    try:
+        return _run_cycle_impl(
+            ws,
+            fixtures_dir=fixtures_dir,
+            sync=sync,
+            discover=discover,
+            drain=drain,
+            max_leads=max_leads,
+            router=router,
+            registry=registry,
+            task_runner=task_runner,
+            job_name=job_name,
+            now=now,
+        )
+    except CampaignBlocked as exc:
+        _record_cycle_not_started(
+            root,
+            status="blocked",
+            message=str(exc) or type(exc).__name__,
+            require_workspace=True,
+        )
+        raise
+    except BaseException as exc:
+        _record_cycle_failure(root, exc)
+        raise
+
+
+def _run_cycle_impl(
+    ws,
+    *,
+    fixtures_dir=None,
+    sync: bool = True,
+    discover: bool = True,
+    drain: bool = True,
+    max_leads: Optional[int] = 5,
+    router=None,
+    registry=None,
+    task_runner=None,
+    job_name: str = CAMPAIGN_JOB,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    root = _workspace_root(ws)
     _load_workspace_env_lazy(root)
     try:
         cfg = load_workspace_config(root, allow_example_fallback=False)
@@ -1844,6 +2177,14 @@ def run_cycle(
     with _locked_store(root, "campaign") as store:
         if store is None:
             finished = utc_now()
+            busy_message = "workspace lock busy: another campaign process holds the cycle lock"
+            _record_cycle_not_started(
+                root,
+                status="busy",
+                message=busy_message,
+                cycle=next_cycle,
+                timestamp=finished.isoformat(),
+            )
             return _empty_report(
                 cycle=int(existing_state.get("cycle", 0) or 0),
                 started_at=started,
@@ -1856,6 +2197,8 @@ def run_cycle(
         errors: list[str] = []
         enqueued: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
+        phase_history: list[str] = ["scope_sync"]
+        _start_cycle_progress(root, next_cycle, started)
         discovery_cfg = _discovery_config(cfg)
         lanes_cfg = discovery_cfg.get("lanes") if isinstance(discovery_cfg.get("lanes"), Mapping) else {}
         lanes = {
@@ -1952,6 +2295,7 @@ def run_cycle(
                 if verified > clock:
                     clock = verified
 
+        _set_cycle_phase(root, next_cycle, "discovery", started, phase_history)
         raw_leads: list[Any] = []
         if discover:
             if lanes["day0_scope_diff"] and diff_pairs:
@@ -1989,6 +2333,8 @@ def run_cycle(
                         programs_map, max_repos=max_repos, now=clock, errors=errors
                     )
                 )
+
+        _set_cycle_phase(root, next_cycle, "qualify_enqueue", started, phase_history)
 
         # Propagate operator-pinned source refs into lead metadata so the resulting
         # case carries the exact pins downstream Scout/scope contracts require.
@@ -2109,6 +2455,7 @@ def run_cycle(
         leads_enqueued = len(enqueued)
         tasks_queued = leads_enqueued
 
+        _set_cycle_phase(root, next_cycle, "drain", started, phase_history)
         if drain:
             dispatcher = None
             proxy_module = None
@@ -2172,6 +2519,7 @@ def run_cycle(
                             _sanitize_text(f"proxy reap failed: {type(exc).__name__}")
                         )
 
+        _set_cycle_phase(root, next_cycle, "finalize", started, phase_history)
         tasks_by_status: dict[str, int] = {}
         try:
             all_tasks = store.list_tasks()
@@ -2198,7 +2546,7 @@ def run_cycle(
         )
         finished = utc_now()
         ok = not errors
-        status = "completed"
+        status = "completed" if ok else "failed"
         report: dict[str, Any] = {
             "ok": ok,
             "status": status,
@@ -2233,6 +2581,9 @@ def run_cycle(
                     "last_error": errors[0] if errors else None,
                     "updated_at": finished.isoformat(),
                     "running": bool(current_state.get("running", False)),
+                    "active_cycle": None,
+                    "active_phase": None,
+                    "active_started_at": None,
                 }
             )
             _write_json_private(campaign_state_path(root), new_state, 0o600)
@@ -2241,6 +2592,8 @@ def run_cycle(
             report["errors"] = list(errors)
             report["ok"] = False
             ok = False
+            status = "failed"
+            report["status"] = status
             report["last_cycle"] = dict(report)
             report["last_cycle"].pop("last_cycle", None)
 
@@ -2259,8 +2612,32 @@ def run_cycle(
                     root, f"[{finished.isoformat()}] cycle={next_cycle} error={error}"
                 )
         except Exception:
+            errors.append("campaign log write failed")
             report["ok"] = False
-            report["errors"] = list(errors) + ["campaign log write failed"]
+            errors = list(errors)
+            report["errors"] = errors
+            report["status"] = "failed"
+            report["last_cycle"] = dict(report)
+            report["last_cycle"].pop("last_cycle", None)
+            try:
+                current_state, _ = _read_campaign_state(root)
+                state = dict(current_state)
+                state.update(
+                    {
+                        "cycle": next_cycle,
+                        "last_cycle": report["last_cycle"],
+                        "last_status": "failed",
+                        "last_error": errors[0] if errors else None,
+                        "updated_at": utc_now().isoformat(),
+                        "running": bool(current_state.get("running", False)),
+                        "active_cycle": None,
+                        "active_phase": None,
+                        "active_started_at": None,
+                    }
+                )
+                _write_json_private(campaign_state_path(root), state, 0o600)
+            except Exception:
+                pass
         return report
 
 
@@ -2345,6 +2722,9 @@ def run_campaign(
             state["running"] = False
             state["stop_requested"] = False
             state["updated_at"] = utc_now().isoformat()
+            state["active_cycle"] = None
+            state["active_phase"] = None
+            state["active_started_at"] = None
             _write_campaign_state(root, state)
             _append_campaign_log(root, f"[{utc_now().isoformat()}] campaign disabled")
         except Exception:
@@ -2437,6 +2817,9 @@ def run_campaign(
                 "started_at": start.isoformat(),
                 "updated_at": start.isoformat(),
                 "stop_requested": False,
+                "active_cycle": None,
+                "active_phase": None,
+                "active_started_at": None,
             }
         )
         _write_campaign_state(root, state)
@@ -2495,7 +2878,11 @@ def run_campaign(
                             "running": False,
                             "updated_at": utc_now().isoformat(),
                             "stop_requested": _stop_requested(root),
+                            "last_status": "blocked",
                             "last_error": message,
+                            "active_cycle": None,
+                            "active_phase": None,
+                            "active_started_at": None,
                         }
                     )
                     _write_campaign_state(root, state)
@@ -2520,7 +2907,11 @@ def run_campaign(
                     state.update(
                         {
                             "updated_at": utc_now().isoformat(),
+                            "last_status": "failed",
                             "last_error": message,
+                            "active_cycle": None,
+                            "active_phase": None,
+                            "active_started_at": None,
                         }
                     )
                     _write_campaign_state(root, state)
@@ -2540,6 +2931,9 @@ def run_campaign(
                     "running": False,
                     "updated_at": utc_now().isoformat(),
                     "stop_requested": _stop_requested(root),
+                    "active_cycle": None,
+                    "active_phase": None,
+                    "active_started_at": None,
                 }
             )
             _write_campaign_state(root, state)
