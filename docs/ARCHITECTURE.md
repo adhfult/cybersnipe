@@ -50,7 +50,7 @@
 Run these offline checks before enabling live dispatch (`state/scout_dispatch.enabled`) or starting systemd timers:
 1. Confirm `bwrap --ro-bind / / --unshare-net true` exits `0`.
 2. Run `PYTHONPATH=src python3 -m bounty_hunter.cli doctor` and resolve any missing core tools or directory permissions (`0700` on proxy runtime dirs).
-3. Copy `config/*.example.yaml` to `config/*.yaml`, then add providers and role models in `config/routing.yaml` (or the desktop Setup page) and configure only the API key env vars you use (never commit keys). No local server, local AI/model or provider key is required for a clean workspace: the example routing starts unassigned, and local `llama.cpp` (`local_llama_server`) is optional and used only if you configure and run it.
+3. Copy `config/*.example.yaml` to `config/*.yaml`, then add providers and role models in `config/routing.yaml` (or the desktop Setup page) and configure only the API key env vars you use (never commit keys). No local server, local AI/model or provider key is required for a clean workspace: the example routing starts unassigned, API keys/`api_key_env` and role assignments (including `second_opinion`) are optional, and local `llama.cpp` (`local_llama_server`) is used only if you configure and run it.
 4. Run `PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'` and verify 0 failures / 0 errors.
 5. Run `python3 -m py_compile *.py scripts/*.py sandbox_backend/*.py ops/bin/*.py adapters/hermes_plugin/*.py tests/*.py src/bounty_hunter/*.py src/bounty_hunter/*/*.py src/bounty_hunter/*/*/*.py`.
 6. If using Hermes profiles, run `./install.sh --apply` and `./sync_profiles.sh`, then verify with `scripts/verify_sandbox_isolation.py` and `scripts/verify_scope_proxy_e2e.py`.

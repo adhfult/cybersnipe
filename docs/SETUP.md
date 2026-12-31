@@ -25,7 +25,11 @@ with no active providers or role assignments, so setup needs no provider
 account and emits no provider-key warnings. Provider examples in
 `config/routing.example.yaml`, including optional local `llama.cpp`
 (`local_llama_server`), are commented and used only if the operator configures
-them; unused or optional providers do not block readiness. Use the **Autonomy** page to
+them; unused or optional providers do not block readiness. Provider API keys
+and `api_key_env` inputs are optional; Setup derives an env var name from the
+provider name if you enter a key without one. Role assignments, including
+`second_opinion`, are optional; if `second_opinion` is assigned it requires two
+distinct non-reviewer model families. Use the **Autonomy** page to
 **Start** or **Stop** an autonomous campaign
 and watch the live activity log, task/finding metrics and **Findings** page.
 Public report submission is never autonomous and always requires explicit
@@ -72,7 +76,9 @@ Where settings live in the workspace:
   OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible
   endpoints and optional `local_llama_server`; examples are used only if the
   operator configures them, and unused or optional providers do not block
-  readiness. The GUI **Setup** page provides presets for OpenAI, OpenCode,
+  readiness. API keys and `api_key_env` are optional for keyless or local
+  providers; role assignments, including `second_opinion`, are also optional.
+  The GUI **Setup** page provides presets for OpenAI, OpenCode,
   OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints (OpenCode Go
   adds `x-opencode-session` automatically) and writes keys only to the
   workspace `.env` (mode `0600`). Never put secrets in YAML.

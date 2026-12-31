@@ -996,7 +996,7 @@ def campaign_status(ws) -> dict[str, Any]:
         referenced = provider_name in referenced_providers
         env_name = str(pcfg.get("api_key_env") or "").strip()
         local = bool(pcfg.get("local", False))
-        configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
+        configured = bool(local) or not env_name or bool(str(combined.get(env_name, "")).strip())
         if referenced and not local and env_name and not configured and not legacy_sample:
             missing.add(env_name)
         provider_state[provider_name] = (local, configured)

@@ -93,7 +93,7 @@ PROVIDER_PRESETS = (
         "family": "custom",
         "api_key_env": "OPENAI_COMPAT_API_KEY",
         "local": False,
-        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL, name and key env var.",
+        "description": "Any OpenAI-compatible /v1 endpoint; set Base URL and name. API key and env var are optional.",
     },
 )
 
@@ -121,6 +121,22 @@ def known_api_key_envs() -> list[str]:
         if env not in envs:
             envs.append(env)
     return envs
+
+
+def default_api_key_env(provider_name) -> str:
+    """Derive a valid env var name when a provider API key is given without one."""
+    name = str(provider_name or "").strip()
+    base = re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_").upper()
+    if not base or not base[0].isalpha():
+        base = "PROVIDER_" + base
+    suffix = "_API_KEY"
+    if base.endswith(suffix):
+        candidate = base
+    else:
+        candidate = base[: 64 - len(suffix)].rstrip("_") + suffix
+    if not KEY_RE.fullmatch(candidate):
+        candidate = "PROVIDER_API_KEY"
+    return candidate
 
 
 # ---------------------------------------------------------------------------
@@ -1231,7 +1247,7 @@ def build_provider_editor_state(ws, *, for_form=False) -> dict:
             continue
         env_name = str(cfg.get("api_key_env") or "").strip()
         local = bool(cfg.get("local", False))
-        configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
+        configured = bool(local) or not env_name or bool(str(combined.get(env_name, "")).strip())
         referenced = str(name) in referenced_providers
         if referenced and not local and env_name and not configured and not sample_routing:
             missing.add(env_name)

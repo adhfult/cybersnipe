@@ -9,10 +9,11 @@
 # provider and the required role assignments are configured.
 #
 # Credentials are environment variables named by `api_key_env` (never stored in
-# YAML). `second_opinion` requires at least two distinct non-reviewer model
-# families. Per-role `prompt_files`/`prompt_append` and job overlays compose
-# prompts; preview them with `bounty-hunter prompt show`. Cost caps and circuit
-# breakers are set below.
+# YAML); an API key and its env var are optional for keyless/local endpoints.
+# Role assignments are optional. If you assign `second_opinion`, it requires at
+# least two distinct non-reviewer model families. Per-role
+# `prompt_files`/`prompt_append` and job overlays compose prompts; preview them
+# with `bounty-hunter prompt show`. Cost caps and circuit breakers are set below.
 
 providers: {}
 
@@ -144,7 +145,7 @@ roles:
     exclude_family_of_role: researcher
     temperature: 0.1
   second_opinion:
-    # Two distinct non-reviewer families are required. Example:
+    # Optional role. If you assign it, two distinct non-reviewer families are required. Example:
     # candidates:
     #   - provider: openai
     #     model: gpt-5
