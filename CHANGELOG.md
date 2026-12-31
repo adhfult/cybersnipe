@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Identify LLM HTTP requests as `CyberSnipe/<version>` by default instead of
+  relying on Python's `urllib`/`httpx` User-Agent, which Cloudflare-fronted
+  providers such as OpenCode Go reject with Error 1010. Caller-supplied
+  User-Agent headers are still preserved.
 - Make the coverage watchdog tolerate long research without disabling loop
   protection: stagnation now counts idle once per model turn and treats useful,
   non-duplicate tool output as progress, with default `max_idle_turns=12`

@@ -13,9 +13,11 @@ import urllib.request
 from abc import ABC, abstractmethod
 from typing import Any, Mapping, Optional, Sequence
 
+from bounty_hunter import __version__
 from bounty_hunter.llm.types import ChatMessage, Completion, ProviderConfig, ToolDef
 
 _TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
+_DEFAULT_USER_AGENT = f"CyberSnipe/{__version__}"
 _AUTH_STATUSES = frozenset({401, 403})
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
 
@@ -165,6 +167,11 @@ async def request_json(
                     model=model,
                 )
             req_headers[ks] = vs
+    if not any(key.lower() == "user-agent" for key in req_headers):
+        # Cloudflare-fronted providers (e.g. OpenCode Go) reject Python's
+        # default urllib/httpx signatures with Error 1010. Always identify
+        # the application unless a caller explicitly overrides it.
+        req_headers["User-Agent"] = _DEFAULT_USER_AGENT
     body_bytes: Optional[bytes] = None
     if payload is not None:
         req_headers.setdefault("Content-Type", "application/json")
