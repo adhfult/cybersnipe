@@ -145,8 +145,46 @@ class LeadAnalystRole:
             )
 
         base_ev = compute_composite_ev(lead, program)
+        lane = str(lead.lane or "").strip().lower()
+        is_recon = lane == "scope_recon"
+        program_assets: list[dict[str, Any]] = []
+        for asset in program.assets[:100]:
+            entry: dict[str, Any] = {
+                "type": str(asset.asset_type or ""),
+                "identifier": str(asset.identifier or ""),
+                "bounty_eligible": bool(asset.bounty_eligible),
+            }
+            if str(asset.ref or "").strip():
+                entry["ref"] = str(asset.ref).strip()
+            program_assets.append(entry)
+        lane_instruction = (
+            "Lane rule for `scope_recon`: this is a pre-hypothesis source reconnaissance "
+            "assignment on a verified cash-paying program's pinned, bounty-eligible source "
+            "repository, not a speculative pattern-match alert. When program_assets confirms "
+            "the target repository is in verified scope and code_context/repo evidence "
+            "identifies a concrete codebase and attack surface, accept it (reachable=true, "
+            "severity low or medium) with concrete focus areas in rationale, entry_point, "
+            "and sink. The sandboxed Researcher must still prove real impact before any "
+            "finding is reported. Reject `scope_recon` if the asset is not in verified "
+            "scope, the program is not cash-verified, or no repository context is available."
+            if is_recon
+            else "Lane rule: reject speculative alerts that lack a reachable sink or violate "
+            "program scope/exclusions. Use program_assets to verify the target asset is "
+            "actually listed in scope before claiming it is out of scope."
+        )
         user_payload = {
             "program_key": program.program_key,
+            "program": {
+                "name": program.summary.name,
+                "platform": program.summary.platform,
+                "handle": program.summary.handle,
+                "submission_state": program.summary.submission_state,
+                "cash_paying": bool(program.cash_paying),
+                "cash_bounty_verified": bool(program.cash_bounty_verified),
+                "allow_active_testing": bool(program.allow_active_testing),
+            },
+            "program_assets": program_assets,
+            "analysis_mode": "source_recon" if is_recon else "reachability_triage",
             "exclusions": list(program.exclusions),
             "lead": {
                 "lead_id": lead.lead_id,
@@ -156,14 +194,14 @@ class LeadAnalystRole:
                 "target_asset": lead.target_asset,
                 "evidence": lead.evidence,
             },
-            "code_context": code_context[:8000],
-            "caller_context": caller_context[:4000],
+            "code_context": code_context[:12000],
+            "caller_context": caller_context[:6000],
         }
         messages = [
             ChatMessage(
                 role="system",
                 content=(
-                    f"{self.system_prompt}\n\n"
+                    f"{self.system_prompt}\n\n{lane_instruction}\n\n"
                     "Return ONLY a JSON object with keys: reachable (bool), confidence (0..1 float), "
                     "severity (low|medium|high|critical), entry_point (str), sink (str), "
                     "caller_chain (list of str), rationale (str), disqualified_reason (str, empty if valid), "

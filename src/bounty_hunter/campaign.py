@@ -2091,6 +2091,7 @@ def _fix_bypass_leads(
     errors: list[str],
     should_stop=None,
     resolver=None,
+    repo_cache_dir: Optional[Path] = None,
 ) -> list[Any]:
     from bounty_hunter.discovery.advisory_miner import DiffEnrichedAdvisoryMiner
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
@@ -2108,9 +2109,23 @@ def _fix_bypass_leads(
         if len(seen_repos) >= max_repos:
             break
         seen_repos.add(slug)
+        local_repo: Optional[Path] = None
+        if repo_cache_dir is not None:
+            try:
+                from bounty_hunter.discovery.ast_sweep import RepoCacheManager
+
+                cached = RepoCacheManager(repo_cache_dir).repo_dir(slug)
+                if cached.is_dir() and not cached.is_symlink():
+                    local_repo = cached.resolve()
+            except Exception:
+                local_repo = None
         try:
             candidates = miner.mine_repo(
-                slug, days=14, program_hint=program.program_key, now=now
+                slug,
+                days=14,
+                program_hint=program.program_key,
+                local_repo_path=local_repo,
+                now=now,
             )
         except Exception as exc:
             errors.append(_sanitize_text(f"advisory mine {slug} failed: {type(exc).__name__}"))
@@ -2146,6 +2161,10 @@ def _fix_bypass_leads(
                         "date": candidate.date,
                         "changed_files": list(candidate.changed_files),
                         "changed_symbols": list(candidate.changed_symbols),
+                        "unified_diff": (candidate.unified_diff or "")[:16000],
+                        "sibling_callers": [
+                            dict(c) for c in candidate.sibling_callers[:25]
+                        ],
                     },
                     metadata={
                         "repo": candidate.repo,
@@ -2762,6 +2781,7 @@ def _run_cycle_impl(
                             errors=errors,
                             should_stop=_check_stop,
                             resolver=pin_resolver,
+                            repo_cache_dir=repo_cache_dir,
                         )
                     )
                 if lanes["js_mining"] and not offline and not _check_stop():

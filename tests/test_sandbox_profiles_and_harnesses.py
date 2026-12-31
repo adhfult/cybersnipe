@@ -211,6 +211,76 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
         self.assertEqual(wrapped_prlimit[0], "/usr/bin/prlimit")
         self.assertTrue(any(arg.startswith("--nproc=128") for arg in wrapped_prlimit))
 
+    def test_profiled_sandbox_passes_only_user_bus_env_to_systemd_wrapper(self):
+        from bounty_hunter.sandboxes import bwrap as bwrap_mod
+        from bounty_hunter.sandboxes import profiles as profiles_mod
+        from bounty_hunter.sandboxes.base import SandboxSpec
+
+        with tempfile.TemporaryDirectory(prefix="bh-systemd-env-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "case"
+            ws.mkdir()
+            state_root = root / "state"
+            sandbox = profiles_mod.ProfiledBubblewrapSandbox(
+                SandboxSpec(
+                    task_id="systemd-env",
+                    profile_name="source_python",
+                    workspace=ws,
+                    state_root=state_root,
+                )
+            )
+            captured: list[dict] = []
+
+            def _fake_spawn(argv, stdin_data=None, **kwargs):
+                captured.append({"argv": argv, **kwargs})
+                return object()
+
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                        "XDG_RUNTIME_DIR": "/run/user/1000",
+                        "SYNTHETIC_API_TOKEN": "must-not-leak",
+                    },
+                ):
+                    with mock.patch.object(
+                        profiles_mod,
+                        "wrap_resource_limits",
+                        return_value=[
+                            "/usr/bin/systemd-run",
+                            "--user",
+                            "--scope",
+                            "--",
+                            "/usr/bin/bwrap",
+                        ],
+                    ), mock.patch.object(bwrap_mod, "_spawn", side_effect=_fake_spawn):
+                        sandbox._env._run_bash("true")
+                env = captured[-1]["env"]
+                self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+                self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+                self.assertNotIn("SYNTHETIC_API_TOKEN", env)
+
+                captured.clear()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                        "XDG_RUNTIME_DIR": "/run/user/1000",
+                    },
+                ):
+                    with mock.patch.object(
+                        profiles_mod,
+                        "wrap_resource_limits",
+                        return_value=["/usr/bin/bwrap", "--", "true"],
+                    ), mock.patch.object(bwrap_mod, "_spawn", side_effect=_fake_spawn):
+                        sandbox._env._run_bash("true")
+                env = captured[-1]["env"]
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+                self.assertNotIn("XDG_RUNTIME_DIR", env)
+            finally:
+                sandbox.cleanup()
+
     def test_workspace_manager_atomic_creation_containment_helpers_and_hashes(self):
         from bounty_hunter.sandboxes.bwrap import SandboxPolicyError
         from bounty_hunter.sandboxes.workspace import WorkspaceManager
