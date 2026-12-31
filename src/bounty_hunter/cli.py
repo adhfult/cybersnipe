@@ -320,18 +320,6 @@ def _setup_prompt_dirs(ws: Path, rels: Sequence[str]) -> list[tuple[str, Path]]:
     return [(rel, dirs[rel]) for rel in sorted(dirs, key=lambda r: (len(Path(r).parts), r))]
 
 
-_KNOWN_API_KEY_ENVS = (
-    "OPENAI_API_KEY",
-    "OPENCODE_API_KEY",
-    "ROUTERPLUS_API_KEY",
-    "OPENAI_COMPAT_API_KEY",
-    "OPENROUTER_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-)
-
-
 def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
     parsed: dict[str, Mapping[str, Any]] = {}
     for name in ("pipeline", "routing", "platforms"):
@@ -341,7 +329,7 @@ def _setup_env_names(examples: Mapping[str, tuple[Path, bytes]]) -> list[str]:
         except Exception as exc:  # noqa: BLE001
             raise _SetupError(f"invalid example config: {name}.example.yaml") from exc
 
-    names: set[str] = set(_KNOWN_API_KEY_ENVS)
+    names: set[str] = set()
 
     def add(value: Any) -> None:
         if isinstance(value, str) and value.strip():
@@ -451,8 +439,8 @@ def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
 
 def _setup_next_steps(ws: Path) -> list[str]:
     return [
-        "Copy .env.example to .env and keep it private (on POSIX: chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
-        "Edit config/routing.yaml for providers/models; api_key_env variables are listed in .env.example.",
+        "Optional: add model providers and assign role models in config/routing.yaml or the desktop Setup page. Offline cases need no provider or key.",
+        "Copy .env.example to .env only for integrations or provider keys you use; keep it private (on POSIX: chmod 600 .env; the systemd units load it) or export variables in your shell.",
         "Edit config/harnesses.yaml for external CLI harnesses.",
         "Edit config/sandboxes.yaml for sandboxes and the browser_lp profile.",
         f"Run: ./CyberSnipe doctor --workspace {ws} (or bounty-hunter doctor if installed on PATH).",

@@ -306,7 +306,7 @@ def split_diagnostics(rows, status):
     if missing_files:
         subject = "One job file is" if missing_files == 1 else f"{missing_files} job files are"
         notes.append(f"{subject} missing from the workspace. See Integration details for paths.")
-    if no_models:
+    if no_models or (isinstance(status, dict) and status.get("providers") == []):
         notes.append("No provider selected. Model review is unavailable. Offline cases need no model.")
     if sample_keys:
         notes.append("Sample assignments reference unset keys. Use Clear sample providers in Setup to remove the examples.")
@@ -1683,8 +1683,8 @@ class Desktop:
             sample.pack(fill="x", pady=(0, 8))
             self.button(sample, "Clear sample providers", self._clear_example_providers)
             self.label(sample, "This workspace uses the original sample assignments. "
-                       "OpenRouter and DeepSeek are example choices.", 13, self.fg, justify="left",
-                       wraplength=490).pack(side="left")
+                       "They are optional examples; clear them or replace them with your own providers.",
+                       13, self.fg, justify="left", wraplength=490).pack(side="left")
         self._setup_provider_widgets = {}
         if editor.get("error"):
             providers, roles = [], {}

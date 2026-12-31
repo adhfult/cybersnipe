@@ -1029,9 +1029,9 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
             "second_opinion",
         ):
             self.assertIn(role, router.roles)
-        self.assertEqual(router.roles["researcher"].provider, "openrouter")
-        self.assertEqual(router.roles["researcher"].model, "qwen/qwen3-coder")
-        self.assertNotIn("local_llama_server", router.providers)
+        self.assertEqual(router.providers, {})
+        self.assertEqual(router.roles["researcher"].provider, "")
+        self.assertEqual(router.roles["researcher"].model, "")
 
     def test_half_open_probe_releases_on_permanent_error_cancelled_and_missing_provider(self) -> None:
         now = [100.0]

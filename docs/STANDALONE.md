@@ -83,24 +83,25 @@ not make model calls, contact targets or grant approval to submit anything.
 
 ### Desktop provider defaults
 
-New desktop workspaces start with no providers, models or assigned credentials.
-OpenRouter and DeepSeek are optional examples. The app never requires either
-account to open the desktop or compare offline cases.
-The CLI example configuration is separate. Offline Cases need no keys.
-**Add provider** opens on **Custom** with empty fields. OpenCode and
-RouterPlus have existing presets. OpenKodo and Nexus Pro are marked
-**name only** and leave connection settings blank. Changing presets clears
-any unsaved key in that dialog.
+New desktop and CLI workspaces start with no providers, models or assigned
+credentials, and `.env.example` lists only variables referenced by active
+integrations. Provider and role examples are commented and optional; the app
+never requires any provider account to open the desktop, complete setup or
+compare offline cases. **Add provider** opens on **Custom** with empty fields.
+OpenCode and RouterPlus have existing presets. OpenKodo and Nexus Pro are
+marked **name only** and leave connection settings blank. Changing presets
+clears any unsaved key in that dialog.
 
-For older workspaces, **Setup → Clear sample providers** appears only when
-the routing file matches the shipped example exactly. It asks for confirmation,
-keeps the private key file and preserves budgets and role constraints. It
-cannot reset customized routing or run while Setup has unsaved edits.
+For older workspaces that still match a previously shipped sample (or the
+shipped example file exactly), **Setup → Clear sample providers** appears. It
+asks for confirmation, keeps the private key file and preserves budgets and
+role constraints. It cannot reset customized routing or run while Setup has
+unsaved edits.
 
 ### Reading desktop diagnostics
 
 **Setup → Review in Health** checks saved settings. Unsaved form edits stay
-in memory. Health groups missing job files and unconfigured sample providers
+in memory. Health groups missing job files and legacy sample providers
 separately from local work. **Integration details** shows the original counts,
 individual file references and unset variable names. A name in that list
 does not mean every user needs that account. A missing integration file is
@@ -225,13 +226,13 @@ does not create `state/`.
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server or local AI/model is required: the default example routing uses cloud providers, `local_llama_server` is used only if the operator configures and runs it, and unused or optional providers do not block readiness. Commented examples cover OpenAI, OpenCode, OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints; the GUI **Setup** page provides presets for them and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
 | `config/pipeline.yaml` | Autonomy and safety flags, `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets, concurrency and notifications. |
 | `prompts/` or `config/prompts/` | Prompt overlays. `setup` seeds `config/prompts/` from the packaged overlays without overwriting existing files. |
-| `.env.example` | Generated template of environment variable names only; `setup` never creates `.env`. Copy it to a private `.env` (mode `0600`). The GUI and direct CLI both load the workspace `.env` (existing environment variables take precedence), and systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. Never put secrets in YAML or commit real values. |
+| `.env.example` | Generated template of environment variable names only for variables referenced by active workspace config (platform, notification and configured providers); `setup` never creates `.env`, and a clean workspace lists no provider keys. Copy it to a private `.env` (mode `0600`) and add only keys you configure. The GUI and direct CLI both load the workspace `.env` (existing environment variables take precedence), and systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. Never put secrets in YAML or commit real values. |
 
 `doctor` checks the sandbox, tools, RAM budget and configuration, and reports
 missing providers or environment variables.
@@ -367,11 +368,12 @@ the sample workflow remain available by default.
   load the workspace `.env` (existing environment variables take precedence);
   systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. `setup`
   creates only `.env.example`, never `.env`; never commit real values.
-- Model accounts and keys for LLM-backed roles. No local server or local
-  AI/model is required; the default example routing uses cloud providers, local
-  `llama.cpp` (`local_llama_server`) is optional and used only if configured
-  and run by the operator, and unused or optional providers do not block
-  readiness.
+- Model accounts and keys for LLM-backed roles only when you configure
+  providers and assign roles. No local server, local AI/model or provider key
+  is required for a clean workspace; the example routing starts unassigned,
+  provider examples (including optional `llama.cpp` `local_llama_server`) are
+  commented and used only if configured, and unused or optional providers do
+  not block readiness.
 - Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
   unpinned source assets fail closed.
 - Browser automation on Linux x64 and macOS Intel/Apple Silicon desktop builds

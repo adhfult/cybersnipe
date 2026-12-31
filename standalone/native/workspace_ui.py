@@ -6,6 +6,7 @@ file (mode 0600); YAML configuration never receives secret values.
 """
 
 from copy import deepcopy
+import hashlib
 import io
 import json
 import math
@@ -14,6 +15,11 @@ from pathlib import Path
 import re
 import stat
 import contextlib
+
+_LEGACY_SAMPLE_ROUTING_SHA256 = frozenset({
+    "56d50da01414403a102dc39cfc3ae969cd06223ffa17447cdade70922388703a",
+    "b857c86d9ff83303c0f35ef4a23c480abcdb9a51a17ab291acfc26bf74bb3c8c",
+})
 
 
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -461,7 +467,7 @@ def _setup_env_names_from_text(text: str) -> set[str]:
     return names
 
 
-def _setup_env_names(examples: dict[str, tuple[Path, bytes]], *, include_presets=True) -> list[str]:
+def _setup_env_names(examples: dict[str, tuple[Path, bytes]], *, include_presets=False) -> list[str]:
     try:
         yaml_module = _yaml()
     except Exception:
@@ -616,8 +622,8 @@ def _setup_write_new(path: Path, rel: str, data: bytes) -> bool:
 
 def _setup_next_steps(ws: Path) -> list[str]:
     return [
-        "Copy .env.example to .env (chmod 600 .env; the systemd units load it) or export the variables in your shell for direct CLI use.",
-        "Edit config/routing.yaml for providers/models; api_key_env variables are listed in .env.example.",
+        "Optional: add model providers and assign role models in the desktop Setup page or config/routing.yaml. Offline cases need no provider or key.",
+        "Copy .env.example to .env only for integrations or provider keys you use; keep it private (on POSIX: chmod 600 .env; the systemd units load it) or export variables in your shell.",
         "Edit config/harnesses.yaml for external CLI harnesses.",
         "Edit config/sandboxes.yaml for sandboxes and the browser_lp profile.",
         f"Run: ./CyberSnipe doctor --workspace {ws} (or bounty-hunter doctor if installed on PATH).",
@@ -635,7 +641,7 @@ def _unassigned_routing(template: bytes) -> bytes:
         routing = yaml.safe_load(template.decode("utf-8"))
         routing["providers"] = {}
         for role in routing["roles"].values():
-            for field in ("provider", "model", "candidates"):
+            for field in ("provider", "model", "family", "candidates", "fallbacks"):
                 role.pop(field, None)
         return yaml.safe_dump(routing, sort_keys=False, allow_unicode=True).encode("utf-8")
     except Exception:
@@ -654,7 +660,7 @@ def _initialize_workspace_builtin(ws: Path, *, unassigned=False) -> dict:
         if unassigned:
             source, routing = examples["routing"]
             examples["routing"] = source, _unassigned_routing(routing)
-        env_names = _setup_env_names(examples, include_presets=not unassigned)
+        env_names = _setup_env_names(examples)
         env_template = _setup_env_template(env_names)
         ws_exists = _setup_dir_state(ws, "workspace")
         config_dir = ws / "config"
@@ -919,10 +925,20 @@ def _routing_example():
     return _read_regular_bytes(_setup_example_dir() / "routing.example.yaml", 2 * 1024 * 1024)
 
 
+def _is_sample_routing_bytes(data: bytes, example: bytes | None = None) -> bool:
+    if example is not None and data == example:
+        return True
+    return hashlib.sha256(data).hexdigest() in _LEGACY_SAMPLE_ROUTING_SHA256
+
+
 def uses_example_routing(ws) -> bool:
     try:
         directory = _config_dir(ws, create=False)
-        return directory is not None and _read_regular_bytes(directory / "routing.yaml") == _routing_example()
+        if directory is None:
+            return False
+        return _is_sample_routing_bytes(
+            _read_regular_bytes(directory / "routing.yaml"), _routing_example()
+        )
     except (OSError, ValueError, _WorkspaceSetupError):
         return False
 
@@ -932,11 +948,14 @@ def clear_example_routing(ws):
     directory = _config_dir(ws, create=False)
     try:
         example = _routing_example()
-        blank = _unassigned_routing(example)
     except _WorkspaceSetupError as exc:
         raise ValueError("Cannot verify the original sample.") from exc
-    if directory is None or _read_regular_bytes(directory / "routing.yaml") != example:
+    if directory is None:
         raise ValueError("These settings have changed. Your configuration was kept.")
+    current = _read_regular_bytes(directory / "routing.yaml")
+    if not _is_sample_routing_bytes(current, example):
+        raise ValueError("These settings have changed. Your configuration was kept.")
+    blank = _unassigned_routing(current)
     _atomic_write_private(directory / "routing.yaml", blank, 0o600)
 
 
@@ -1168,8 +1187,11 @@ def build_provider_editor_state(ws, *, for_form=False) -> dict:
         "failures": 0,
         "warnings": 0,
         "missing_env": [],
+        "sample_routing": False,
         "error": None,
     }
+    sample_routing = uses_example_routing(root)
+    state["sample_routing"] = sample_routing
     combined, env_error = _safe_env_combined(root)
     if env_error:
         state["ok"] = False
@@ -1211,7 +1233,7 @@ def build_provider_editor_state(ws, *, for_form=False) -> dict:
         local = bool(cfg.get("local", False))
         configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
         referenced = str(name) in referenced_providers
-        if referenced and not local and env_name and not configured:
+        if referenced and not local and env_name and not configured and not sample_routing:
             missing.add(env_name)
         state["providers"].append({
             "name": str(name),
@@ -1699,6 +1721,7 @@ def _fallback_status(ws, error: str | None = None) -> dict:
             "providers": providers,
             "roles": roles,
             "missing_env": missing_env,
+            "sample_routing": bool(editor.get("sample_routing")),
             "config_diagnostics": editor.get("diagnostics")
             if isinstance(editor.get("diagnostics"), list) else [],
             "controls": controls,

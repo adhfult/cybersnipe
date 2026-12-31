@@ -30,14 +30,6 @@ def _block_cli(monkeypatch):
 
 def _expected_env_names():
     return {
-        "DEEPSEEK_API_KEY",
-        "OPENROUTER_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "OPENAI_API_KEY",
-        "OPENCODE_API_KEY",
-        "ROUTERPLUS_API_KEY",
-        "OPENAI_COMPAT_API_KEY",
         "H1_API_TOKEN",
         "BUGCROWD_API_TOKEN",
         "INTIGRITI_PAT",
@@ -160,18 +152,24 @@ def test_known_api_key_envs_includes_new_and_existing_providers():
         assert name in envs
 
 
-def test_fallback_workspace_includes_new_provider_env_keys(tmp_path, monkeypatch):
+def test_fallback_workspace_env_template_needs_no_provider_keys(tmp_path, monkeypatch):
     _block_cli(monkeypatch)
     ws = tmp_path / "workspace"
     payload = workspace_ui.initialize_workspace(ws)
     assert payload["ok"] is True
     env_text = (ws / ".env.example").read_text(encoding="utf-8")
     for name in (
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
         "OPENAI_API_KEY",
         "OPENCODE_API_KEY",
         "ROUTERPLUS_API_KEY",
         "OPENAI_COMPAT_API_KEY",
     ):
+        assert f"{name}=" not in env_text
+    for name in _expected_env_names():
         assert f"{name}=\n" in env_text
 
 
