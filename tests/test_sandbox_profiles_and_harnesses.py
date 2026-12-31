@@ -241,7 +241,7 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
                     {
                         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
                         "XDG_RUNTIME_DIR": "/run/user/1000",
-                        "SYNTHETIC_API_TOKEN": "must-not-leak",
+                        "SYNTHETIC_OTHER_SETTING": "must-not-leak",
                     },
                 ):
                     with mock.patch.object(
@@ -259,7 +259,7 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
                 env = captured[-1]["env"]
                 self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
                 self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
-                self.assertNotIn("SYNTHETIC_API_TOKEN", env)
+                self.assertNotIn("SYNTHETIC_OTHER_SETTING", env)
 
                 captured.clear()
                 with mock.patch.dict(
