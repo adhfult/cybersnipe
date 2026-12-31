@@ -444,7 +444,8 @@ def heading(ui, parent, title, symbol):
     return row
 
 
-def stats(ui, parent, items):
+def stats(ui, parent, items, refs=None):
+    """Render a row of metric cards, optionally recording value labels for in-place updates."""
     grid = tk.Frame(parent, bg=ui.page)
     grid.pack(fill="x", pady=(0, 14))
     for index, (name, value, color) in enumerate(items):
@@ -452,7 +453,10 @@ def stats(ui, parent, items):
         cell = ui.card_frame(grid, padx=17, pady=13)
         cell.grid(row=0, column=index, sticky="nsew", padx=(12 if index else 0, 0))
         ui.label(cell, name, 13, ui.muted).pack(anchor="w")
-        ui.label(cell, value, 21, color, "bold", wraplength=170, justify="left").pack(anchor="w", pady=(4, 0))
+        value_label = ui.label(cell, value, 21, color, "bold", wraplength=170, justify="left")
+        value_label.pack(anchor="w", pady=(4, 0))
+        if isinstance(refs, dict):
+            refs[name] = value_label
 
 
 def onboarding(ui):

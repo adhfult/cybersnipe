@@ -128,6 +128,105 @@ class LeadQueue:
                 return True
         return False
 
+    @staticmethod
+    def _effective_pins(lead: DiscoveryLead) -> tuple[dict[str, str], str]:
+        """Mirror enqueue_to_store/runtime propagation of pinned refs from lead metadata/evidence."""
+        metadata = lead.metadata if isinstance(lead.metadata, Mapping) else {}
+        evidence = lead.evidence if isinstance(lead.evidence, Mapping) else {}
+        raw_pins = metadata.get("pinned_refs") if "pinned_refs" in metadata else evidence.get("pinned_refs")
+        pins: dict[str, str] = {}
+        if isinstance(raw_pins, Mapping):
+            for raw_key, raw_value in raw_pins.items():
+                key = str(raw_key or "").strip().lower()
+                value = str(raw_value or "").strip()
+                if key and value:
+                    pins[key] = value
+        raw_ref = metadata.get("pinned_ref") if "pinned_ref" in metadata else evidence.get("pinned_ref")
+        pinned_ref = str(raw_ref or "").strip() if isinstance(raw_ref, str) else ""
+        return pins, pinned_ref
+
+    @classmethod
+    def _source_scope_rejection(
+        cls,
+        lead: DiscoveryLead,
+        program: ProgramDetail,
+    ) -> Optional[str]:
+        """Reject source/contract leads that Scout's fail-closed pinned-source gate can never select."""
+        asset_kind = str(lead.asset_type or "").strip().lower()
+        if asset_kind not in ("source", "contract"):
+            return None
+        from bounty_hunter.roles._common import source_url_for_identifier
+
+        pins, pinned_ref = cls._effective_pins(lead)
+        target = str(lead.target_asset or "").strip()
+        if pinned_ref and target:
+            pins.setdefault(target.lower(), pinned_ref)
+
+        target_lower = target.lower()
+        matched_source = False
+        matched_eligible = False
+        for asset in program.assets:
+            if str(asset.asset_type or "").strip().lower() not in ("source", "contract"):
+                continue
+            identifier = str(asset.identifier or "").strip()
+            origin = str(asset.origin or "").strip()
+            try:
+                normalized = source_url_for_identifier(identifier)
+            except Exception:
+                normalized = ""
+            candidates = {identifier.lower(), origin.lower()}
+            if normalized:
+                candidates.add(normalized.lower())
+            if target_lower and target_lower in candidates:
+                matched_source = True
+                matched_eligible = bool(asset.bounty_eligible)
+                break
+        if not matched_source:
+            return (
+                f"target_asset {lead.target_asset!r} is not a source/contract asset in "
+                f"verified scope for {program.program_key}"
+            )
+        if not matched_eligible:
+            return (
+                f"target source asset {lead.target_asset!r} is not bounty-eligible for "
+                f"{program.program_key}"
+            )
+
+        included_sources = 0
+        for asset in program.assets:
+            if str(asset.asset_type or "").strip().lower() not in ("source", "contract"):
+                continue
+            identifier = str(asset.identifier or "").strip()
+            try:
+                url = source_url_for_identifier(identifier)
+            except Exception:
+                url = ""
+            if not url.startswith("https://"):
+                continue
+            included_sources += 1
+            asset_kind = str(asset.asset_type or "source").strip().lower()
+            if not bool(asset.bounty_eligible):
+                return (
+                    f"{asset_kind} asset {url!r} is not explicitly bounty-eligible; "
+                    f"Scout cannot emit a source-only scope for {program.program_key}"
+                )
+            ref = (
+                str(asset.ref or "").strip()
+                or pins.get(identifier.lower(), "")
+                or pins.get(url.lower(), "")
+            )
+            if not ref:
+                return (
+                    f"{asset_kind} asset {url!r} has no pinned ref; supply metadata.pinned_refs "
+                    f"(or evidence.pinned_refs) for {program.program_key} before queueing"
+                )
+        if included_sources == 0:
+            return (
+                f"no https source/contract assets in verified scope for {program.program_key}; "
+                "Scout cannot emit a pinned source-only scope"
+            )
+        return None
+
     def qualify_lead(
         self,
         lead: DiscoveryLead,
@@ -164,6 +263,10 @@ class LeadQueue:
 
         if lead.asset_type == "source" and lead.fixability_score < self.min_source_fixability:
             return False, f"fixability {lead.fixability_score:.2f} below floor {self.min_source_fixability:.2f}"
+
+        source_rejection = self._source_scope_rejection(lead, program)
+        if source_rejection is not None:
+            return False, source_rejection
 
         norm_disclosed = {str(d).strip().lower() for d in (disclosed_ids or ()) if str(d).strip()}
         if self._is_duplicate(lead, norm_disclosed):

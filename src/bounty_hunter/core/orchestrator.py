@@ -70,6 +70,17 @@ class Orchestrator:
         by_ram = max(1, avail // self.min_free_ram_mb_per_worker)
         return min(self.max_workers, by_ram)
 
+    def _block_barrier_rejected(self, task: TaskRecord, reason: str) -> None:
+        """Settle a queued task that failed the pre-dispatch barrier with a visible reason."""
+        message = f"pre-dispatch barrier: {reason}".strip()
+        if len(message) > 500:
+            message = message[:497].rstrip() + "..."
+        try:
+            self.fsm.transition(task.task_id, TaskStatus.BLOCKED, last_error=message)
+        except InvalidTransitionError:
+            # The task changed concurrently (or vanished); do not crash the dispatch loop.
+            return
+
     def _next_dispatchable_tasks(self, limit: int) -> list[TaskRecord]:
         if limit <= 0:
             return []
@@ -80,7 +91,8 @@ class Orchestrator:
                 break
             try:
                 self.fsm.pre_dispatch_barrier(task.task_id)
-            except InvalidTransitionError:
+            except InvalidTransitionError as exc:
+                self._block_barrier_rejected(task, str(exc))
                 continue
             picked.append(task)
         return picked

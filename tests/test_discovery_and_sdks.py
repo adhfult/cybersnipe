@@ -940,6 +940,7 @@ class DiscoveryLaneTests(unittest.TestCase):
             program_handle="acme",
             asset_type="source",
             identifier="https://github.com/acme/auth",
+            ref="v1.0.0",
             bounty_eligible=True,
         )
         paid_prog = self._make_program(handle="acme", cash_paying=True, max_payout=50000, assets=(asset_paid,), verified_at=now)

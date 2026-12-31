@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.config import LoadedConfig, second_opinion_is_assigned
 from bounty_hunter.core.locking import LockContentionError, WorkspaceLock
 from bounty_hunter.core.models import (
+    CaseRecord,
     ProgramDetail,
     ProgramSummary,
     Role,
@@ -48,7 +50,7 @@ from bounty_hunter.platforms import (
 from bounty_hunter.roles import PipelineRunner
 from bounty_hunter.roles.researcher import ResearcherRole
 from bounty_hunter.roles.scout import ScoutRole
-from bounty_hunter.security import fix_guard, proxy_manager
+from bounty_hunter.security import contracts, fix_guard, proxy_manager
 
 
 def _db_path(ws: Path) -> Path:
@@ -64,6 +66,36 @@ def _parse_dt_safe(raw: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _sanitize_task_error(value: Any, limit: int = 500) -> str:
+    """Return a single-line task reason with common secret shapes redacted."""
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ").replace("\x00", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    # Redact URL userinfo credentials and auth headers before generic key/value redaction.
+    text = re.sub(r"(?i)\b(https?://)[^/\s:@]+:[^/\s@]+@", r"\1<redacted>@", text)
+    text = re.sub(
+        r"(?i)\b(authorization|proxy-authorization)\b\s*[:=]\s*"
+        r"(?:bearer|basic|token|digest)?\s*[^\s,;]+",
+        r"\1=<redacted>",
+        text,
+    )
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer <redacted>", text)
+    text = re.sub(
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+        "<redacted>",
+        text,
+    )
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+        r"token|secret|client[_-]?secret|password|passwd|private[_-]?key|"
+        r"cookie|session[_-]?id)\b\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)",
+        r"\1=<redacted>",
+        text,
+    )
+    return text[: max(0, int(limit))]
 
 
 def _load_program_details_from_store(store: Store) -> dict[str, ProgramDetail]:
@@ -339,6 +371,86 @@ def _build_task_runner(
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _record_task_note(task_id: str, message: str, *, event_kind: str = "note") -> str:
+        """Persist a visible sanitized note on a task without changing its status."""
+        clean = _sanitize_task_error(message)
+        try:
+            with store.write_txn():
+                store.conn.execute(
+                    "UPDATE tasks SET last_error = ?, updated_at = ? WHERE task_id = ?",
+                    (clean, utc_now().isoformat(), task_id),
+                )
+        except Exception:
+            pass
+        try:
+            store.record_task_event(task_id, event_kind, {"message": clean})
+        except Exception:
+            pass
+        return clean
+
+    def _settle_task_with_reason(task_id: str, status: TaskStatus, message: str) -> TaskStatus:
+        """Persist a terminal non-success outcome with a visible sanitized reason."""
+        clean = _sanitize_task_error(message)
+        try:
+            current = store.get_task(task_id)
+            if current is None:
+                return status
+            if current.status != status:
+                try:
+                    fsm.transition(task_id, status, last_error=clean)
+                    return status
+                except Exception:
+                    pass
+            # Fallback for direct runner invocations whose task is not RUNNING yet,
+            # or for tasks already in the terminal state: keep the reason visible.
+            with store.write_txn():
+                store.conn.execute(
+                    "UPDATE tasks SET last_error = ?, updated_at = ? WHERE task_id = ?",
+                    (clean, utc_now().isoformat(), task_id),
+                )
+        except Exception:
+            pass
+        return status
+
+    def _close_idle_case(task_id: str, case_id: str, case_dir: Path) -> None:
+        """Close an active case only when it has no finding and no other open work."""
+        try:
+            if _first_finding_dir(case_dir) is not None:
+                return
+            open_statuses = {
+                TaskStatus.PENDING,
+                TaskStatus.QUEUED,
+                TaskStatus.PROVISIONING,
+                TaskStatus.READY,
+                TaskStatus.RUNNING,
+                TaskStatus.VALIDATING,
+                TaskStatus.TRIAGE,
+                TaskStatus.NEEDS_PIVOT,
+            }
+            for other in store.list_tasks(case_id=case_id):
+                if other.task_id == task_id:
+                    continue
+                if other.status in open_statuses:
+                    return
+            case = store.get_case(case_id)
+            if case is None or case.status != "active":
+                return
+            store.upsert_case(
+                CaseRecord(
+                    case_id=case.case_id,
+                    program_key=case.program_key,
+                    workspace_path=case.workspace_path,
+                    scope_hash=case.scope_hash,
+                    status="closed",
+                    synthetic=case.synthetic,
+                    created_at=case.created_at,
+                    updated_at=utc_now(),
+                    metadata=dict(case.metadata or {}),
+                )
+            )
+        except Exception:
+            return
+
     def _case_target_asset(
         metadata: Mapping[str, Any],
         finding: Any = None,
@@ -490,7 +602,9 @@ def _build_task_runner(
         try:
             case = store.get_case(task.case_id)
             if case is None:
-                return TaskStatus.FAILED
+                return _settle_task_with_reason(
+                    task.task_id, TaskStatus.FAILED, f"case not found: {task.case_id}"
+                )
             case_dir = Path(case.workspace_path).resolve()
             case_dir.mkdir(parents=True, exist_ok=True)
             metadata = dict(case.metadata or {})
@@ -532,17 +646,52 @@ def _build_task_runner(
                         priority=task.priority,
                         ev_score=task.ev_score,
                     )
-                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
-                if res.handoff_path is not None:
-                    return TaskStatus.DONE
-                return TaskStatus.FAILED
+                    return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"failed to queue next {next_role.value} task for scout selection",
+                    )
+                if res.handoff_path is None:
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "scout produced no selection without a handoff.json path",
+                    )
+                try:
+                    handoff = contracts.verify_scout_handoff(case_dir, task.case_id)
+                except Exception as exc:
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"invalid scout handoff: {exc}",
+                    )
+                if handoff.get("selected") is not None:
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "scout returned no selection but handoff.json selected a program",
+                    )
+                handoff_reason = str(handoff.get("reason") or "").strip()
+                res_reason = str(getattr(res, "reason", "") or "").strip()
+                reason = handoff_reason or res_reason or "no qualifying program selected"
+                status = _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.BLOCKED,
+                    f"scout no selection: {reason}",
+                )
+                _close_idle_case(task.task_id, task.case_id, case_dir)
+                return status
 
             if task.role == Role.LEAD_ANALYST:
                 details = _load_program_details_from_store(store)
                 program_key = str(metadata.get("program_key") or case.program_key or "")
                 detail = details.get(program_key)
                 if detail is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"lead analyst missing program detail for {program_key!r}",
+                    )
                 lead = _lead_from_case(case, metadata)
                 analysis = await pipeline.lead_analyst.analyze_lead(
                     lead,
@@ -551,7 +700,15 @@ def _build_task_runner(
                     task_id=task.task_id,
                 )
                 if not getattr(analysis, "accepted", False):
-                    return TaskStatus.FAILED
+                    disqualified = str(
+                        getattr(analysis, "disqualified_reason", "") or ""
+                    ).strip()
+                    reason = disqualified or "lead was rejected by the lead analyst"
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"lead analyst rejected lead: {reason}",
+                    )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -560,14 +717,22 @@ def _build_task_runner(
                     priority=task.priority,
                     ev_score=task.ev_score,
                 )
-                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    "failed to queue planner task after lead analyst acceptance",
+                )
 
             if task.role == Role.PLANNER:
                 pipeline.planner.cache_dir = ws / "state" / "plans"
                 await pipeline.planner.plan(case_dir, case_id=task.case_id, task_id=task.task_id)
                 scout_task = _find_role_task(task.case_id, Role.SCOUT)
                 if scout_task is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "planner missing scout task for researcher lineage",
+                    )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -576,7 +741,11 @@ def _build_task_runner(
                     priority=task.priority,
                     ev_score=task.ev_score,
                 )
-                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    "failed to queue researcher task after planning",
+                )
 
             if task.role == Role.RESEARCHER:
                 proxy_started = False
@@ -589,7 +758,11 @@ def _build_task_runner(
                             case_dir, scope_path=scope_cand, state_dir=proxy_state_dir
                         )
                         if not ok_proxy:
-                            return TaskStatus.BLOCKED
+                            return _settle_task_with_reason(
+                                task.task_id,
+                                TaskStatus.BLOCKED,
+                                f"researcher blocked: proxy unavailable ({_msg})",
+                            )
                         proxy_started = True
                     res = await pipeline.researcher.run(task.case_id, case_dir, task_id=task.task_id)
                     if res.finding_confirmed:
@@ -610,13 +783,29 @@ def _build_task_runner(
                             ev_score=task.ev_score,
                         )
                         if queued is None:
-                            return TaskStatus.FAILED
+                            return _settle_task_with_reason(
+                                task.task_id,
+                                TaskStatus.FAILED,
+                                "failed to queue fixer task after confirmed finding",
+                            )
                         return TaskStatus.TRIAGE
                     if res.status == "blocked":
-                        return TaskStatus.BLOCKED
+                        detail_reason = str(getattr(res, "error", "") or "research blocked").strip()
+                        return _settle_task_with_reason(
+                            task.task_id,
+                            TaskStatus.BLOCKED,
+                            f"researcher blocked: {detail_reason}",
+                        )
                     if res.status == "needs_pivot":
                         return TaskStatus.NEEDS_PIVOT
-                    return TaskStatus.FAILED
+                    detail_reason = str(
+                        getattr(res, "error", "") or getattr(res, "summary", "") or res.status or "no finding confirmed"
+                    ).strip()
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"researcher failed: {detail_reason}",
+                    )
                 finally:
                     if proxy_started:
                         pm.stop_proxy(case_dir, state_dir=proxy_state_dir)
@@ -624,15 +813,34 @@ def _build_task_runner(
             if task.role == Role.FIXER:
                 fdir = _first_finding_dir(case_dir)
                 if fdir is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "fixer missing finding packet directory",
+                    )
                 finding = finding_packet.load_finding(case_dir, fdir.name)
                 if finding is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"fixer could not load valid finding.json in {fdir.name}",
+                    )
                 target_asset = _case_target_asset(metadata, finding)
                 pinned_ref = _resolve_pinned_ref(case_dir, metadata, target_asset, finding)
                 repo_dir = _resolve_repo_dir(ws, case_dir, metadata, target_asset, finding)
-                if repo_dir is not None and pinned_ref:
-                    await pipeline.fixer.run(
+                skip_reasons: list[str] = []
+                if repo_dir is None:
+                    skip_reasons.append("repo_dir unavailable")
+                if not pinned_ref:
+                    skip_reasons.append("pinned_ref unavailable")
+                if skip_reasons:
+                    _record_task_note(
+                        task.task_id,
+                        f"fixer skipped: {', '.join(skip_reasons)}; continuing to report writer",
+                        event_kind="fixer_skipped",
+                    )
+                else:
+                    fix_result = await pipeline.fixer.run(
                         fdir,
                         repo_dir=repo_dir,
                         finding_id=fdir.name,
@@ -641,6 +849,15 @@ def _build_task_runner(
                         case_id=task.case_id,
                         task_id=task.task_id,
                     )
+                    skipped_reason = str(
+                        getattr(fix_result, "skipped_reason", "") or ""
+                    ).strip()
+                    if skipped_reason:
+                        _record_task_note(
+                            task.task_id,
+                            f"fixer skipped: {skipped_reason}; continuing to report writer",
+                            event_kind="fixer_skipped",
+                        )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -649,19 +866,35 @@ def _build_task_runner(
                     priority=task.priority,
                     ev_score=task.ev_score,
                 )
-                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    "failed to queue report writer task after fixer stage",
+                )
 
             if task.role == Role.REPORT_WRITER:
                 fdir = _first_finding_dir(case_dir)
                 if fdir is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "report writer missing finding packet directory",
+                    )
                 finding = finding_packet.load_finding(case_dir, fdir.name)
                 if finding is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"report writer could not load valid finding.json in {fdir.name}",
+                    )
                 details = _load_program_details_from_store(store)
                 detail = details.get(case.program_key)
                 if detail is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        f"report writer missing program detail for {case.program_key!r}",
+                    )
                 raw_finding = _read_finding_json(fdir)
                 fix_record = None
                 if (fdir / fix_guard.FIX_NAME).exists():
@@ -677,7 +910,11 @@ def _build_task_runner(
                 )
                 researcher_task = _find_role_task(task.case_id, Role.RESEARCHER)
                 if researcher_task is None:
-                    return TaskStatus.FAILED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "report writer missing researcher task for reviewer lineage",
+                    )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -686,12 +923,20 @@ def _build_task_runner(
                     priority=task.priority,
                     ev_score=task.ev_score,
                 )
-                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    "failed to queue reviewer task after report writer stage",
+                )
 
             if task.role == Role.REVIEWER:
                 fdir = _first_finding_dir(case_dir)
                 if fdir is None:
-                    return TaskStatus.BLOCKED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        "reviewer blocked: no finding packet found",
+                    )
                 raw_finding = _read_finding_json(fdir)
                 researcher_family = str(metadata.get("researcher_family") or "").strip()
                 if not researcher_family:
@@ -738,8 +983,43 @@ def _build_task_runner(
                         priority=task.priority,
                         ev_score=task.ev_score,
                     )
-                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
-                return TaskStatus.BLOCKED
+                    return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "failed to queue post-review task after review pass",
+                    )
+                verdict = str(getattr(rev, "verdict", "") or "unknown").strip().lower()
+                review_record = getattr(rev, "review_record", None)
+                notes = ""
+                decision = ""
+                if isinstance(review_record, Mapping):
+                    notes = str(
+                        review_record.get("notes")
+                        or review_record.get("reason")
+                        or ""
+                    ).strip()
+                    decision = str(review_record.get("decision") or "").strip()
+                elif review_record is not None:
+                    notes = str(
+                        getattr(review_record, "notes", "")
+                        or getattr(review_record, "reason", "")
+                        or ""
+                    ).strip()
+                    decision = str(getattr(review_record, "decision", "") or "").strip()
+                if not notes and not decision:
+                    notes = str(
+                        getattr(rev, "notes", "") or getattr(rev, "reason", "") or ""
+                    ).strip()
+                detail = notes or "no review notes recorded"
+                parts = [f"reviewer blocked: verdict={verdict}"]
+                if decision:
+                    parts.append(f"decision={decision}")
+                parts.append(detail)
+                return _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.BLOCKED,
+                    "; ".join(parts[:2]) + ": " + parts[2],
+                )
 
             if task.role == Role.SECOND_OPINION:
                 if not second_opinion_required:
@@ -748,7 +1028,11 @@ def _build_task_runner(
                     reviewer_task = _find_role_task(task.case_id, Role.REVIEWER)
                     parent_id = reviewer_task.task_id if reviewer_task is not None else task.parent_id
                     if parent_id is None:
-                        return TaskStatus.BLOCKED
+                        return _settle_task_with_reason(
+                            task.task_id,
+                            TaskStatus.BLOCKED,
+                            "second opinion skipped: missing reviewer parent task for submitter",
+                        )
                     queued = _queue_task(
                         task.case_id,
                         case_dir,
@@ -757,10 +1041,18 @@ def _build_task_runner(
                         priority=task.priority,
                         ev_score=task.ev_score,
                     )
-                    return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                    return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.FAILED,
+                        "failed to queue submitter after legacy second-opinion skip",
+                    )
                 fdir = _first_finding_dir(case_dir)
                 if fdir is None:
-                    return TaskStatus.BLOCKED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        "second opinion blocked: no finding packet found",
+                    )
                 reviewer_family = ""
                 review_path = fdir / "review.json"
                 if review_path.is_file() and not review_path.is_symlink():
@@ -771,7 +1063,11 @@ def _build_task_runner(
                     if isinstance(review_data, Mapping):
                         reviewer_family = str(review_data.get("reviewer_family") or "").strip()
                 if not reviewer_family:
-                    return TaskStatus.BLOCKED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        "second opinion blocked: missing reviewer_family (reviewer family) in review.json",
+                    )
                 try:
                     sec = await pipeline.second_opinion.run(
                         case_dir,
@@ -780,13 +1076,52 @@ def _build_task_runner(
                         case_id=task.case_id,
                         task_id=task.task_id,
                     )
-                except Exception:
-                    return TaskStatus.BLOCKED
+                except Exception as exc:
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        f"second opinion blocked: {type(exc).__name__}: {exc}",
+                    )
                 if not getattr(sec, "concurring_families", None):
-                    return TaskStatus.BLOCKED
+                    opinions = getattr(sec, "opinions", None) or ()
+                    dissent_parts: list[str] = []
+                    if isinstance(opinions, (list, tuple)):
+                        for opinion in opinions:
+                            if not isinstance(opinion, Mapping):
+                                continue
+                            verdict = str(opinion.get("verdict") or "").strip()
+                            family = str(
+                                opinion.get("family") or opinion.get("model") or ""
+                            ).strip()
+                            if verdict and verdict.upper() != "CONCUR":
+                                detail = str(
+                                    opinion.get("reason")
+                                    or opinion.get("notes")
+                                    or ""
+                                ).strip()
+                                part = f"{family or 'model'}={verdict}"
+                                if detail:
+                                    part += f" ({detail})"
+                                dissent_parts.append(part)
+                    message = "second opinion blocked: non-concurrence (no concurring families)"
+                    if dissent_parts:
+                        message += f"; dissent: {', '.join(dissent_parts)}"
+                    else:
+                        reason = str(getattr(sec, "reason", "") or "").strip()
+                        if reason:
+                            message += f"; reason: {reason}"
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        message,
+                    )
                 reviewer_task = _find_role_task(task.case_id, Role.REVIEWER)
                 if reviewer_task is None:
-                    return TaskStatus.BLOCKED
+                    return _settle_task_with_reason(
+                        task.task_id,
+                        TaskStatus.BLOCKED,
+                        "second opinion blocked: missing reviewer task for submitter lineage",
+                    )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -795,7 +1130,11 @@ def _build_task_runner(
                     priority=task.priority,
                     ev_score=task.ev_score,
                 )
-                return TaskStatus.DONE if queued is not None else TaskStatus.FAILED
+                return TaskStatus.DONE if queued is not None else _settle_task_with_reason(
+                    task.task_id,
+                    TaskStatus.FAILED,
+                    "failed to queue submitter task after second opinion concurred",
+                )
 
             if task.role == Role.SUBMITTER:
                 # Never infer a recipient or choose the first finding for the owner.
@@ -810,11 +1149,19 @@ def _build_task_runner(
                 )
                 return TaskStatus.BLOCKED
 
-            return TaskStatus.FAILED
+            return _settle_task_with_reason(
+                task.task_id,
+                TaskStatus.FAILED,
+                f"unhandled role outcome for {task.role.value}",
+            )
         except asyncio.CancelledError:
             raise
-        except Exception:
-            return TaskStatus.FAILED
+        except Exception as exc:
+            return _settle_task_with_reason(
+                task.task_id,
+                TaskStatus.FAILED,
+                f"unexpected runtime error: {type(exc).__name__}: {exc}",
+            )
 
     return _run_task
 

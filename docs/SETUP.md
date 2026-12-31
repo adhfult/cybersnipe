@@ -35,8 +35,10 @@ non-reviewer model families and fails closed on errors, dissent or insufficient
 consensus. Use the **Autonomy** page to
 **Start** or **Stop** an autonomous campaign
 and watch the live activity log, task/finding metrics and **Findings** page.
-Public report submission is never autonomous and always requires explicit
-per-report owner approval.
+The Autonomy progress card shows the active cycle/phase while running, the last
+cycle's counts and errors, rejected/skipped lead reasons, failed or blocked
+task details and blocked/no-progress notes. Public report submission is never
+autonomous and always requires explicit per-report owner approval.
 
 The same launcher runs the full CLI:
 
@@ -149,8 +151,22 @@ persists the dispatch gate check/enable state. Safe defaults stay
 `allow_active_testing_default: false`. Discovery lanes/caps are configured in
 the optional `discovery:` section of `config/pipeline.yaml`; source assets
 require exact pinned refs (tag/commit) via `pinned_refs` and unpinned assets
-fail closed. Public report submission is never autonomous and always requires
-owner approval.
+fail closed. Unpinned source leads are rejected during qualification before
+enqueue with an actionable reason naming the missing pinned refs, so they show
+up in the cycle report and **Autonomy** page instead of failing silently later.
+
+While a cycle is running, the campaign log and state record its current phase
+and refresh the heartbeat as the cycle advances, and `campaign-status` exposes
+the active cycle/phase and heartbeat alongside `last_cycle`, `last_status` and
+`last_error`. If a campaign is running but producing no cases or findings, check
+the desktop **Autonomy** progress card for the active phase, previous/last cycle
+counts and errors, rejected/skipped lead reasons, and blocked/no-progress notes;
+failed and blocked tasks list their recorded error reason. From the CLI use
+`campaign-status --json` or `state/campaign.log` for the same details. A Scout
+case with no selected program now reports its blocked reason instead of ending
+as a silent `done`, and stale completed cases no longer keep blocking their
+target from new leads. Public report submission is never autonomous and always
+requires owner approval.
 
 Tracks 1–3 below are for legacy Hermes profile installs (`profiles/`,
 `install.sh`, `sync_profiles.sh`) and keep cron paused and live dispatch off by

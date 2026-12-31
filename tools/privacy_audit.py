@@ -46,7 +46,7 @@ _REVIEWED = {
     "tests/test_registry_guard.py":
         ("d920b155ac85440ea5514b4020d0c196468f3ca14d47ba81d34fd65ecddb4b5e", "embedded URL credentials"),
     "tests/test_discovery_and_sdks.py":
-        ("5cf7fba756a2b0d239c69edd7a1a01b2c2954c4c9905c8896975067950244f10", "personal email"),
+        ("a91eea2cea59a730505f3661d083d80199af184b9e5345e832901022d4b792ee", "personal email"),
 }
 
 
