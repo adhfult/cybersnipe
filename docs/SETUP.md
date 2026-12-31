@@ -19,11 +19,13 @@ persisted in `~/.cybersnipe/workspace.json`). Use the GUI **Setup** page to
 configure providers, models and roles, platforms and rules, discovery lanes and
 API keys; **Add provider** has presets for OpenAI, OpenCode, OpenCode Go,
 RouterPlus and custom OpenAI-compatible endpoints. Keys are stored only in the
-workspace `.env` (mode `0600`), never in YAML. No local server or local
-AI/model is required: the default example routing uses cloud providers, local
-`llama.cpp` (`local_llama_server`) is optional and used only if the operator
-configures and runs it, and unused or optional providers do not block
-readiness. Use the **Autonomy** page to
+workspace `.env` (mode `0600`), never in YAML. No local server, local AI/model
+or provider key is required for a clean workspace: the example routing starts
+with no active providers or role assignments, so setup needs no provider
+account and emits no provider-key warnings. Provider examples in
+`config/routing.example.yaml`, including optional local `llama.cpp`
+(`local_llama_server`), are commented and used only if the operator configures
+them; unused or optional providers do not block readiness. Use the **Autonomy** page to
 **Start** or **Stop** an autonomous campaign
 and watch the live activity log, task/finding metrics and **Findings** page.
 Public report submission is never autonomous and always requires explicit
@@ -50,10 +52,12 @@ or, after an editable `pip install -e .`,
 `config/prompts/` (`jobs/*.md`, `families/*.md`), creates `.env.example` with
 variable names only and `prompts/`. It never creates `.env`, never overwrites
 existing files, supports `--dry-run` and `--json`, writes no secrets, leaves
-dispatch and active testing off, and does not create `state/`. The workspace
-`.env` is loaded by the GUI and direct CLI (existing environment variables take
-precedence), and systemd units also load it via `EnvironmentFile`; never commit
-real values.
+dispatch and active testing off, and does not create `state/`. The example
+routing starts unassigned, so setup needs no provider key, and `.env.example`
+lists only variables referenced by the workspace's active configuration. The
+workspace `.env` is loaded by the GUI and direct CLI (existing environment
+variables take precedence), and systemd units also load it via
+`EnvironmentFile`; never commit real values.
 
 Where settings live in the workspace:
 
@@ -61,15 +65,17 @@ Where settings live in the workspace:
   environment variables named by `api_key_env` (for example
   `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
   `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional
-  local `llama.cpp` needs no key. No local server or local AI/model is required.
-  The default example routing uses cloud providers; `local_llama_server` is
-  commented and used only if the operator configures and runs it, and unused
-  or optional providers do not block readiness. `config/routing.example.yaml`
-  includes commented examples for OpenAI, OpenCode, OpenCode Go, RouterPlus and
-  custom OpenAI-compatible endpoints, and the GUI **Setup** page provides
-  presets for them (OpenCode Go adds `x-opencode-session` automatically). The
-  GUI writes keys only to the workspace `.env` (mode `0600`). Never put
-  secrets in YAML.
+  local `llama.cpp` needs no key. No local server, local AI/model or provider
+  key is required for a clean workspace: the example routing starts with no
+  active providers or role assignments. `config/routing.example.yaml` includes
+  commented provider examples for OpenAI, Anthropic, Google Gemini, DeepSeek,
+  OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible
+  endpoints and optional `local_llama_server`; examples are used only if the
+  operator configures them, and unused or optional providers do not block
+  readiness. The GUI **Setup** page provides presets for OpenAI, OpenCode,
+  OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints (OpenCode Go
+  adds `x-opencode-session` automatically) and writes keys only to the
+  workspace `.env` (mode `0600`). Never put secrets in YAML.
 - `config/harnesses.yaml`: execution harnesses (`native` default, `hermes`,
   `opencode`, `acp_t3`, `generic_cli`) and `mcp_server` tools including
   `browser_job`. External CLIs and accounts are installed separately and stay
@@ -83,11 +89,14 @@ Where settings live in the workspace:
   `cron_paused: true`, `allow_active_testing_default: false`), optional
   `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets,
   concurrency and notifications.
-- `.env.example`: generated template of variable names only; `setup` never
-  creates `.env`. Copy it to a private `.env` (mode `0600`). The GUI and direct
-  CLI load the workspace `.env` (existing environment variables take
-  precedence), and systemd units in `ops/systemd/` load
-  `~/bounty-workspace/.env` via `EnvironmentFile`; never commit real values.
+- `.env.example`: generated template of variable names only for variables
+  referenced by the workspace configuration; `setup` never creates `.env`.
+  With the unassigned example routing it lists only platform and notification
+  variables, not provider keys. Copy it to a private `.env` (mode `0600`) and
+  add only the keys you configure. The GUI and direct CLI load the workspace
+  `.env` (existing environment variables take precedence), and systemd units in
+  `ops/systemd/` load `~/bounty-workspace/.env` via `EnvironmentFile`; never
+  commit real values.
 - `prompts/` or `config/prompts/`: prompt overlays. `setup` seeds
   `config/prompts/` from the packaged overlays and keeps any existing files;
   add or edit local overlays there or in `prompts/`; `prompt show` previews

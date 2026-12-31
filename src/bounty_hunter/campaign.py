@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
-from bounty_hunter.core.config import inspect_loaded
+from bounty_hunter.core.config import inspect_loaded, is_legacy_sample_routing
 from bounty_hunter.core.config_io import load_yaml_file
 from bounty_hunter.core.diagnostics import dispatch_marker, dispatch_policy
 from bounty_hunter.core.models import (
@@ -987,6 +987,7 @@ def campaign_status(ws) -> dict[str, Any]:
     providers: list[dict[str, Any]] = []
     provider_state: dict[str, tuple[bool, bool]] = {}
     missing: set[str] = set()
+    legacy_sample = is_legacy_sample_routing(root)
     providers_cfg = routing.get("providers") if isinstance(routing.get("providers"), Mapping) else {}
     for name, pcfg in providers_cfg.items():
         if not isinstance(pcfg, Mapping):
@@ -996,7 +997,7 @@ def campaign_status(ws) -> dict[str, Any]:
         env_name = str(pcfg.get("api_key_env") or "").strip()
         local = bool(pcfg.get("local", False))
         configured = bool(local) or (bool(env_name) and bool(str(combined.get(env_name, "")).strip()))
-        if referenced and not local and env_name and not configured:
+        if referenced and not local and env_name and not configured and not legacy_sample:
             missing.add(env_name)
         provider_state[provider_name] = (local, configured)
         providers.append(
@@ -1206,6 +1207,7 @@ def campaign_status(ws) -> dict[str, Any]:
         "providers": providers,
         "roles": roles,
         "missing_env": sorted(missing),
+        "sample_routing": legacy_sample,
         "platforms_enabled": platforms_enabled,
         "controls": controls,
         "dispatch_gate": dispatch_gate,

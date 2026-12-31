@@ -505,12 +505,16 @@ def test_desktop_initialization_starts_without_providers(tmp_path):
     assert not ui.uses_example_routing(ws)
     state = ui.build_provider_editor_state(ws)
     assert not state["providers"]
+    assert state["failures"] == 0 and state["warnings"] == 0 and state["missing_env"] == []
     assert not _autonomy_view().readiness(state)["ready"]
-    readiness = _autonomy_view().readiness(ui.workspace_status(ws))
+    status = ui.workspace_status(ws)
+    assert status["config"]["failures"] == 0 and status["config"]["warnings"] == 0
+    assert status["missing_env"] == []
+    readiness = _autonomy_view().readiness(status)
     assert not readiness["ready"]
     assert any("Add at least one model provider" in line for line in readiness["blockers"])
     assert any("Assign model roles" in line for line in readiness["blockers"])
-    assert any("second_opinion" in line for line in readiness["blockers"])
+    assert not any("second_opinion" in line for line in readiness["blockers"])
     assert not any("Fix 1 configuration failure(s)" in line for line in readiness["blockers"])
 
 
@@ -696,6 +700,30 @@ def test_workspace_ui_env_secret_mode_and_not_in_yaml(tmp_path, monkeypatch):
         monkeypatch.delenv(env_name, raising=False)
     ws = tmp_path / "workspace"
     assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    workspace_ui.save_provider_settings(
+        ws,
+        {
+            "deepseek": {
+                "type": "openai_compat",
+                "base_url": "https://api.deepseek.com/v1",
+                "family": "deepseek",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "local": False,
+            },
+            "openrouter": {
+                "type": "openai_compat",
+                "base_url": "https://openrouter.ai/api/v1",
+                "family": "openrouter",
+                "api_key_env": "OPENROUTER_API_KEY",
+                "local": False,
+            },
+        },
+        {
+            "planner": {"provider": "deepseek", "model": "deepseek-reasoner"},
+            "researcher": {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+        },
+        {},
+    )
     state = workspace_ui.build_provider_editor_state(ws)
     providers = {item["name"]: item for item in state["providers"]}
     assert "local_llama_server" not in providers
@@ -816,6 +844,20 @@ def test_workspace_ui_provider_and_role_save_preserves_sections(tmp_path):
     workspace_ui = _workspace_ui()
     ws = tmp_path / "workspace"
     assert workspace_ui.initialize_workspace(ws)["ok"] is True
+    workspace_ui.save_provider_settings(
+        ws,
+        {
+            "deepseek": {"type": "openai_compat", "base_url": "https://api.deepseek.com/v1",
+                         "family": "deepseek", "api_key_env": "DEEPSEEK_API_KEY", "local": False},
+            "openrouter": {"type": "openai_compat", "base_url": "https://openrouter.ai/api/v1",
+                           "family": "openrouter", "api_key_env": "OPENROUTER_API_KEY", "local": False},
+        },
+        {"second_opinion": {"candidates": [
+            {"provider": "deepseek", "model": "deepseek-reasoner"},
+            {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+        ]}},
+        {},
+    )
     before = workspace_ui.read_routing(ws)
     state = workspace_ui.save_provider_settings(
         ws,
@@ -875,6 +917,20 @@ def test_workspace_ui_provider_editor_referenced_flags_and_missing_env(tmp_path,
     workspace_ui.save_provider_settings(
         ws,
         {
+            "deepseek": {
+                "type": "openai_compat",
+                "base_url": "https://api.deepseek.com/v1",
+                "family": "deepseek",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "local": False,
+            },
+            "openrouter": {
+                "type": "openai_compat",
+                "base_url": "https://openrouter.ai/api/v1",
+                "family": "openrouter",
+                "api_key_env": "OPENROUTER_API_KEY",
+                "local": False,
+            },
             "unused_cloud": {
                 "type": "openai_compat",
                 "base_url": "https://unused.example.test/v1",
@@ -890,7 +946,10 @@ def test_workspace_ui_provider_editor_referenced_flags_and_missing_env(tmp_path,
                 "local": True,
             },
         },
-        {},
+        {
+            "planner": {"provider": "deepseek", "model": "deepseek-reasoner"},
+            "researcher": {"provider": "openrouter", "model": "qwen/qwen3-coder"},
+        },
         {},
     )
 
@@ -1613,7 +1672,7 @@ def test_desktop_empty_model_summary_does_not_enable_work(tmp_path):
     assert any("No provider selected" in note for note in notes)
     assert not any(d.get("file") == "routing" for d in visible)
     assert not _autonomy_view().readiness(editor)["ready"]
-    assert editor["failures"] >= 1
+    assert editor["failures"] == 0 and editor["warnings"] == 0
     assert not ui.read_routing(ws)["providers"]
 
 

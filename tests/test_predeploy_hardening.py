@@ -81,30 +81,35 @@ class PreDeployHardeningTests(unittest.TestCase):
             ws = Path(tmp)
             cfg = load_workspace_config(ws, allow_example_fallback=True)
             example_providers = cfg.routing.get("providers", {})
-            self.assertNotIn("local_llama_server", example_providers)
-            for name in ("deepseek", "openrouter", "anthropic", "gemini"):
-                self.assertIn(name, example_providers)
+            self.assertEqual(example_providers, {})
             self.assertEqual(cfg.routing["roles"]["lead_analyst"]["escalate_to"], "planner")
+            self.assertEqual(cfg.routing["roles"]["second_opinion"]["min_distinct_families"], 2)
             self.assertEqual(cfg.max_concurrent_workers, 4)
 
-            # Verify stdlib YAML fallback parses our example routing YAML cleanly
+            # Verify stdlib YAML fallback parses our unassigned example routing cleanly.
             repo_routing = Path(__file__).resolve().parents[1] / "config" / "routing.example.yaml"
             routing_text = repo_routing.read_text(encoding="utf-8")
             parsed = _stdlib_yaml_load(routing_text)
-            self.assertNotIn("local_llama_server", parsed["providers"])
-            self.assertIn("deepseek", parsed["providers"])
-            self.assertIn("openrouter", parsed["providers"])
-            # The local server remains available only as a commented optional example.
-            local_lines = [line for line in routing_text.splitlines() if "local_llama_server" in line]
-            self.assertTrue(local_lines)
-            self.assertTrue(all(line.lstrip().startswith("#") for line in local_lines), local_lines)
+            self.assertEqual(parsed["providers"], {})
+            self.assertIn("openrouter", routing_text)
+            self.assertIn("deepseek", routing_text)
+            # Provider examples remain commented optional entries, not requirements.
+            for name in ("local_llama_server", "openrouter", "deepseek"):
+                lines = [line for line in routing_text.splitlines() if name in line]
+                self.assertTrue(lines)
+                self.assertTrue(all(line.lstrip().startswith("#") for line in lines), lines)
             self.assertEqual(parsed["roles"]["lead_analyst"]["escalate_to"], "planner")
-            self.assertEqual(len(parsed["roles"]["second_opinion"]["candidates"]), 2)
+            self.assertNotIn("provider", parsed["roles"]["scout"])
+            self.assertNotIn("candidates", parsed["roles"]["second_opinion"])
 
-            # Default example configs must have ZERO 'fail' diagnostics
-            diags = validate_configs(ws, allow_example_fallback=True, env={"DEEPSEEK_API_KEY": "x", "ANTHROPIC_API_KEY": "x", "GEMINI_API_KEY": "x", "OPENROUTER_API_KEY": "x"})
+            # Clean example configs need no provider keys and emit no warnings or failures.
+            diags = validate_configs(ws, allow_example_fallback=True, env={})
             fails = [d for d in diags if d.level == "fail"]
+            warns = [d for d in diags if d.level == "warn"]
             self.assertEqual(fails, [], f"unexpected config failures: {fails}")
+            self.assertEqual(warns, [], f"unexpected config warnings: {warns}")
+            self.assertFalse(any("DEEPSEEK_API_KEY" in d.message or "OPENROUTER_API_KEY" in d.message
+                                 for d in diags))
 
     def test_validate_configs_and_doctor_recognize_workspace_dotenv_keys(self) -> None:
         key = "CYBER_DOTENV_API_KEY"

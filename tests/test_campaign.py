@@ -44,6 +44,57 @@ def _setup_workspace(tmp_path: Path, *, pins: bool = False) -> Path:
     return ws
 
 
+def _write_sample_routing(ws: Path) -> None:
+    (ws / "config" / "routing.yaml").write_text(
+        "providers:\n"
+        "  openrouter:\n"
+        "    type: openai_compat\n"
+        "    base_url: https://openrouter.ai/api/v1\n"
+        "    api_key_env: OPENROUTER_API_KEY\n"
+        "    family: openrouter\n"
+        "    local: false\n"
+        "  deepseek:\n"
+        "    type: openai_compat\n"
+        "    base_url: https://api.deepseek.com/v1\n"
+        "    api_key_env: DEEPSEEK_API_KEY\n"
+        "    family: deepseek\n"
+        "    local: false\n"
+        "  anthropic:\n"
+        "    type: anthropic\n"
+        "    base_url: https://api.anthropic.com\n"
+        "    api_key_env: ANTHROPIC_API_KEY\n"
+        "    family: anthropic\n"
+        "    local: false\n"
+        "  gemini:\n"
+        "    type: gemini\n"
+        "    base_url: https://generativelanguage.googleapis.com\n"
+        "    api_key_env: GEMINI_API_KEY\n"
+        "    family: gemini\n"
+        "    local: false\n"
+        "roles:\n"
+        "  scout:\n"
+        "    provider: openrouter\n"
+        "    model: qwen/qwen3-coder\n"
+        "  planner:\n"
+        "    provider: deepseek\n"
+        "    model: deepseek-reasoner\n"
+        "  reviewer:\n"
+        "    provider: gemini\n"
+        "    model: gemini-2.5-pro\n"
+        "  researcher:\n"
+        "    provider: anthropic\n"
+        "    model: claude-sonnet-4\n"
+        "  second_opinion:\n"
+        "    candidates:\n"
+        "      - provider: deepseek\n"
+        "        model: deepseek-reasoner\n"
+        "      - provider: openrouter\n"
+        "        model: qwen/qwen3-coder\n"
+        "    min_distinct_families: 2\n",
+        encoding="utf-8",
+    )
+
+
 async def _done_runner(_task):
     return TaskStatus.DONE
 
@@ -157,6 +208,7 @@ def test_campaign_status_is_read_only_on_empty_workspace(tmp_path: Path) -> None
 
 def test_campaign_status_reports_config_and_providers_without_secrets(tmp_path: Path) -> None:
     ws = _setup_workspace(tmp_path)
+    _write_sample_routing(ws)
     (ws / ".env").write_text(
         "DEEPSEEK_API_KEY=fake-deepseek-value\n"
         "OPENROUTER_API_KEY=fake-openrouter-value\n"
@@ -199,6 +251,7 @@ def test_campaign_status_unreferenced_providers_do_not_block_readiness(
     tmp_path: Path, monkeypatch
 ) -> None:
     ws = _setup_workspace(tmp_path)
+    _write_sample_routing(ws)
     (ws / ".env").write_text(
         "DEEPSEEK_API_KEY=fake-deepseek-value\n"
         "OPENROUTER_API_KEY=fake-openrouter-value\n"
@@ -262,6 +315,7 @@ def test_campaign_status_platform_tokens_are_optional_with_free_sources(
     for env_name in ("H1_API_TOKEN", "BUGCROWD_API_TOKEN", "INTIGRITI_PAT", "YESWEHACK_PAT"):
         monkeypatch.delenv(env_name, raising=False)
     ws = _setup_workspace(tmp_path)
+    _write_sample_routing(ws)
     (ws / ".env").write_text(
         "DEEPSEEK_API_KEY=fake-deepseek-value\n"
         "OPENROUTER_API_KEY=fake-openrouter-value\n"

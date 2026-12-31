@@ -18,15 +18,20 @@
 - Add a desktop tour, offline example, [contributor guide](CONTRIBUTING.md)
   and [private disclosure instructions](SECURITY.md).
 
-- Make local `llama.cpp` (`local_llama_server`) optional: no local server or
-  local AI/model is required, default example routing uses cloud providers, and
-  unused or optional providers do not block readiness for cloud-only
-  workspaces.
+- Start example routing with no active providers or role assignments so clean
+  CLI and desktop workspaces require no provider credentials and emit no
+  provider-key warnings. Provider and role examples, including optional local
+  `llama.cpp` (`local_llama_server`), remain commented. Generate `.env.example`
+  from variables referenced by active workspace configuration instead of
+  listing preset provider keys; recognize untouched legacy sample routing files
+  without warning about their unset example keys while keeping explicitly
+  configured providers fail-closed. Unused or optional providers do not block
+  readiness.
 - Add provider presets and API-key options for OpenAI, OpenCode, OpenCode Go,
   RouterPlus and custom OpenAI-compatible endpoints in desktop Setup and
   commented `config/routing.example.yaml` examples, with optional
   `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY` and
-  `OPENAI_COMPAT_API_KEY` entries in `.env.example`.
+  `OPENAI_COMPAT_API_KEY` entries available through Setup.
 - Add the desktop product workflow: workspace onboarding with a persisted
   preference (`~/.cybersnipe/workspace.json`), Setup for providers, API keys
   (stored only in the workspace `.env`, mode `0600`), roles, pipeline rules and

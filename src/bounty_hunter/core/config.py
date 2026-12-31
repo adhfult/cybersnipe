@@ -1,7 +1,9 @@
 """Validation and the public configuration API."""
 
+import hashlib
 import importlib
 import os
+import stat
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -9,6 +11,30 @@ from .capabilities import capability_counts
 from .policy import limits
 from .config_io import _stdlib_yaml_load, load_yaml_file
 from .settings import ConfigDiagnostic, LoadedConfig, default_repo_root, load_workspace_config
+
+# Exact byte hashes of sample routing files shipped in earlier releases. Those
+# workspaces keep their sample assignments but do not warn about sample keys.
+_LEGACY_SAMPLE_ROUTING_SHA256 = frozenset({
+    "56d50da01414403a102dc39cfc3ae969cd06223ffa17447cdade70922388703a",
+    "b857c86d9ff83303c0f35ef4a23c480abcdb9a51a17ab291acfc26bf74bb3c8c",
+})
+
+
+def is_legacy_sample_routing(workspace: Path) -> bool:
+    """Return True only for an untouched sample routing file from an older release."""
+    config_dir = Path(workspace) / "config"
+    for name in ("routing.yaml", "routing.json"):
+        path = config_dir / name
+        try:
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if digest in _LEGACY_SAMPLE_ROUTING_SHA256:
+            return True
+    return False
 
 
 def _validation_environ(workspace: Path, env: Optional[Mapping[str, str]]) -> Mapping[str, str]:
@@ -153,13 +179,32 @@ def _provider_references(role: Mapping):
                 yield label, str(entry["provider"])
 
 
+def _routing_has_assignments(roles: Mapping) -> bool:
+    for role in roles.values():
+        if not isinstance(role, Mapping):
+            continue
+        if role.get("provider") or role.get("model") or role.get("family"):
+            return True
+        for key in ("candidates", "fallbacks"):
+            entries = role.get(key)
+            if isinstance(entries, Mapping):
+                if entries:
+                    return True
+            elif isinstance(entries, (list, tuple)) and entries:
+                return True
+    return False
+
+
 def _validate_routing(cfg: LoadedConfig, environ: Mapping[str, str]) -> list[ConfigDiagnostic]:
     providers = cfg.routing.get("providers", {})
     roles = cfg.routing.get("roles", {})
     diagnostics = []
-    if not providers:
+    has_assignments = _routing_has_assignments(roles)
+    unassigned = not providers and not has_assignments
+    legacy_sample = is_legacy_sample_routing(cfg.workspace)
+    if not providers and not unassigned:
         diagnostics.append(ConfigDiagnostic("warn", "routing", "no providers configured"))
-    if not roles:
+    if not roles and not unassigned:
         diagnostics.append(ConfigDiagnostic("warn", "routing", "no roles configured"))
 
     referenced = set()
@@ -185,11 +230,13 @@ def _validate_routing(cfg: LoadedConfig, environ: Mapping[str, str]) -> list[Con
         if not provider or provider.get("local"):
             continue
         key = str(provider.get("api_key_env") or "").strip()
+        if legacy_sample:
+            continue
         if key and not str(environ.get(key, "")).strip():
             msg = f"provider {name!r} expects env var {key} (currently unset)"
             diagnostics.append(ConfigDiagnostic("warn", "routing", msg))
     opinion = roles.get("second_opinion")
-    if isinstance(opinion, Mapping):
+    if isinstance(opinion, Mapping) and has_assignments:
         diagnostics.extend(_validate_families(opinion, providers))
     return diagnostics
 

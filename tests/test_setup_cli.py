@@ -78,6 +78,9 @@ def test_setup_creates_examples_and_env_template(tmp_path, capsys):
         "OPENCODE_API_KEY",
         "ROUTERPLUS_API_KEY",
         "OPENAI_COMPAT_API_KEY",
+    ):
+        assert f"{name}=" not in env_text
+    for name in (
         "H1_API_TOKEN",
         "BUGCROWD_API_TOKEN",
         "INTIGRITI_PAT",
@@ -99,6 +102,19 @@ def test_setup_creates_examples_and_env_template(tmp_path, capsys):
     assert cfg.pipeline["pipeline"]["dispatch_enabled"] is False
     assert cfg.pipeline["pipeline"]["cron_paused"] is True
     assert cfg.pipeline["pipeline"]["allow_active_testing_default"] is False
+    assert cfg.routing["providers"] == {}
+    assert all(
+        {"provider", "model", "candidates"}.isdisjoint(role)
+        for role in cfg.routing["roles"].values()
+    )
+
+    # A clean setup needs no provider credentials and emits no config warnings.
+    from bounty_hunter.core.config import validate_configs
+
+    diags = validate_configs(ws, env={})
+    assert [d for d in diags if d.level in ("fail", "warn")] == []
+    assert not any("DEEPSEEK_API_KEY" in d.message or "OPENROUTER_API_KEY" in d.message
+                   for d in diags)
 
 
 def test_setup_second_run_skips_and_preserves_edits(tmp_path, capsys):

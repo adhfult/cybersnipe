@@ -184,9 +184,11 @@ against the published checksum, extract or open it, and create a private
 workspace (default `~/bounty-workspace`). Then:
 
 1. Open **Setup** to configure providers, models and roles, platforms and
-   rules, and discovery lanes. **Add provider** includes presets for OpenAI,
-   OpenCode, OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints.
-   API keys are stored only in the workspace `.env` (mode `0600`).
+   rules, and discovery lanes. New workspaces start without providers or role
+   assignments, so offline work needs no provider key. **Add provider** includes
+   presets for OpenAI, OpenCode, OpenCode Go, RouterPlus and custom
+   OpenAI-compatible endpoints. API keys are stored only in the workspace
+   `.env` (mode `0600`).
 2. Open **Autonomy**, review the safeguards, and choose **Start** to run the
    autonomous campaign. Watch the live activity log, task/finding metrics and
    spending.
@@ -231,17 +233,21 @@ Or use the desktop launcher for the full CLI:
 `config/prompts/`, creates `.env.example` with variable names only and
 `prompts/`. It never creates `.env`, never overwrites existing files, supports
 `--dry-run` and `--json`, writes no secrets, leaves dispatch and active testing
-off, and does not create `state/`. Copy `.env.example` to a private `.env`
-(mode `0600`) and add provider keys, or enter them in the desktop **Setup**
-page. Never commit real values.
+off, and does not create `state/`. The example routing starts with no active
+providers or role assignments, so a clean setup needs no provider key and
+emits no provider-key warnings. `.env.example` lists only variables referenced
+by the workspace's enabled integrations; copy it to a private `.env` (mode
+`0600`) and add keys only for providers or integrations you configure, or
+enter provider keys in the desktop **Setup** page. Never commit real values.
 
 Configure model providers and per-role models in `config/routing.yaml`.
 Credentials are environment variables named by `api_key_env` (for example
 `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`). The
-default example routing uses cloud providers; optional local `llama.cpp`
-(`local_llama_server`) is used only if you configure and run it, and unused or
-optional providers do not block readiness. `second_opinion` requires at least
+`OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`). Provider
+and role examples, including optional local `llama.cpp`
+(`local_llama_server`), are commented in `config/routing.example.yaml`; they
+are used only after you configure them. Unused or optional providers do not
+block readiness. When roles are assigned, `second_opinion` requires at least
 two distinct non-reviewer model families. Use `prompt show` to preview composed
 per-role, per-model and per-job prompts.
 
