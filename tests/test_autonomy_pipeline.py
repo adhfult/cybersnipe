@@ -917,6 +917,15 @@ def test_full_autonomy_task_runner_progresses_and_never_submits(tmp_path: Path, 
 
         store.upsert_program = _aligned_upsert_program
 
+        # This progression test exercises the explicitly assigned second-opinion
+        # path; the shipped example routing leaves the role unassigned.
+        cfg.routing.setdefault("roles", {})["second_opinion"] = {
+            "provider": "deepseek",
+            "model": "deepseek-reasoner",
+            "family": "deepseek",
+            "min_distinct_families": 2,
+            "candidates": [{"provider": "openrouter", "model": "qwen/qwen3-coder"}],
+        }
         router = _progression_router()
         runner = cli._build_task_runner(
             ws,

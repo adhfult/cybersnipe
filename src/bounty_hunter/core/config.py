@@ -179,7 +179,10 @@ def _provider_references(role: Mapping):
                 yield label, str(entry["provider"])
 
 
-def _role_has_assignments(role: Mapping) -> bool:
+def role_has_assignments(role: object) -> bool:
+    """Return True only when *role* actually assigns a provider/model/family/candidate/fallback."""
+    if not isinstance(role, Mapping):
+        return False
     if role.get("provider") or role.get("model") or role.get("family"):
         return True
     for key in ("candidates", "fallbacks"):
@@ -190,6 +193,30 @@ def _role_has_assignments(role: Mapping) -> bool:
         elif isinstance(entries, (list, tuple)) and entries:
             return True
     return False
+
+
+# Backwards-compatible private alias used by validation internals.
+_role_has_assignments = role_has_assignments
+
+
+def routing_roles(routing: object) -> Mapping:
+    """Extract the role mapping from a routing mapping or ``LoadedConfig``."""
+    if not isinstance(routing, Mapping):
+        routing = getattr(routing, "routing", None)
+    if not isinstance(routing, Mapping):
+        return {}
+    roles = routing.get("roles")
+    return roles if isinstance(roles, Mapping) else {}
+
+
+def role_is_assigned(routing: object, role_name: str) -> bool:
+    """Return True iff *role_name* has real assignments in *routing* config."""
+    return role_has_assignments(routing_roles(routing).get(role_name))
+
+
+def second_opinion_is_assigned(routing: object) -> bool:
+    """Return True iff ``second_opinion`` is explicitly assigned in routing config."""
+    return role_is_assigned(routing, "second_opinion")
 
 
 def _routing_has_assignments(roles: Mapping) -> bool:

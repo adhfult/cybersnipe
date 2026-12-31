@@ -142,8 +142,8 @@ assets fail closed. Public report submission is never autonomous.
 | **Fixer** | Produces minimal patches and before/after tests, proving unfixed fails and patched passes offline when a source repository is fixable. |
 | **Report writer** | Runs duplicate searches across platform feeds, GitHub Advisories/Issues/PRs and OSV.dev, then writes platform-native drafts. |
 | **Independent reviewer** | Reproduces the finding in a read-only case sandbox, excludes the researcher's model family, rechecks scope and duplicates, and records a review decision. |
-| **Second opinion** | Runs parallel adversarial checks and fails closed unless at least two distinct non-reviewer model families agree without dissent. |
-| **Submitter (owner-gated)** | Defaults to inspect-and-draft only. Any public submission needs fresh verified cash/scope, complete evidence packet, fresh independent review, valid second opinion and a single-use `scope_hash`-bound owner approval. |
+| **Second opinion** | Optional. When unassigned, it is skipped after the reviewer PASS. When assigned, runs parallel adversarial checks and fails closed on errors, dissent or fewer than two distinct non-reviewer model families agreeing. |
+| **Submitter (owner-gated)** | Defaults to inspect-and-draft only. Any public submission needs fresh verified cash/scope, complete evidence packet, fresh independent review, a valid second opinion when `second_opinion` is assigned and a single-use `scope_hash`-bound owner approval. |
 
 Supporting modules include passive intel adapters (`crtsh`, `github_gitlab`,
 `nvd_epss`, `osv`, `wayback`, `sourcify_defillama`), discovery helpers
@@ -248,10 +248,12 @@ and role examples, including optional local `llama.cpp`
 (`local_llama_server`), are commented in `config/routing.example.yaml`; they
 are used only after you configure them. Unused or optional providers do not
 block readiness, and API keys/`api_key_env` are optional for keyless or local
-providers. Role assignments are optional, including `second_opinion`; if you
-assign `second_opinion`, it requires at least two distinct non-reviewer model
-families. Use `prompt show` to preview composed per-role, per-model and per-job
-prompts.
+providers. Role assignments are optional, including `second_opinion`. When
+`second_opinion` is unassigned it is skipped after the reviewer PASS and does
+not block campaigns, so one configured model provider/API key can start a
+campaign. When assigned, it requires at least two distinct non-reviewer model
+families and fails closed on errors, dissent or insufficient consensus. Use
+`prompt show` to preview composed per-role, per-model and per-job prompts.
 
 See the [setup guide](docs/SETUP.md) and
 [desktop and standalone guide](docs/STANDALONE.md) for the full workspace

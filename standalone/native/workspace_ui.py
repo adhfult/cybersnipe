@@ -186,6 +186,33 @@ def _ensure_private_dir(path: Path, mode: int = 0o700) -> None:
             raise ValueError("unable to secure private directory permissions") from exc
 
 
+def _same_open_file(info, opened) -> bool:
+    """Confirm an opened descriptor still matches the inspected path."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    if os.name == "posix":
+        try:
+            return bool(os.path.samestat(info, opened))
+        except (AttributeError, NotImplementedError, OSError, ValueError):
+            return False
+    # Windows-like filesystems can report st_nlink 0 or synthetic/zero
+    # st_dev/st_ino values and unreliable samestat results. Compare whatever
+    # stable identity fields are available, falling back to the file size.
+    dev_left = getattr(info, "st_dev", None)
+    dev_right = getattr(opened, "st_dev", None)
+    if dev_left not in (None, 0) and dev_right not in (None, 0) and dev_left != dev_right:
+        return False
+    ino_left = getattr(info, "st_ino", None)
+    ino_right = getattr(opened, "st_ino", None)
+    if ino_left not in (None, 0) and ino_right not in (None, 0):
+        return ino_left == ino_right
+    size_left = getattr(info, "st_size", None)
+    size_right = getattr(opened, "st_size", None)
+    if size_left is not None and size_right is not None:
+        return size_left == size_right
+    return True
+
+
 def _read_regular_bytes(path: Path, limit: int = 1024 * 1024) -> bytes:
     info = os.lstat(path)
     if stat.S_ISLNK(info.st_mode):
@@ -202,7 +229,7 @@ def _read_regular_bytes(path: Path, limit: int = 1024 * 1024) -> bytes:
         raise ValueError("unable to read file") from exc
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+        if not _same_open_file(info, opened):
             raise ValueError("file changed while opening")
         with os.fdopen(fd, "rb") as stream:
             fd = None
@@ -982,17 +1009,21 @@ def read_routing(ws) -> dict:
     return _read_yaml_file(directory / "routing.yaml", "routing configuration")
 
 
+def _write_routing_document(ws, data: dict) -> dict:
+    _require_mapping_section(data, "providers", entries_are_mappings=True)
+    _require_mapping_section(data, "roles", entries_are_mappings=True)
+    _check_no_secrets(data)
+    directory = _config_dir(ws, create=True)
+    _write_yaml_file(directory / "routing.yaml", data, "routing configuration")
+    return data
+
+
 def write_routing(ws, data) -> dict:
     if not isinstance(data, dict):
         raise ValueError("routing configuration must be a mapping")
     existing = read_routing(ws)
     merged = _deep_merge(existing, data)
-    _require_mapping_section(merged, "providers", entries_are_mappings=True)
-    _require_mapping_section(merged, "roles", entries_are_mappings=True)
-    _check_no_secrets(merged)
-    directory = _config_dir(ws, create=True)
-    _write_yaml_file(directory / "routing.yaml", merged, "routing configuration")
-    return merged
+    return _write_routing_document(ws, merged)
 
 
 # --- platforms.yaml --------------------------------------------------------
@@ -1390,43 +1421,58 @@ def save_provider_settings(ws, providers_patch, roles_patch, secrets_patch) -> d
                 continue
             value = patch[key]
             if value is None:
+                entry.pop(key, None)
+                if key == "provider":
+                    entry.pop("family", None)
                 continue
             text = str(value).strip()
             if any(char in text for char in ("\n", "\r", "\x00")):
                 raise ValueError("role settings must be one line")
             if not text:
+                entry.pop(key, None)
+                if key == "provider":
+                    entry.pop("family", None)
                 continue
             entry[key] = text
             direct_updated = True
-        if "candidates" in patch and patch["candidates"] is not None:
+        candidates_cleared = False
+        if "candidates" in patch:
             raw_candidates = patch["candidates"]
-            if not isinstance(raw_candidates, (list, tuple)):
-                raise ValueError("role candidates must be a list")
-            candidates_patch = []
-            for item in raw_candidates:
-                if not isinstance(item, dict):
-                    raise ValueError("role candidates must be mappings")
-                for key in item:
-                    if str(key).strip().casefold() in FORBIDDEN_SECRET_KEYS:
-                        raise ValueError("never store secrets in YAML")
-                provider = str(item.get("provider") or "").strip()
-                model = str(item.get("model") or "").strip()
-                family = str(item.get("family") or "").strip()
-                for text in (provider, model, family):
-                    if any(char in text for char in ("\n", "\r", "\x00")):
-                        raise ValueError("role settings must be one line")
-                if not provider:
-                    raise ValueError("role candidate provider is required")
-                candidate = {"provider": provider}
-                if model:
-                    candidate["model"] = model
-                if family:
-                    candidate["family"] = family
-                candidates_patch.append(candidate)
-            entry["candidates"] = candidates_patch
+            if raw_candidates is None or (isinstance(raw_candidates, str) and not raw_candidates.strip()):
+                entry.pop("candidates", None)
+                candidates_cleared = True
+            else:
+                if not isinstance(raw_candidates, (list, tuple)):
+                    raise ValueError("role candidates must be a list")
+                candidates_patch = []
+                for item in raw_candidates:
+                    if not isinstance(item, dict):
+                        raise ValueError("role candidates must be mappings")
+                    for key in item:
+                        if str(key).strip().casefold() in FORBIDDEN_SECRET_KEYS:
+                            raise ValueError("never store secrets in YAML")
+                    provider = str(item.get("provider") or "").strip()
+                    model = str(item.get("model") or "").strip()
+                    family = str(item.get("family") or "").strip()
+                    for text in (provider, model, family):
+                        if any(char in text for char in ("\n", "\r", "\x00")):
+                            raise ValueError("role settings must be one line")
+                    if not provider:
+                        raise ValueError("role candidate provider is required")
+                    candidate = {"provider": provider}
+                    if model:
+                        candidate["model"] = model
+                    if family:
+                        candidate["family"] = family
+                    candidates_patch.append(candidate)
+                if candidates_patch:
+                    entry["candidates"] = candidates_patch
+                else:
+                    entry.pop("candidates", None)
+                    candidates_cleared = True
         if name == "second_opinion":
             direct_provider = str(entry.get("provider") or "").strip()
-            if direct_provider and (direct_updated or "candidates" in patch):
+            if direct_provider and not candidates_cleared and (direct_updated or "candidates" in patch):
                 direct_candidate = {"provider": direct_provider}
                 direct_model = str(entry.get("model") or "").strip()
                 if direct_model:
@@ -1442,11 +1488,14 @@ def save_provider_settings(ws, providers_patch, roles_patch, secrets_patch) -> d
                             continue
                         merged_candidates.append(deepcopy(candidate))
                 entry["candidates"] = merged_candidates
+        if not entry:
+            roles.pop(name, None)
+            continue
         roles[name] = entry
     merged = dict(routing)
     merged["providers"] = providers
     merged["roles"] = roles
-    write_routing(root, merged)
+    _write_routing_document(root, merged)
     for key, value in secrets_patch.items():
         if value is None or value == "":
             continue
@@ -1517,6 +1566,81 @@ def _write_dispatch_marker(ws, enabled: bool) -> None:
         _remove_regular_marker(marker)
 
 
+def sanitize_error_text(value, fallback: str = "dispatch update failed", limit: int = 300) -> str:
+    """Return one-line user-facing error text with common credential shapes removed."""
+    if isinstance(value, BaseException):
+        name = type(value).__name__
+        message = str(value).strip()
+        value = f"{name}: {message}" if message else name
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ").replace("\x00", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"(?i)(?<![A-Za-z0-9])(api[ _-]?key|access[ _-]?token|refresh[ _-]?token|auth[ _-]?token|"
+        r"private[ _-]?key|token|secret|password|passwd|authorization)(\s*[:=]\s*)"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+        r"\1\2<redacted>",
+        text,
+    )
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(
+        r"\b(?:[a-z0-9]+[-_]){2,}(?:key|token|secret|password)\b",
+        "<redacted>",
+        text,
+    )
+    text = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b", "<redacted>", text)
+    text = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "<redacted>", text)
+    text = re.sub(r"\bAKIA[0-9A-Z]{16}\b", "<redacted>", text)
+    text = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "<redacted>", text)
+    text = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*",
+        "<redacted>",
+        text,
+    )
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer <redacted>", text)
+    if not text:
+        text = str(fallback or "")
+    try:
+        limit = max(1, int(limit))
+    except (TypeError, ValueError):
+        limit = 300
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+_safe_error_text = sanitize_error_text
+
+
+def _snapshot_optional_file(path: Path, label: str, limit: int = 2 * 1024 * 1024):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"unable to inspect {label}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"{label} must not be a symlink")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular file")
+    if info.st_size > limit:
+        raise ValueError(f"{label} is too large")
+    return _read_regular_bytes(path, limit)
+
+
+def _restore_optional_file(path: Path, original, label: str) -> None:
+    if original is None:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"unable to inspect {label}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{label} changed during rollback")
+        os.unlink(path)
+        return
+    _atomic_write_private(path, original, 0o600)
+
+
 def request_campaign_stop(ws) -> None:
     directory = _state_dir(ws, create=True)
     _atomic_write_private(directory / "campaign.stop", b"stop\n", 0o600)
@@ -1544,12 +1668,13 @@ def save_rules(ws, *, dispatch_enabled=None, allow_active_testing_default=None, 
                          ("cron_paused", cron_paused)):
         if value is not None and type(value) is not bool:
             raise ValueError(f"{label} must be boolean")
+    root, exists = _workspace_path(root)
+    if not exists:
+        raise ValueError("workspace does not exist")
     pipeline_doc = read_pipeline(root)
     pipe = dict(pipeline_doc.get("pipeline") or {}) if isinstance(pipeline_doc.get("pipeline"), dict) else {}
     discovery = dict(pipeline_doc.get("discovery") or {}) if isinstance(pipeline_doc.get("discovery"), dict) else {}
     concurrency = dict(pipeline_doc.get("concurrency") or {}) if isinstance(pipeline_doc.get("concurrency"), dict) else {}
-    if dispatch_enabled is not None:
-        pipe["dispatch_enabled"] = dispatch_enabled
     if allow_active_testing_default is not None:
         pipe["allow_active_testing_default"] = allow_active_testing_default
     if cron_paused is not None:
@@ -1625,23 +1750,74 @@ def save_rules(ws, *, dispatch_enabled=None, allow_active_testing_default=None, 
         else:
             raise ValueError("enabled_platforms must be a list or mapping")
         platforms_update = platforms
-    write_pipeline(root, {"pipeline": pipe, "discovery": discovery, "concurrency": concurrency},
-                   explicit_dispatch=True)
+
+    pipeline_path = root / "config" / "pipeline.yaml"
+    platforms_path = root / "config" / "platforms.yaml"
+    original_pipeline = _snapshot_optional_file(pipeline_path, "pipeline configuration")
+    original_platforms = None
     if platforms_update is not None:
-        write_platforms(root, {"platforms": platforms_update})
+        original_platforms = _snapshot_optional_file(platforms_path, "platforms configuration")
+    marker_path = root / "state" / "scout_dispatch.enabled"
+    original_marker = None
     if dispatch_enabled is not None:
-        try:
-            from bounty_hunter import campaign
+        state_dir = _state_dir(root, create=False)
+        if state_dir is not None:
+            marker_path = state_dir / "scout_dispatch.enabled"
+            original_marker = _snapshot_optional_file(marker_path, "dispatch marker", 64)
+    try:
+        write_pipeline(root, {"pipeline": pipe, "discovery": discovery, "concurrency": concurrency},
+                       explicit_dispatch=True)
+        if platforms_update is not None:
+            write_platforms(root, {"platforms": platforms_update})
+        if dispatch_enabled is not None:
+            requested = bool(dispatch_enabled)
+            try:
+                from bounty_hunter import campaign
+            except Exception as exc:
+                raise ValueError(
+                    "dispatch update unavailable: " + _safe_error_text(exc, "campaign helper unavailable")
+                ) from exc
             setter = getattr(campaign, "set_dispatch", None)
-            if callable(setter):
-                setter(root, bool(dispatch_enabled))
-        except Exception:
-            pass
-        # Keep the marker consistent even if a campaign helper is partial or unavailable.
-        _write_dispatch_marker(root, bool(dispatch_enabled))
+            if not callable(setter):
+                raise ValueError("dispatch update unavailable: campaign set_dispatch helper is missing")
+            try:
+                result = setter(root, requested)
+            except Exception as exc:
+                raise ValueError(
+                    "dispatch update failed: " + _safe_error_text(exc, "campaign helper error")
+                ) from exc
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                detail = result.get("error") if isinstance(result, dict) else None
+                raise ValueError(
+                    "dispatch update failed: " + _safe_error_text(detail, "dispatch verification failed")
+                )
+            if "dispatch_enabled" in result and bool(result.get("dispatch_enabled")) != requested:
+                raise ValueError("dispatch update failed: verification mismatch")
+    except Exception as exc:
+        rollback_errors = []
+        for path, original, label, touched in (
+            (pipeline_path, original_pipeline, "pipeline configuration", True),
+            (platforms_path, original_platforms, "platforms configuration", platforms_update is not None),
+            (marker_path, original_marker, "dispatch marker", dispatch_enabled is not None),
+        ):
+            if not touched:
+                continue
+            try:
+                _restore_optional_file(path, original, label)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"{label}: " + _safe_error_text(rollback_exc, "rollback failed"))
+        if rollback_errors:
+            detail = _safe_error_text(exc, "rules update failed")
+            raise ValueError("rules update failed: " + detail +
+                             "; rollback failed: " + "; ".join(rollback_errors)) from exc
+        raise
+    final_dispatch = (
+        bool(dispatch_enabled) if dispatch_enabled is not None
+        else bool(pipe.get("dispatch_enabled", False))
+    )
     return {
         "ok": True,
-        "dispatch_enabled": bool(pipe.get("dispatch_enabled", False)),
+        "dispatch_enabled": final_dispatch,
         "allow_active_testing_default": bool(pipe.get("allow_active_testing_default", False)),
         "cron_paused": bool(pipe.get("cron_paused", True)),
         "discovery_lanes": dict(discovery.get("lanes") or {}),

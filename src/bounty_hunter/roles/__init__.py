@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from bounty_hunter.core.config import role_has_assignments, second_opinion_is_assigned
 from bounty_hunter.core.models import FindingRecord, ProgramDetail
 from bounty_hunter.core.store import Store
 from bounty_hunter.discovery.advisory_miner import AdvisoryCandidate
@@ -69,8 +70,38 @@ def _verified_source_ref(
     return refs.pop() if len(refs) == 1 else ""
 
 
+def _router_role_is_assigned(router: Any, role_name: str) -> bool:
+    """Fallback assignment check when no routing config snapshot is available."""
+    roles_map = getattr(router, "roles", None)
+    if isinstance(roles_map, Mapping):
+        route = roles_map.get(role_name)
+        if route is not None and role_has_assignments(
+            {
+                "provider": getattr(route, "provider", ""),
+                "model": getattr(route, "model", ""),
+                "family": getattr(route, "family", ""),
+            }
+        ):
+            return True
+    for attr, key in (("_role_candidates", "candidates"), ("_role_fallbacks", "fallbacks")):
+        mapping = getattr(router, attr, None)
+        if isinstance(mapping, Mapping) and role_has_assignments(
+            {key: mapping.get(role_name, ())}
+        ):
+            return True
+    return False
+
+
+def _second_opinion_required(config: Any, router: Any) -> bool:
+    if config is not None:
+        routing = config.routing if hasattr(config, "routing") else config
+        if isinstance(routing, Mapping) and isinstance(routing.get("roles"), Mapping):
+            return second_opinion_is_assigned(routing)
+    return _router_role_is_assigned(router, "second_opinion")
+
+
 class PipelineRunner:
-    """Orchestrates Scout -> LeadAnalyst -> Planner -> Researcher -> Fixer -> ReportWriter -> Reviewer -> SecondOpinion."""
+    """Orchestrates Scout -> LeadAnalyst -> Planner -> Researcher -> Fixer -> ReportWriter -> Reviewer -> SecondOpinion/Submitter."""
 
     def __init__(
         self,
@@ -105,6 +136,7 @@ class PipelineRunner:
         self.reviewer = reviewer or ReviewerRole(router, **prompt_kw)
         self.second_opinion = second_opinion or SecondOpinionRole(router, **prompt_kw)
         self.submitter = submitter or SubmitterRole(registry, store=store, **prompt_kw)
+        self.second_opinion_required = _second_opinion_required(config, router)
 
     async def run_case(
         self,
@@ -211,12 +243,13 @@ class PipelineRunner:
             result.status = "review_failed"
             return result
 
-        result.second_opinion = await self.second_opinion.run(
-            cdir,
-            fdir,
-            reviewer_family=result.reviewer.reviewer_family,
-            case_id=case_id,
-        )
+        if self.second_opinion_required:
+            result.second_opinion = await self.second_opinion.run(
+                cdir,
+                fdir,
+                reviewer_family=result.reviewer.reviewer_family,
+                case_id=case_id,
+            )
 
         if approval is None:
             result.status = "awaiting_owner_approval"
@@ -231,6 +264,7 @@ class PipelineRunner:
             review=result.reviewer.review_record,
             approval=approval,
             researcher_family=res_result.researcher_family,
+            second_opinion_required=self.second_opinion_required,
         )
         result.status = result.submitter.status
         return result

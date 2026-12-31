@@ -38,6 +38,37 @@ def _workspace_path(workspace: Path | str) -> tuple[Path, bool]:
     return path, True
 
 
+def _is_posix_os() -> bool:
+    return getattr(os, "name", "") == "posix"
+
+
+def _same_open_file(info, opened) -> bool:
+    """Confirm an opened descriptor still matches the inspected path."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    if _is_posix_os():
+        try:
+            return bool(os.path.samestat(info, opened))
+        except (AttributeError, OSError, ValueError):
+            return False
+    # Windows-like filesystems can report synthetic/zero st_dev/st_ino values
+    # and unreliable samestat results. Compare available identity fields,
+    # falling back to the file size when no identity is exposed.
+    dev_left = getattr(info, "st_dev", None)
+    dev_right = getattr(opened, "st_dev", None)
+    if dev_left not in (None, 0) and dev_right not in (None, 0) and dev_left != dev_right:
+        return False
+    ino_left = getattr(info, "st_ino", None)
+    ino_right = getattr(opened, "st_ino", None)
+    if ino_left not in (None, 0) and ino_right not in (None, 0):
+        return ino_left == ino_right
+    size_left = getattr(info, "st_size", None)
+    size_right = getattr(opened, "st_size", None)
+    if size_left is not None and size_right is not None:
+        return size_left == size_right
+    return True
+
+
 def _read_regular_bytes(path: Path, limit: int = MAX_ENV_BYTES) -> bytes:
     try:
         info = os.lstat(path)
@@ -61,7 +92,7 @@ def _read_regular_bytes(path: Path, limit: int = MAX_ENV_BYTES) -> bytes:
         raise ValueError("unable to read .env") from exc
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+        if not _same_open_file(info, opened):
             raise ValueError("file changed while opening")
         with os.fdopen(fd, "rb") as stream:
             fd = None

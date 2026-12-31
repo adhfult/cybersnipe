@@ -116,8 +116,10 @@ nothing else — they pass through every other gate identically to real cases.
   `/workspace/review:rw`) and mechanically excludes `researcher.family`. Self-review denies.
 - Independently reproduces the PoC (and re-runs `fix-test/` when a patch is attached), re-confirms
   scope, duplicate check, and evidence files, and writes `review.json` + `review.md` (`MAX_REVIEW_AGE = 24h`).
-- `SecondOpinionRole` runs parallel adversarial checks (`LLMRouter.parallel_second_opinion`) and
-  **fails closed** unless `>= 2` distinct model families (excluding `reviewer.family`) answer without dissent.
+- `SecondOpinionRole` is optional at runtime. When `second_opinion` is unassigned it is skipped
+  after the reviewer PASS and does not block campaigns. When assigned, it runs parallel adversarial
+  checks (`LLMRouter.parallel_second_opinion`) with `>= 2` distinct non-reviewer model families
+  (excluding `reviewer.family`) and **fails closed** on provider errors, dissent or insufficient consensus.
 
 ## Submission (owner-gated)
 
@@ -129,7 +131,7 @@ action requires all of (`contracts.submit_gate()`):
 2. Complete packet passing `check_pipeline` (including `fix_guard.verify_fix()` if patch present,
    completed duplicate search, and no prior `attempted_at` marker).
 3. Fresh (`<= 24h`), independent, distinct-family passing `review.json` (`check_review`).
-4. Validated `>= 2`-family `second-opinion.md` (`check_second_opinion`).
+4. When `second_opinion` is assigned, validated `>= 2`-family `second-opinion.md` (`check_second_opinion`).
 5. **Fresh (`<= 24h`), unconsumed, `scope_hash`-bound owner approval** naming this exact `case_id`,
    `finding_id`, `action: submit-public-report`, and unique `approval_id`, consumed atomically via
    `store.consume_approval_atomic()`. Canonical report URLs are validated strictly per platform adapter

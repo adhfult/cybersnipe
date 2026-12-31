@@ -41,7 +41,9 @@ def inventory(case, finding):
     return result
 
 
-def prepare(store, case, finding, now, *, author="bounty", family=None):
+def prepare(store, case, finding, now, *, author="bounty", family=None,
+            second_opinion_required=True):
+    require(isinstance(second_opinion_required, bool), "second_opinion_required must be a bool")
     ws = store.db_path.parent.parent
     require(store.db_path == ws / "state/pipeline.db" and case == ws / "cases" / case.name
             and finding == case / "findings" / finding.name and finding.resolve() == finding,
@@ -54,7 +56,8 @@ def prepare(store, case, finding, now, *, author="bounty", family=None):
     gate.check_pipeline(case, finding, now=now, max_age=policy.scope)
     gate.check_review(review, case.name, author, now=now, max_age=policy.review,
                       researcher_family=family, require_distinct_family=True)
-    gate.check_second_opinion(case, finding_dir=finding, reviewer_family=review["reviewer_family"])
+    if second_opinion_required:
+        gate.check_second_opinion(case, finding_dir=finding, reviewer_family=review["reviewer_family"])
     row = store.get_case(case.name)
     scope_hash = gate.scope_hash(scope)
     require(row and row.scope_hash == scope_hash, "unregistered or changed case")
@@ -84,8 +87,10 @@ def export(path, data):
         os.replace(candidate, path)
 
 
-def approve(store, case, finding, accept, now):
-    manifest, digest, _ = prepare(store, case, finding, now)
+def approve(store, case, finding, accept, now, *, second_opinion_required=True):
+    manifest, digest, _ = prepare(
+        store, case, finding, now, second_opinion_required=second_opinion_required
+    )
     if not accept:
         return {"preview": True, "material_hash": digest, "manifest": manifest}
     require(accept == digest, "reviewed material differs")
@@ -102,9 +107,12 @@ def approve(store, case, finding, accept, now):
 
 
 def verify(store, case, finding, now, *, consume=False, author="bounty", family=None,
-           supplied=None, review=None, recipient=None):
+           supplied=None, review=None, recipient=None, second_opinion_required=True):
     require(store is not None, "a bound approval database is required")
-    manifest, digest, policy = prepare(store, case, finding, now, author=author, family=family)
+    manifest, digest, policy = prepare(
+        store, case, finding, now, author=author, family=family,
+        second_opinion_required=second_opinion_required,
+    )
     receipt = gate._load_json(finding / "approval.json")
     require(supplied is None or supplied == receipt, "different approval export")
     require(review is None or review == gate._load_json(finding / "review.json"), "different review")

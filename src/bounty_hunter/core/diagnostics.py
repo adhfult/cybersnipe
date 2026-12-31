@@ -43,18 +43,56 @@ def _controls(cfg):
     }
 
 
+def _is_posix_os() -> bool:
+    return getattr(os, "name", "") == "posix"
+
+
+def _same_open_file(info, opened) -> bool:
+    """Confirm an opened descriptor still matches the inspected path."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    if _is_posix_os():
+        try:
+            return bool(os.path.samestat(info, opened))
+        except (AttributeError, OSError, ValueError):
+            return False
+    # Windows-like filesystems can report st_nlink 0 or synthetic/zero
+    # st_dev/st_ino values and unreliable samestat results. Compare whatever
+    # stable identity fields are available, falling back to the file size.
+    dev_left = getattr(info, "st_dev", None)
+    dev_right = getattr(opened, "st_dev", None)
+    if dev_left not in (None, 0) and dev_right not in (None, 0) and dev_left != dev_right:
+        return False
+    ino_left = getattr(info, "st_ino", None)
+    ino_right = getattr(opened, "st_ino", None)
+    if ino_left not in (None, 0) and ino_right not in (None, 0):
+        return ino_left == ino_right
+    size_left = getattr(info, "st_size", None)
+    size_right = getattr(opened, "st_size", None)
+    if size_left is not None and size_right is not None:
+        return size_left == size_right
+    return True
+
+
 def dispatch_marker(root):
     """Read a small, unlinked regular file. An absent switch is off."""
-    path = root / "state/scout_dispatch.enabled"
+    path = Path(root) / "state/scout_dispatch.enabled"
     try:
-        if path.parent.is_symlink():
-            return "Unknown"
         try:
-            info = path.lstat()
+            parent_info = os.lstat(path.parent)
         except FileNotFoundError:
             return "Absent"
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 64:
+        if stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode):
             return "Unknown"
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return "Absent"
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 64:
+            return "Unknown"
+        if _is_posix_os():
+            if info.st_nlink != 1:
+                return "Unknown"
         flags = (
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
@@ -62,7 +100,8 @@ def dispatch_marker(root):
             | getattr(os, "O_BINARY", 0)
         )
         with os.fdopen(os.open(path, flags), "rb") as handle:
-            if not os.path.samestat(info, os.fstat(handle.fileno())):
+            opened = os.fstat(handle.fileno())
+            if not _same_open_file(info, opened):
                 return "Unknown"
             value = handle.read(65)
         if len(value) == info.st_size:

@@ -28,10 +28,12 @@ can still appear in Task Manager.
 ### Saving and reporting desktop problems
 
 Unsaved Setup edits survive a refresh, a theme change or a trip to another
-tab in the same session. Save each section separately. **Discard edits**
-clears all pending Setup edits after confirmation. Switching workspaces or
-closing the app prompts before discarding unsaved work. A crash or forced
-exit can still lose edits held in memory.
+tab in the same session. Save each section separately. Saving a section
+reliably clears its unsaved-changes indicator. Clearing provider, model or
+second-opinion candidate fields removes the corresponding saved assignments.
+**Discard edits** clears all pending Setup edits after confirmation. Switching
+workspaces or closing the app prompts before discarding unsaved work. A crash
+or forced exit can still lose edits held in memory.
 
 **About & Feedback** shows the version, a fingerprint of the desktop UI
 files, and the operating system and runtime. **Diagnostics** previews the
@@ -88,7 +90,8 @@ credentials, and `.env.example` lists only variables referenced by active
 integrations. Provider and role examples are commented and optional, including
 `second_opinion`; the app never requires any provider account, API key,
 `api_key_env` value or role assignment to open the desktop, complete setup or
-compare offline cases. If you enter an API key without an env var name, Setup
+compare offline cases. When `second_opinion` is unassigned it is skipped after
+the reviewer PASS, so one configured provider/API key can start a campaign. If you enter an API key without an env var name, Setup
 derives one from the provider name. **Add provider** opens on **Custom** with
 empty fields.
 OpenCode and RouterPlus have existing presets. OpenKodo and Nexus Pro are
@@ -127,7 +130,9 @@ or authorize external work.
   in YAML.
 - **Autonomy**: **Start** and **Stop** the autonomous campaign, view the live
   activity log, and inspect task and finding metrics. Start requires explicit
-  confirmation; Stop ends the active loop and never submits reports.
+  confirmation; Stop ends the active loop and never submits reports. Campaign
+  and status failures show sanitized, actionable error details instead of a
+  generic error.
 - **Findings**: review finding packets. Public submission still requires
   independent review and explicit per-report owner approval.
 - **Health** shows local status and offers a preview of the diagnostic export.
@@ -229,7 +234,7 @@ does not create `state/`.
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. API keys and `api_key_env` are optional for keyless or local providers; role assignments, including `second_opinion`, are optional (if assigned, `second_opinion` needs two distinct non-reviewer families). Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. API keys and `api_key_env` are optional for keyless or local providers; role assignments, including `second_opinion`, are optional (skipped after reviewer PASS when unassigned; when assigned, `second_opinion` needs two distinct non-reviewer families and fails closed on errors, dissent or insufficient consensus), and one configured provider/API key can start a campaign when `second_opinion` is unassigned. Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
@@ -261,8 +266,9 @@ orchestrator. `campaign-status` reports campaign state and metrics.
 
 The campaign is fail-closed and requires explicit dispatch opt-in. `--enable`
 (or GUI Start confirmation) writes `pipeline.dispatch_enabled: true` and the
-consistent `state/scout_dispatch.enabled` marker; a missing, malformed or
-disagreeing marker blocks the CLI. Safe defaults remain
+consistent `state/scout_dispatch.enabled` marker; saving the desktop gate
+verifies both and surfaces write or verification failures instead of reporting
+success. A missing, malformed or disagreeing marker blocks the CLI. Safe defaults remain
 `dispatch_enabled: false`, `cron_paused: true` and
 `allow_active_testing_default: false`; `--disable` turns dispatch off. Public
 report submission is never autonomous and owner approval is always required.
@@ -294,7 +300,9 @@ source assets fail closed and are not processed.
   checkpoints first, use `campaign --enable` or GUI **Start** confirmation (or
   edit `pipeline.dispatch_enabled`), and keep the
   `state/scout_dispatch.enabled` marker and controls consistent. A missing,
-  malformed or disagreeing marker blocks the CLI. See
+  malformed or disagreeing marker blocks the CLI. On Windows, private
+  configuration, state and dispatch marker writes and marker verification use
+  hardened file handling. See
   [preview and dispatch checks](ASSURANCE.md#preview-and-dispatch-checks) and
   [local automation](AUTOMATION.md). Never enable it as part of initial setup.
 
@@ -376,7 +384,10 @@ the sample workflow remain available by default.
   is required for a clean workspace; the example routing starts unassigned,
   provider examples (including optional `llama.cpp` `local_llama_server`) are
   commented and used only if configured, and unused or optional providers do
-  not block readiness.
+  not block readiness. A single configured provider/API key can start a campaign
+  when `second_opinion` is unassigned; when `second_opinion` is assigned it
+  requires two distinct non-reviewer model families and fails closed on errors,
+  dissent or insufficient consensus.
 - Pinned refs (tag/commit) in `discovery.pinned_refs` for source assets;
   unpinned source assets fail closed.
 - Browser automation on Linux x64 and macOS Intel/Apple Silicon desktop builds

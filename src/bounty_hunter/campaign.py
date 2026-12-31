@@ -86,11 +86,57 @@ def campaign_stop_path(ws) -> Path:
     return _workspace_root(ws) / STOP_FILE
 
 
+def _is_posix_os() -> bool:
+    return getattr(os, "name", "") == "posix"
+
+
 def _lstat(path: Path):
     try:
         return os.lstat(path)
     except FileNotFoundError:
         return None
+
+
+def _same_open_file(info, opened) -> bool:
+    """Confirm an opened descriptor still matches the inspected path."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    if _is_posix_os():
+        try:
+            return bool(os.path.samestat(info, opened))
+        except (AttributeError, OSError, ValueError):
+            return False
+    # Windows-like filesystems can report st_nlink 0 or synthetic/zero
+    # st_dev/st_ino values and unreliable samestat results. Compare whatever
+    # stable identity fields are available, falling back to the file size.
+    dev_left = getattr(info, "st_dev", None)
+    dev_right = getattr(opened, "st_dev", None)
+    if dev_left not in (None, 0) and dev_right not in (None, 0) and dev_left != dev_right:
+        return False
+    ino_left = getattr(info, "st_ino", None)
+    ino_right = getattr(opened, "st_ino", None)
+    if ino_left not in (None, 0) and ino_right not in (None, 0):
+        return ino_left == ino_right
+    size_left = getattr(info, "st_size", None)
+    size_right = getattr(opened, "st_size", None)
+    if size_left is not None and size_right is not None:
+        return size_left == size_right
+    return True
+
+
+def _apply_fd_mode(fd: int, mode: int) -> None:
+    """Apply POSIX mode bits to an open descriptor, tolerating Windows gaps."""
+    fchmod = getattr(os, "fchmod", None)
+    if not callable(fchmod):
+        if _is_posix_os():
+            raise OSError("unable to secure file permissions: fchmod unavailable")
+        return
+    try:
+        fchmod(fd, mode)
+    except (OSError, NotImplementedError):
+        # Windows only maps a read-only bit, not POSIX mode bits; POSIX stays strict.
+        if _is_posix_os():
+            raise
 
 
 def _ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
@@ -112,8 +158,9 @@ def _ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
         raise ValueError("private path must be a directory")
     try:
         os.chmod(path, mode)
-    except OSError as exc:
-        raise ValueError("unable to secure private directory permissions") from exc
+    except (OSError, NotImplementedError, AttributeError) as exc:
+        if _is_posix_os():
+            raise ValueError("unable to secure private directory permissions") from exc
     return path
 
 
@@ -129,14 +176,19 @@ def _read_regular_bytes(path: Path, limit: int = 1024 * 1024) -> bytes:
         raise ValueError("refusing non-regular file")
     if info.st_size > limit:
         raise ValueError("file is too large")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:
         raise ValueError("unable to read file") from exc
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+        if not _same_open_file(info, opened):
             raise ValueError("file changed while opening")
         with os.fdopen(fd, "rb") as stream:
             fd = None
@@ -165,12 +217,17 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
         raise ValueError("refusing symlink directory")
     token = os.urandom(8).hex()
     temp = path.with_name(f".{path.name}.tmp-{token}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = None
     try:
         fd = os.open(temp, flags, mode)
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
+        _apply_fd_mode(fd, mode)
         view = memoryview(data)
         while view:
             written = os.write(fd, view)
@@ -394,17 +451,19 @@ def _append_campaign_log(root: Path, message: Any) -> None:
     if info is not None:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ValueError("campaign log must be a regular file")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(path, flags, 0o600)
     try:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode):
             raise ValueError("campaign log must be a regular file")
-        if hasattr(os, "fchmod"):
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
+        _apply_fd_mode(fd, 0o600)
         os.write(fd, (line + "\n").encode("utf-8"))
     finally:
         os.close(fd)
@@ -905,14 +964,19 @@ def _log_tail(root: Path) -> tuple[list[str], Optional[str]]:
         return [], None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return [], "campaign log invalid"
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError:
         return [], "campaign log unavailable"
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+        if not _same_open_file(info, opened):
             return [], "campaign log invalid"
         size = opened.st_size
         limit = 16 * 1024
@@ -2380,11 +2444,14 @@ def run_campaign(
             root,
             f"[{start.isoformat()}] campaign started pid={os.getpid()} interval={effective_interval}",
         )
-    except Exception:
+    except Exception as exc:
+        detail = _sanitize_text(
+            f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__, 200
+        )
         return {
             "ok": False,
             "status": "error",
-            "error": "unable to start campaign state",
+            "error": f"unable to start campaign state: {detail}",
             "cycles": 0,
             "last_cycle": None,
         }

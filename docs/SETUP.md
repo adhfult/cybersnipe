@@ -28,8 +28,11 @@ account and emits no provider-key warnings. Provider examples in
 them; unused or optional providers do not block readiness. Provider API keys
 and `api_key_env` inputs are optional; Setup derives an env var name from the
 provider name if you enter a key without one. Role assignments, including
-`second_opinion`, are optional; if `second_opinion` is assigned it requires two
-distinct non-reviewer model families. Use the **Autonomy** page to
+`second_opinion`, are optional. When unassigned, `second_opinion` is skipped
+after the reviewer PASS and does not block campaigns, so one configured model
+provider/API key can start a campaign. When assigned, it requires two distinct
+non-reviewer model families and fails closed on errors, dissent or insufficient
+consensus. Use the **Autonomy** page to
 **Start** or **Stop** an autonomous campaign
 and watch the live activity log, task/finding metrics and **Findings** page.
 Public report submission is never autonomous and always requires explicit
@@ -77,7 +80,10 @@ Where settings live in the workspace:
   endpoints and optional `local_llama_server`; examples are used only if the
   operator configures them, and unused or optional providers do not block
   readiness. API keys and `api_key_env` are optional for keyless or local
-  providers; role assignments, including `second_opinion`, are also optional.
+  providers; role assignments, including `second_opinion`, are also optional
+  (skipped after reviewer PASS when unassigned; when assigned, needs two
+  distinct non-reviewer families and fails closed on errors, dissent or
+  insufficient consensus).
   The GUI **Setup** page provides presets for OpenAI, OpenCode,
   OpenCode Go, RouterPlus and custom OpenAI-compatible endpoints (OpenCode Go
   adds `x-opencode-session` automatically) and writes keys only to the
@@ -132,8 +138,9 @@ advisory/JS lanes), qualifies and ranks leads in `LeadQueue`, enqueues
 cases/tasks and drains the orchestrator. It accepts `--once`, `--enable` or
 `--disable`, `--interval N`, `--fixtures-dir DIR`, `--max-leads N` and `--json`.
 `--enable` (or GUI **Start** confirmation) writes `pipeline.dispatch_enabled:
-true` and the consistent `state/scout_dispatch.enabled` marker; a missing,
-malformed or disagreeing marker blocks the CLI. Safe defaults stay
+true` and the consistent `state/scout_dispatch.enabled` marker; saving the
+desktop gate verifies both and surfaces write or verification failures; a
+missing, malformed or disagreeing marker blocks the CLI. Safe defaults stay
 `dispatch_enabled: false`, `cron_paused: true` and
 `allow_active_testing_default: false`. Discovery lanes/caps are configured in
 the optional `discovery:` section of `config/pipeline.yaml`; source assets
