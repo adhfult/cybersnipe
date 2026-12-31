@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Make the coverage watchdog tolerate long research without disabling loop
+  protection: stagnation now counts idle once per model turn and treats useful,
+  non-duplicate tool output as progress, with default `max_idle_turns=12`
+  while identical action loops still stop at 3 repeats.
+- Support optional USD `pricing_per_million` rates for OpenCode Go models,
+  keyed by `<model>` or `<provider>/<model>` (including input/output mappings),
+  used only when a provider reports no cost.
+- Add explicit owner-gated submission verification safeguards confirming that
+  submit mode and target-submit URLs are refused before any owner approval is
+  consumed, keeping submission draft-only and approval-gated.
 - Make campaign stopping and restarting reliable: reconcile a stale
   `running: true` state whose recorded PID has exited so the desktop re-enables
   **Start**, keep the dispatch gate and `state/scout_dispatch.enabled` marker

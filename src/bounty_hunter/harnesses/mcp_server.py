@@ -7,6 +7,7 @@ the fail-closed ExecutionSandbox + scope_guard + Watchdog + BudgetScaler boundar
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -154,6 +155,7 @@ class MCPServer:
         self._browser_handler = browser_handler
         self._killed_branches: set[str] = set()
         self._warned_calls: dict[tuple[str, str, str], str] = {}
+        self._seen_outputs: set[str] = set()
         self._http_server: Optional[ThreadingHTTPServer] = None
         self._http_thread: Optional[threading.Thread] = None
 
@@ -233,13 +235,23 @@ class MCPServer:
             cwd=str(cwd) if isinstance(cwd, str) and cwd else None,
             timeout=int(timeout) if isinstance(timeout, int) else None,
         )
+        output = res.output[:16384]
+        digest = hashlib.sha256(f"{res.returncode}\x1f{output}".encode("utf-8", "replace")).hexdigest()
+        progress = (
+            res.returncode == 0
+            and not res.timed_out
+            and bool(output.strip())
+            and digest not in self._seen_outputs
+        )
+        if output.strip():
+            self._seen_outputs.add(digest)
         wd_ev = self.watchdog.record_action(
             self.task_id,
             self.branch_id,
             "sandbox_exec",
             {"command": cmd},
             res.output[:160],
-            has_progress=False,
+            has_progress=progress,
         )
         if wd_ev.action == WatchdogAction.WARN:
             self._warned_calls[call_key] = res.output[:160]

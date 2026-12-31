@@ -282,7 +282,7 @@ def _build_task_runner(
     watchdog = Watchdog(
         warn_repeats=int(wd_cfg.get("action_loop_warn_repeats", 2)),
         kill_repeats=int(wd_cfg.get("action_loop_kill_repeats", 3)),
-        max_idle_turns=int(wd_cfg.get("max_idle_turns", 6)),
+        max_idle_turns=int(wd_cfg.get("max_idle_turns", 12)),
         transient_max_retries=int(wd_cfg.get("transient_max_retries", 3)),
         permanent_max_retries=int(wd_cfg.get("permanent_max_retries", 0)),
         backoff_base_seconds=float(wd_cfg.get("transient_backoff_base_seconds", 2.0)),

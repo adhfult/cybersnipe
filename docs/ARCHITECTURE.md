@@ -17,7 +17,7 @@
 - `budget_scaler.py`: Mechanical evidence-gated time/turn progression (`TIER_0` 7m -> `TIER_1` +15m -> `TIER_2` +35m -> `TIER_3` +30m).
 - `watchdog.py`: 3-Layer Watchdog:
   1. Action-loop fingerprint detector (`warn@2`, `kill@3`).
-  2. Mechanical stagnation & wall-clock monitor (`max_idle_turns=6`).
+  2. Mechanical stagnation & wall-clock monitor (`max_idle_turns=12`, counted once per model turn; useful non-duplicate tool output counts as progress).
   3. Typed error matrix (`TRANSIENT` capped backoff up to 3; `PERMANENT_POLICY` / `PERMANENT_ENV` = 0 retries).
 - `orchestrator.py`: Async event-driven work-stealing loop with `< 1s` next-lead wakeup on `NO FINDING` settlement and `/proc/meminfo` dynamic concurrency governor.
 - `notifications.py`: Receipt-acked `inflight` outbox (`delivered` receipts only) and strict canonical submission URL verification.

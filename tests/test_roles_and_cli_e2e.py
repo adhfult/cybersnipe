@@ -1015,6 +1015,29 @@ class RolesEndToEndTests(unittest.TestCase):
                 self.assertEqual(approval_data["scope_hash"], expected_hash)
                 self.assertFalse(approval_data["consumed"])
 
+                # Explicit submit mode and target URLs are refused before consuming approval.
+                for rejected in ({"mode": "submit"}, {"target_submit_url": "https://example.test/"}):
+                    with self.subTest(rejected=rejected):
+                        with self.assertRaisesRegex(contracts.ContractDenied, "local drafts"):
+                            asyncio.run(
+                                submitter.run(
+                                    case_dir,
+                                    finding_dir,
+                                    case_id=case_id,
+                                    platform_id="huntr", handle="ml-inference",
+                                    review=rev_res.review_record,
+                                    approval=approval_data,
+                                    **rejected,
+                                )
+                            )
+                        self.assertFalse((finding_dir / "submission.json").exists())
+                approval_row = store.conn.execute(
+                    "SELECT consumed FROM approvals WHERE approval_id = ?",
+                    (approval_data["approval_id"],),
+                ).fetchone()
+                self.assertIsNotNone(approval_row)
+                self.assertEqual(int(approval_row[0]), 0)
+
                 # Submitter passes gate, consumes approval atomically, stages draft
                 sub_res = asyncio.run(
                     submitter.run(

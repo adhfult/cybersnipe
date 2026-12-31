@@ -743,7 +743,7 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 return PreflightResult(ok=True)
 
             def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
-                return CommandResult(returncode=0, output=command)
+                return CommandResult(returncode=1, output="failed")
 
             def cleanup(self) -> None:
                 return None
@@ -755,7 +755,8 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
             )
             chk.save(case_dir)
-            # 6 distinct commands with zero state delta (no progress) -> Layer 2 stagnation kill!
+            # Distinct commands that fail with no useful output -> one idle model turn each;
+            # Layer 2 stagnation kills at max_idle_turns=6.
             responses = [
                 Completion(tool_calls=(ToolCall(id=f"c{i}", name="sandbox_exec", arguments={"command": f"echo step-{i}"}),))
                 for i in range(8)
@@ -779,6 +780,101 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
             )
             self.assertEqual(outcome.status, "killed_by_watchdog")
             self.assertTrue(any("stagnation" in ev.reason.lower() for ev in outcome.watchdog_events))
+
+    def test_native_harness_counts_idle_per_model_turn_and_rewards_new_output(self):
+        from bounty_hunter.harnesses.base import WorkerRequest
+        from bounty_hunter.harnesses.native import NativeHarness
+        from bounty_hunter.sandboxes.base import CommandResult, ExecutionSandbox, PreflightResult, SandboxSpec
+
+        class _FailSandbox(ExecutionSandbox):
+            def __init__(self, spec: SandboxSpec) -> None:
+                self._spec = spec
+
+            @property
+            def spec(self) -> SandboxSpec:
+                return self._spec
+
+            @property
+            def is_isolated(self) -> bool:
+                return True
+
+            def preflight(self) -> PreflightResult:
+                return PreflightResult(ok=True)
+
+            def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
+                return CommandResult(returncode=1, output="failed")
+
+            def cleanup(self) -> None:
+                return None
+
+        class _UniqueOutputSandbox(_FailSandbox):
+            def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
+                return CommandResult(returncode=0, output=f"RESULT:{command}")
+
+        with tempfile.TemporaryDirectory(prefix="bh-turns-") as tmp:
+            case_dir = Path(tmp).resolve()
+            HypothesisChecklist(
+                case_id="c-turns",
+                hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
+            ).save(case_dir)
+            # Three failing tool calls in one model turn count as ONE idle turn (max_idle_turns=3).
+            responses = [
+                Completion(tool_calls=tuple(
+                    ToolCall(id=f"a{i}", name="sandbox_exec", arguments={"command": f"cmd-{i}"})
+                    for i in range(3)
+                )),
+                Completion(tool_calls=(ToolCall(id="b0", name="sandbox_exec", arguments={"command": "cmd-b"}),)),
+                Completion(content="done"),
+            ]
+            router, _ = _make_router(responses)
+            harness = NativeHarness(
+                router=router,
+                sandbox_factory=lambda spec: _FailSandbox(spec),
+                watchdog=Watchdog(warn_repeats=2, kill_repeats=3, max_idle_turns=3),
+            )
+            outcome = asyncio.run(
+                harness.execute(
+                    WorkerRequest(
+                        task_id="t-turns",
+                        case_id="c-turns",
+                        role=Role.RESEARCHER,
+                        prompt="Check H1",
+                        case_dir=case_dir,
+                    )
+                )
+            )
+            self.assertEqual(outcome.status, "completed")
+            self.assertFalse(any(ev.action == WatchdogAction.KILL_BRANCH for ev in outcome.watchdog_events))
+
+        with tempfile.TemporaryDirectory(prefix="bh-progress-") as tmp:
+            case_dir = Path(tmp).resolve()
+            HypothesisChecklist(
+                case_id="c-progress",
+                hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
+            ).save(case_dir)
+            responses = [
+                Completion(tool_calls=(ToolCall(id=f"u{i}", name="sandbox_exec", arguments={"command": f"inspect-{i}"}),))
+                for i in range(4)
+            ] + [Completion(content="done")]
+            router, _ = _make_router(responses)
+            harness = NativeHarness(
+                router=router,
+                sandbox_factory=lambda spec: _UniqueOutputSandbox(spec),
+                watchdog=Watchdog(warn_repeats=2, kill_repeats=3, max_idle_turns=2),
+            )
+            outcome = asyncio.run(
+                harness.execute(
+                    WorkerRequest(
+                        task_id="t-progress",
+                        case_id="c-progress",
+                        role=Role.RESEARCHER,
+                        prompt="Check H1",
+                        case_dir=case_dir,
+                    )
+                )
+            )
+            self.assertEqual(outcome.status, "completed")
+            self.assertFalse(any(ev.action == WatchdogAction.KILL_BRANCH for ev in outcome.watchdog_events))
 
     def test_mcp_server_jsonrpc_confinement_and_watchdog(self):
         from bounty_hunter.harnesses.mcp_server import MCPServer
