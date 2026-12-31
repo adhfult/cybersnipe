@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import subprocess
@@ -455,8 +456,17 @@ class _ProfiledBubblewrapEnvironment(bwrap.BubblewrapEnvironment):
             self._argv_prefix() + bwrap._bash_argv(cmd_string, login),
             self._profile_limits,
         )
+        env = bwrap._host_env(self._proxy_socket)
+        # systemd-run --user itself needs the user-bus location to connect. The
+        # child still starts with bwrap --clearenv, so nothing leaks into the
+        # sandbox; only the wrapper process receives these two variables.
+        if any(os.path.basename(str(arg)) == "systemd-run" for arg in argv):
+            for key in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+                value = os.environ.get(key)
+                if value and "\x00" not in value:
+                    env[key] = value
         try:
-            return bwrap._spawn(argv, stdin_data, env=bwrap._host_env(self._proxy_socket), start_new_session=True)
+            return bwrap._spawn(argv, stdin_data, env=env, start_new_session=True)
         except OSError as exc:
             raise bwrap.SandboxIsolationError(f"bubblewrap failed to start: {exc}") from None
 

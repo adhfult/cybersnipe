@@ -11,7 +11,11 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tarfile
+import tempfile
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -278,7 +282,7 @@ def _build_task_runner(
     watchdog = Watchdog(
         warn_repeats=int(wd_cfg.get("action_loop_warn_repeats", 2)),
         kill_repeats=int(wd_cfg.get("action_loop_kill_repeats", 3)),
-        max_idle_turns=int(wd_cfg.get("max_idle_turns", 6)),
+        max_idle_turns=int(wd_cfg.get("max_idle_turns", 12)),
         transient_max_retries=int(wd_cfg.get("transient_max_retries", 3)),
         permanent_max_retries=int(wd_cfg.get("permanent_max_retries", 0)),
         backoff_base_seconds=float(wd_cfg.get("transient_backoff_base_seconds", 2.0)),
@@ -504,6 +508,36 @@ def _build_task_runner(
                         return ref
         return ""
 
+    def _repo_cache_root() -> Path:
+        pipeline_cfg = config.pipeline if isinstance(getattr(config, "pipeline", None), Mapping) else {}
+        storage = pipeline_cfg.get("storage") if isinstance(pipeline_cfg, Mapping) else {}
+        raw = str(storage.get("repo_cache_dir") or "state/repo-cache").strip() if isinstance(storage, Mapping) else "state/repo-cache"
+        path = Path(raw or "state/repo-cache").expanduser()
+        if not path.is_absolute():
+            path = ws / path
+        return path
+
+    def _concrete_repo_slug(
+        metadata: Mapping[str, Any],
+        target_asset: str = "",
+        finding: Any = None,
+    ) -> str:
+        from bounty_hunter.discovery.source_pins import concrete_repo_slug
+
+        evidence = metadata.get("evidence")
+        evidence_map = evidence if isinstance(evidence, Mapping) else {}
+        candidates = [
+            metadata.get("repo"),
+            evidence_map.get("repo"),
+            target_asset,
+            getattr(finding, "asset", "") if finding is not None else "",
+        ]
+        for candidate in candidates:
+            slug = concrete_repo_slug(str(candidate or ""))
+            if slug:
+                return slug
+        return ""
+
     def _resolve_repo_dir(
         ws_root: Path,
         case_dir: Path,
@@ -511,6 +545,13 @@ def _build_task_runner(
         target_asset: str = "",
         finding: Any = None,
     ) -> Optional[Path]:
+        # Prefer the case-scoped checkout mounted into the researcher sandbox.
+        case_repo = case_dir / "repo"
+        try:
+            if case_repo.is_dir() and not case_repo.is_symlink():
+                return case_repo.resolve()
+        except OSError:
+            pass
         raw_dir = metadata.get("repo_dir")
         if isinstance(raw_dir, str) and raw_dir.strip():
             cand = Path(raw_dir.strip()).expanduser()
@@ -521,20 +562,13 @@ def _build_task_runner(
                     return cand.resolve()
             except OSError:
                 pass
-        from bounty_hunter.platforms.base import normalize_repo_slug
-
-        repo_raw = str(metadata.get("repo") or "").strip()
-        slug = normalize_repo_slug(repo_raw) or repo_raw
-        if not slug:
-            slug = normalize_repo_slug(target_asset)
-        if not slug and finding is not None:
-            slug = normalize_repo_slug(str(getattr(finding, "asset", "") or ""))
+        slug = _concrete_repo_slug(metadata, target_asset, finding)
         if not slug:
             return None
         try:
             from bounty_hunter.discovery.ast_sweep import RepoCacheManager
 
-            cand = RepoCacheManager(ws_root / "state" / "repo-cache").repo_dir(slug)
+            cand = RepoCacheManager(_repo_cache_root()).repo_dir(slug)
         except Exception:
             return None
         try:
@@ -543,6 +577,399 @@ def _build_task_runner(
         except OSError:
             pass
         return None
+
+    @staticmethod
+    def _valid_git_ref(ref: str) -> bool:
+        if not ref or ref in ("HEAD",):
+            return True
+        if ref.startswith("-") or ".." in ref or ":" in ref or " " in ref:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9._/@{}^~-]{1,200}", ref))
+
+    def _extract_git_archive(source_dir: Path, ref: str, dest: Path) -> bool:
+        ref = str(ref or "HEAD").strip() or "HEAD"
+        if not _valid_git_ref(ref):
+            return False
+
+        def _clear_dest() -> None:
+            try:
+                for child in dest.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        def _try_archive(ref_arg: str) -> bool:
+            cmd = [
+                "git",
+                "-c",
+                "protocol.ext.allow=never",
+                "-C",
+                str(source_dir),
+                "archive",
+                "--format=tar",
+                ref_arg,
+            ]
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                return False
+            extracted = False
+            total = 0
+            count = 0
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+                    for member in tf:
+                        if not member.name:
+                            continue
+                        rel = Path(member.name)
+                        if rel.is_absolute() or ".." in rel.parts or str(rel) in ("", "."):
+                            continue
+                        target = dest / rel
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                            continue
+                        if not member.isfile():
+                            continue
+                        count += 1
+                        total += max(0, int(member.size))
+                        if count > 50000 or total > 512 * 1024 * 1024:
+                            raise ValueError("repository snapshot exceeds safety cap")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        src = tf.extractfile(member)
+                        if src is None:
+                            continue
+                        with open(target, "wb") as out:
+                            while True:
+                                chunk = src.read(65536)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                        try:
+                            os.chmod(target, 0o755 if (member.mode & 0o111) else 0o644)
+                        except OSError:
+                            pass
+                        extracted = True
+                try:
+                    rc = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    return False
+                return rc == 0 and extracted
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return False
+            finally:
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+
+        if _try_archive(ref):
+            return True
+        if ref != "HEAD":
+            try:
+                fetch = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "protocol.ext.allow=never",
+                        "-C",
+                        str(source_dir),
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        ref,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return False
+            if fetch.returncode == 0:
+                _clear_dest()
+                if _try_archive(ref):
+                    return True
+        _clear_dest()
+        return False
+
+    def _copy_repo_snapshot(source_dir: Path, dest: Path) -> bool:
+        total = 0
+        count = 0
+        try:
+            for base, dirs, files in os.walk(source_dir, followlinks=False):
+                base_path = Path(base)
+                try:
+                    rel_base = base_path.relative_to(source_dir)
+                except ValueError:
+                    return False
+                if rel_base == Path("."):
+                    dirs[:] = [d for d in dirs if d != ".git"]
+                dirs[:] = [d for d in dirs if not (base_path / d).is_symlink()]
+                (dest / rel_base).mkdir(parents=True, exist_ok=True)
+                for fname in files:
+                    src_file = base_path / fname
+                    try:
+                        if src_file.is_symlink() or not src_file.is_file():
+                            continue
+                        size = src_file.stat().st_size
+                    except OSError:
+                        continue
+                    count += 1
+                    total += size
+                    if count > 50000 or total > 512 * 1024 * 1024:
+                        return False
+                    target = dest / rel_base / fname
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src_file, target)
+        except OSError:
+            return False
+        return True
+
+    def _prepare_case_repo(
+        ws_root: Path,
+        case_dir: Path,
+        metadata: Mapping[str, Any],
+        target_asset: str = "",
+        finding: Any = None,
+        *,
+        allow_fetch: bool = False,
+    ) -> Optional[Path]:
+        """Return a case-scoped ``repo/`` snapshot, materializing it from cache when needed."""
+        case_repo = case_dir / "repo"
+        try:
+            if case_repo.is_dir() and not case_repo.is_symlink():
+                return case_repo.resolve()
+        except OSError:
+            pass
+
+        source_dir: Optional[Path] = None
+        raw_dir = metadata.get("repo_dir")
+        if isinstance(raw_dir, str) and raw_dir.strip():
+            cand = Path(raw_dir.strip()).expanduser()
+            if not cand.is_absolute():
+                cand = case_dir / cand
+            try:
+                if cand.is_dir() and not cand.is_symlink():
+                    resolved = cand.resolve()
+                    if resolved == case_dir.resolve() or resolved.is_relative_to(case_dir.resolve()):
+                        return resolved
+                    source_dir = resolved
+            except OSError:
+                pass
+
+        slug = _concrete_repo_slug(metadata, target_asset, finding)
+        if source_dir is None and slug:
+            try:
+                from bounty_hunter.discovery.ast_sweep import RepoCacheManager
+                from bounty_hunter.discovery.source_pins import normalized_source_url
+
+                cache_root = _repo_cache_root()
+                manager = RepoCacheManager(cache_root)
+                cand = manager.repo_dir(slug)
+                try:
+                    cache_ok = cand.is_dir() and not cand.is_symlink()
+                except OSError:
+                    cache_ok = False
+                if not cache_ok and allow_fetch:
+                    clone_url = (
+                        normalized_source_url(target_asset)
+                        or normalized_source_url(str(metadata.get("repo") or ""))
+                        or normalized_source_url(f"https://github.com/{slug}")
+                        or None
+                    )
+                    try:
+                        fetched = manager.ensure_repo(slug, clone_url=clone_url)
+                    except Exception:
+                        fetched = None
+                    if fetched is not None:
+                        cand = Path(fetched)
+                        try:
+                            cache_ok = cand.is_dir() and not cand.is_symlink()
+                        except OSError:
+                            cache_ok = False
+                if cache_ok:
+                    resolved_cache = cand.resolve()
+                    base_resolved = cache_root.resolve()
+                    if resolved_cache == base_resolved or not resolved_cache.is_relative_to(base_resolved):
+                        cache_ok = False
+                if cache_ok:
+                    source_dir = cand.resolve()
+            except Exception:
+                source_dir = source_dir
+
+        if source_dir is None:
+            return None
+
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix=".repo-", dir=str(case_dir)))
+        except OSError:
+            return None
+        try:
+            pinned_ref = _resolve_pinned_ref(case_dir, metadata, target_asset, finding)
+            ok = False
+            if (source_dir / ".git").exists():
+                ok = _extract_git_archive(source_dir, pinned_ref or "HEAD", tmp_dir)
+            else:
+                ok = _copy_repo_snapshot(source_dir, tmp_dir)
+            if not ok:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return None
+            try:
+                os.replace(tmp_dir, case_repo)
+            except OSError:
+                if case_repo.is_dir() and not case_repo.is_symlink():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return case_repo.resolve()
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return None
+            return case_repo.resolve()
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+
+    @staticmethod
+    def _safe_repo_read(repo_dir: Path, rel_path: str, *, max_chars: int = 4000) -> str:
+        if not rel_path or "\x00" in rel_path:
+            return ""
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            return ""
+        cursor = repo_dir
+        for part in rel.parts:
+            cursor = cursor / part
+            try:
+                if cursor.is_symlink():
+                    return ""
+            except OSError:
+                return ""
+        try:
+            if not cursor.is_file():
+                return ""
+            return cursor.read_text(encoding="utf-8", errors="replace")[:max_chars]
+        except OSError:
+            return ""
+
+    def _build_lead_context(
+        repo_dir: Optional[Path],
+        metadata: Mapping[str, Any],
+    ) -> tuple[str, str]:
+        evidence = metadata.get("evidence")
+        evidence_map = evidence if isinstance(evidence, Mapping) else {}
+        code_parts: list[str] = []
+
+        diff = str(evidence_map.get("unified_diff") or "").strip()
+        if diff:
+            code_parts.append("Unified diff from security fix commit:\n" + diff[:6000])
+
+        changed_files = [str(f) for f in (evidence_map.get("changed_files") or ()) if str(f).strip()]
+        changed_symbols = [str(s) for s in (evidence_map.get("changed_symbols") or ()) if str(s).strip()]
+        if changed_files:
+            code_parts.append("Changed files: " + ", ".join(changed_files[:30]))
+        if changed_symbols:
+            code_parts.append("Changed symbols: " + ", ".join(changed_symbols[:30]))
+        snippet = str(evidence_map.get("snippet") or "").strip()
+        if snippet:
+            code_parts.append("Scanner snippet:\n" + snippet[:2000])
+
+        if repo_dir is not None:
+            # File/line context for AST hits.
+            hit_file = str(evidence_map.get("file") or "").strip()
+            if not hit_file and changed_files:
+                hit_file = changed_files[0]
+            if hit_file:
+                line_raw = evidence_map.get("line")
+                try:
+                    line_no = max(1, int(line_raw)) if line_raw is not None else 0
+                except (TypeError, ValueError):
+                    line_no = 0
+                file_text = _safe_repo_read(
+                    repo_dir,
+                    hit_file,
+                    max_chars=400_000 if line_no else 3500,
+                )
+                if file_text:
+                    if line_no:
+                        lines = file_text.splitlines()
+                        lo = max(0, line_no - 30)
+                        hi = min(len(lines), line_no + 35)
+                        excerpt = "\n".join(
+                            f"{i + 1}: {lines[i][:500]}" for i in range(lo, hi)
+                        )
+                        code_parts.append(
+                            f"Code around {hit_file}:{line_no}:\n{excerpt[:8000]}"
+                        )
+                    else:
+                        code_parts.append(f"File {hit_file}:\n{file_text}")
+            for rel in changed_files[:2]:
+                if rel == hit_file:
+                    continue
+                file_text = _safe_repo_read(repo_dir, rel, max_chars=2500)
+                if file_text:
+                    code_parts.append(f"Changed file {rel}:\n{file_text}")
+
+            # Repository brief (tree + README) for pinned-source recon and fallback context.
+            tree: list[str] = []
+            try:
+                for entry in sorted(repo_dir.iterdir(), key=lambda p: p.name):
+                    if entry.name == ".git" or entry.is_symlink():
+                        continue
+                    tree.append(entry.name + ("/" if entry.is_dir() else ""))
+                    if len(tree) >= 80:
+                        break
+            except OSError:
+                tree = []
+            brief_lines: list[str] = []
+            if tree:
+                brief_lines.append("Repository top-level (mounted at case_dir/repo): " + ", ".join(tree))
+            for readme_name in ("README.md", "README", "readme.md", "README.rst"):
+                readme = _safe_repo_read(repo_dir, readme_name, max_chars=2500)
+                if readme:
+                    brief_lines.append(f"{readme_name} excerpt:\n{readme}")
+                    break
+            if brief_lines:
+                code_parts.append("\n".join(brief_lines))
+
+        caller_lines: list[str] = []
+        callers = evidence_map.get("sibling_callers")
+        if isinstance(callers, list):
+            for caller in callers[:15]:
+                if not isinstance(caller, Mapping):
+                    continue
+                sym = str(caller.get("symbol") or "").strip()
+                file_name = str(caller.get("file") or "").strip()
+                line = caller.get("line")
+                snippet_text = str(caller.get("snippet") or "").strip()
+                prefix = f"- {sym}: " if sym else "- "
+                caller_lines.append(f"{prefix}{file_name}:{line}: {snippet_text[:300]}")
+        caller_context = "\n".join(caller_lines)
+        return "\n\n".join(code_parts), caller_context
+
+    def _read_lead_analysis(case_dir: Path) -> dict[str, Any]:
+        path = case_dir / "lead_analysis.json"
+        try:
+            if path.is_symlink() or not path.is_file():
+                return {}
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_lead_analysis(case_dir: Path, payload: Mapping[str, Any]) -> None:
+        path = case_dir / "lead_analysis.json"
+        try:
+            path.write_text(json.dumps(dict(payload), indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     def _lead_from_case(case: Any, metadata: Mapping[str, Any]) -> Any:
         from bounty_hunter.discovery.lead_queue import DiscoveryLead
@@ -692,17 +1119,48 @@ def _build_task_runner(
                         TaskStatus.FAILED,
                         f"lead analyst missing program detail for {program_key!r}",
                     )
+                target_asset = _case_target_asset(metadata)
+                asset_type = str(metadata.get("asset_type") or "").strip().lower()
+                repo_dir = _prepare_case_repo(
+                    ws,
+                    case_dir,
+                    metadata,
+                    target_asset,
+                    allow_fetch=asset_type in ("source", "contract"),
+                )
+                code_context, caller_context = _build_lead_context(repo_dir, metadata)
                 lead = _lead_from_case(case, metadata)
                 analysis = await pipeline.lead_analyst.analyze_lead(
                     lead,
                     program=detail,
+                    code_context=code_context,
+                    caller_context=caller_context,
                     case_id=task.case_id,
                     task_id=task.task_id,
                 )
-                if not getattr(analysis, "accepted", False):
-                    disqualified = str(
-                        getattr(analysis, "disqualified_reason", "") or ""
-                    ).strip()
+                accepted = bool(getattr(analysis, "accepted", False))
+                disqualified = str(
+                    getattr(analysis, "disqualified_reason", "") or ""
+                ).strip()
+                _write_lead_analysis(
+                    case_dir,
+                    {
+                        "accepted": accepted,
+                        "lead_id": lead.lead_id,
+                        "lane": lead.lane,
+                        "reachable": bool(getattr(analysis, "reachable", False)),
+                        "confidence": getattr(analysis, "confidence", 0.0),
+                        "severity": getattr(analysis, "severity", ""),
+                        "adjusted_ev": getattr(analysis, "adjusted_ev", 0.0),
+                        "entry_point": getattr(analysis, "entry_point", ""),
+                        "sink": getattr(analysis, "sink", ""),
+                        "caller_chain": list(getattr(analysis, "caller_chain", ()) or ()),
+                        "brief": getattr(analysis, "brief", ""),
+                        "disqualified_reason": disqualified,
+                        "has_repo_checkout": repo_dir is not None,
+                    },
+                )
+                if not accepted:
                     reason = disqualified or "lead was rejected by the lead analyst"
                     return _settle_task_with_reason(
                         task.task_id,
@@ -724,8 +1182,43 @@ def _build_task_runner(
                 )
 
             if task.role == Role.PLANNER:
+                asset_type = str(metadata.get("asset_type") or "").strip().lower()
+                is_source_case = asset_type in ("source", "contract")
+                target_asset = _case_target_asset(metadata)
+                repo_dir = None
+                if is_source_case:
+                    repo_dir = _prepare_case_repo(
+                        ws,
+                        case_dir,
+                        metadata,
+                        target_asset,
+                        allow_fetch=True,
+                    )
+                    if repo_dir is None:
+                        return _settle_task_with_reason(
+                            task.task_id,
+                            TaskStatus.BLOCKED,
+                            "planner blocked: pinned source repository checkout unavailable "
+                            f"for {target_asset or metadata.get('repo') or 'source asset'}",
+                        )
                 pipeline.planner.cache_dir = ws / "state" / "plans"
-                await pipeline.planner.plan(case_dir, case_id=task.case_id, task_id=task.task_id)
+                lead_analysis = _read_lead_analysis(case_dir)
+                lead_brief = str(lead_analysis.get("brief") or "").strip()
+                env_facts: list[str] = []
+                pinned_ref = _resolve_pinned_ref(case_dir, metadata, target_asset)
+                if pinned_ref:
+                    env_facts.append(f"pinned_ref: {pinned_ref}")
+                if repo_dir is not None:
+                    env_facts.append("Pinned source checkout is mounted in the sandbox at repo/")
+                lead = _lead_from_case(case, metadata)
+                await pipeline.planner.plan(
+                    case_dir,
+                    case_id=task.case_id,
+                    lead=lead,
+                    lead_brief=lead_brief,
+                    environment_facts=env_facts,
+                    task_id=task.task_id,
+                )
                 scout_task = _find_role_task(task.case_id, Role.SCOUT)
                 if scout_task is None:
                     return _settle_task_with_reason(
@@ -748,6 +1241,23 @@ def _build_task_runner(
                 )
 
             if task.role == Role.RESEARCHER:
+                asset_type = str(metadata.get("asset_type") or "").strip().lower()
+                if asset_type in ("source", "contract"):
+                    target_asset = _case_target_asset(metadata)
+                    repo_dir = _prepare_case_repo(
+                        ws,
+                        case_dir,
+                        metadata,
+                        target_asset,
+                        allow_fetch=True,
+                    )
+                    if repo_dir is None:
+                        return _settle_task_with_reason(
+                            task.task_id,
+                            TaskStatus.BLOCKED,
+                            "researcher blocked: pinned source repository checkout unavailable "
+                            f"for {target_asset or metadata.get('repo') or 'source asset'}",
+                        )
                 proxy_started = False
                 try:
                     scope_cand = case_dir / "researcher-scope.json"

@@ -81,7 +81,7 @@ budget_tiers:
 watchdog:
   action_loop_warn_repeats: 2
   action_loop_kill_repeats: 3
-  max_idle_turns: 6
+  max_idle_turns: 12
   transient_max_retries: 3
   transient_backoff_base_seconds: 2.0
   permanent_max_retries: 0

@@ -136,9 +136,13 @@ or authorize external work.
   last cycle's counts and errors. Rejected/skipped lead reasons, failed or
   blocked task details, and blocked/no-progress notes explain why a running
   campaign has not produced new cases or findings. Start requires explicit
-  confirmation; Stop ends the active loop and never submits reports. Campaign
-  and status failures show sanitized, actionable error details instead of a
-  generic error.
+  confirmation; Stop ends the active loop and never submits reports. Stopping
+  or closing the desktop keeps your saved dispatch gate and
+  `state/scout_dispatch.enabled` marker, and a stale `running` state whose
+  recorded PID has exited no longer blocks a new Start. Campaign run outcomes
+  (completed, failed, stopped and blocked) are also queued through the
+  notification outbox. Campaign and status failures show sanitized,
+  actionable error details instead of a generic error.
 - **Findings**: review finding packets. Public submission still requires
   independent review and explicit per-report owner approval.
 - **Health** shows local status and offers a preview of the diagnostic export.
@@ -240,11 +244,11 @@ does not create `state/`.
 
 | Location in the workspace | What it controls |
 | --- | --- |
-| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. API keys and `api_key_env` are optional for keyless or local providers; role assignments, including `second_opinion`, are optional (skipped after reviewer PASS when unassigned; when assigned, `second_opinion` needs two distinct non-reviewer families and fails closed on errors, dissent or insufficient consensus), and one configured provider/API key can start a campaign when `second_opinion` is unassigned. Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
+| `config/routing.yaml` | Model providers (`providers`: `type`, `base_url`, `api_key_env`, `family`, `local`), per-role models (`roles`), optional USD `pricing_per_million` rates (per 1M tokens, keyed by `<model>` or `<provider>/<model>`, used when a provider reports $0 cost), cost caps and circuit breakers. Credentials are environment variables named by `api_key_env` (for example `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `ROUTERPLUS_API_KEY`, `OPENAI_COMPAT_API_KEY`); optional local `llama.cpp` (`local_llama_server`) needs no key. No local server, local AI/model or provider key is required for a clean workspace: the example routing starts with no active providers or role assignments, provider examples are commented and used only if the operator configures them, and unused or optional providers do not block readiness. API keys and `api_key_env` are optional for keyless or local providers; role assignments, including `second_opinion`, are optional (skipped after reviewer PASS when unassigned; when assigned, `second_opinion` needs two distinct non-reviewer families and fails closed on errors, dissent or insufficient consensus), and one configured provider/API key can start a campaign when `second_opinion` is unassigned. Commented examples cover OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, OpenCode, OpenCode Go, RouterPlus, custom OpenAI-compatible endpoints and optional local `local_llama_server`; the GUI **Setup** page provides presets and stores API keys only in the workspace `.env` (mode `0600`). Never put secrets in YAML. `prompt show` previews composed prompts. |
 | `config/harnesses.yaml` | Execution harnesses (`native` default, `hermes`, `opencode`, `acp_t3`, and `generic_cli` with `command`/`args`) and `mcp_server` tools including `browser_job`. External CLIs and accounts are installed separately and stay disabled unless enabled. |
 | `config/sandboxes.yaml` | Sandbox profiles and toolchains (`scout_ro`, `source_*`, `browser_lp`, `reviewer_ro`, `submitter_ro`) and browser engine configuration. |
 | `config/platforms.yaml` | Platform adapters and token environment variable names (`H1_API_TOKEN`, `BUGCROWD_API_TOKEN`, `INTIGRITI_PAT`, and others), payability rules and community mirrors. |
-| `config/pipeline.yaml` | Autonomy and safety flags, `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets, concurrency and notifications. |
+| `config/pipeline.yaml` | Autonomy and safety flags, `discovery` lanes and per-cycle caps, jobs and prompt overlays, budgets, `watchdog` thresholds (`max_idle_turns=12` counted once per model turn while identical action loops still stop at 3 repeats), concurrency and notifications. |
 | `prompts/` or `config/prompts/` | Prompt overlays. `setup` seeds `config/prompts/` from the packaged overlays without overwriting existing files. |
 | `.env.example` | Generated template of environment variable names only for variables referenced by active workspace config (platform, notification and configured providers); `setup` never creates `.env`, and a clean workspace lists no provider keys. Copy it to a private `.env` (mode `0600`) and add only keys you configure. The GUI and direct CLI both load the workspace `.env` (existing environment variables take precedence), and systemd units load `~/bounty-workspace/.env` via `EnvironmentFile`. Never put secrets in YAML or commit real values. |
 
@@ -289,7 +293,10 @@ The campaign is fail-closed and requires explicit dispatch opt-in. `--enable`
 (or GUI Start confirmation) writes `pipeline.dispatch_enabled: true` and the
 consistent `state/scout_dispatch.enabled` marker; saving the desktop gate
 verifies both and surfaces write or verification failures instead of reporting
-success. A missing, malformed or disagreeing marker blocks the CLI. Safe defaults remain
+success. A missing, malformed or disagreeing marker blocks the CLI. The saved
+dispatch gate and marker persist when a campaign stops, the desktop campaign
+thread exits or the desktop closes; only an explicit disable action turns them
+off. Safe defaults remain
 `dispatch_enabled: false`, `cron_paused: true` and
 `allow_active_testing_default: false`; `--disable` turns dispatch off. Public
 report submission is never autonomous and owner approval is always required.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
@@ -214,6 +215,7 @@ class NativeHarness(AgentHarness):
         case_dir: Path,
         bridge: HarnessTelemetryBridge,
         seen_reads: set[tuple[str, int]],
+        seen_outputs: set[str],
     ) -> tuple[str, bool, Optional[int]]:
         """Execute a single tool inside sandbox/containment. Returns ``(output, has_progress, err_status)``."""
         args = dict(tc.arguments or {})
@@ -229,7 +231,17 @@ class NativeHarness(AgentHarness):
                 timeout=int(args["timeout"]) if isinstance(args.get("timeout"), int) else None,
             )
             payload = {"returncode": res.returncode, "output": res.output[:16384], "timed_out": res.timed_out}
-            return json.dumps(payload), False, None
+            output = res.output[:16384]
+            digest = hashlib.sha256(f"{res.returncode}\x1f{output}".encode("utf-8", "replace")).hexdigest()
+            progress = (
+                res.returncode == 0
+                and not res.timed_out
+                and bool(output.strip())
+                and digest not in seen_outputs
+            )
+            if output.strip():
+                seen_outputs.add(digest)
+            return json.dumps(payload), progress, None
 
         if name == "read_file":
             path = str(args.get("path") or "")
@@ -270,7 +282,18 @@ class NativeHarness(AgentHarness):
                 "print(\"\\n\".join(hits) if hits else \"NO_MATCHES\")'"
             )
             res = await sandbox.aexecute(py, stdin_data=req_json)
-            return res.output[:16384], False, None
+            output = res.output[:16384]
+            stripped = output.strip()
+            digest = hashlib.sha256(stripped.encode("utf-8", "replace")).hexdigest()
+            progress = (
+                res.returncode == 0
+                and bool(stripped)
+                and stripped != "NO_MATCHES"
+                and digest not in seen_outputs
+            )
+            if stripped:
+                seen_outputs.add(digest)
+            return output, progress, None
 
         if name == "scope_fetch":
             url = str(args.get("url") or "")
@@ -473,6 +496,7 @@ class NativeHarness(AgentHarness):
         branch_turns = 0
         branches_explored = 1
         seen_reads: set[tuple[str, int]] = set()
+        seen_outputs: set[str] = set()
         warned_keys: dict[tuple[str, str, str], str] = {}
         highest_tier = bridge.budget.tier
         tier_order = (BudgetTier.TIER_0, BudgetTier.TIER_1, BudgetTier.TIER_2, BudgetTier.TIER_3)
@@ -508,11 +532,14 @@ class NativeHarness(AgentHarness):
                             turns_used=total_turns,
                             branches_explored=branches_explored,
                             watchdog_events=list(bridge.watchdog_events),
+                            cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                            total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
                         )
                     branches_explored += 1
                     current_branch = next_br
                     branch_turns = 0
                     seen_reads.clear()
+                    seen_outputs.clear()
                     warned_keys.clear()
                     bridge.reset_for_branch(current_branch.branch_id)
                     if self.context_pruning_on_pivot:
@@ -557,6 +584,8 @@ class NativeHarness(AgentHarness):
                         turns_used=total_turns,
                         branches_explored=branches_explored,
                         watchdog_events=list(bridge.watchdog_events),
+                        cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                        total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
                         error=str(exc),
                     )
                 except TransientLLMError as exc:
@@ -575,6 +604,8 @@ class NativeHarness(AgentHarness):
                         turns_used=total_turns,
                         branches_explored=branches_explored,
                         watchdog_events=list(bridge.watchdog_events),
+                        cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                        total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
                         error=wd_ev.reason,
                     )
                 except (PermanentLLMError, LLMError) as exc:
@@ -616,6 +647,7 @@ class NativeHarness(AgentHarness):
 
                 branch_killed = False
                 kill_reason = ""
+                turn_progress = False
                 for tc in completion.tool_calls:
                     canonical_key = (
                         current_branch.branch_id,
@@ -629,6 +661,7 @@ class NativeHarness(AgentHarness):
                             warned_keys[canonical_key],
                             has_progress=False,
                             turn=total_turns,
+                            advance_idle=False,
                         )
                         if wd_ev.action == WatchdogAction.KILL_BRANCH:
                             branch_killed = True
@@ -641,9 +674,12 @@ class NativeHarness(AgentHarness):
                         case_dir=case_dir,
                         bridge=bridge,
                         seen_reads=seen_reads,
+                        seen_outputs=seen_outputs,
                     )
                     if tier_order.index(bridge.budget.tier) > tier_order.index(highest_tier):
                         highest_tier = bridge.budget.tier
+                    if has_progress:
+                        turn_progress = True
 
                     if err_status is not None:
                         wd_ev = await bridge.observe_error(
@@ -658,6 +694,7 @@ class NativeHarness(AgentHarness):
                             out_text[:160],
                             has_progress=has_progress,
                             turn=total_turns,
+                            advance_idle=False,
                         )
 
                     if wd_ev.action == WatchdogAction.WARN:
@@ -675,6 +712,15 @@ class NativeHarness(AgentHarness):
                         ChatMessage(role="tool", name=tc.name, tool_call_id=tc.id, content=out_text)
                     )
 
+                if not branch_killed:
+                    wd_turn = await bridge.observe_turn(
+                        has_progress=turn_progress,
+                        turn=total_turns,
+                    )
+                    if wd_turn.action == WatchdogAction.KILL_BRANCH:
+                        branch_killed = True
+                        kill_reason = wd_turn.reason
+
                 if branch_killed:
                     chk = HypothesisChecklist.from_case_dir(case_dir)
                     next_br = chk.pivot_branch(
@@ -691,6 +737,8 @@ class NativeHarness(AgentHarness):
                             turns_used=total_turns,
                             branches_explored=branches_explored,
                             watchdog_events=list(bridge.watchdog_events),
+                            cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                            total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
                             error=kill_reason,
                         )
 
@@ -698,6 +746,7 @@ class NativeHarness(AgentHarness):
                     current_branch = next_br
                     branch_turns = 0
                     seen_reads.clear()
+                    seen_outputs.clear()
                     warned_keys.clear()
                     bridge.reset_for_branch(current_branch.branch_id)
                     await bridge.emit(

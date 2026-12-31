@@ -172,6 +172,7 @@ class HarnessTelemetryBridge:
         *,
         has_progress: bool = False,
         turn: int = 0,
+        advance_idle: bool = True,
     ) -> WatchdogEvent:
         ev = self.watchdog.record_action(
             self.task_id,
@@ -182,6 +183,7 @@ class HarnessTelemetryBridge:
             has_progress=has_progress,
             elapsed_seconds=self.elapsed_seconds(),
             allocated_seconds=float(self.budget.allocated_seconds),
+            advance_idle=advance_idle,
         )
         self.watchdog_events.append(ev)
         await self.emit(
@@ -199,6 +201,35 @@ class HarnessTelemetryBridge:
                 message=ev.reason,
             )
         )
+        return ev
+
+    async def observe_turn(
+        self,
+        *,
+        has_progress: bool = False,
+        turn: int = 0,
+    ) -> WatchdogEvent:
+        ev = self.watchdog.record_turn(
+            self.task_id,
+            self.branch_id,
+            has_progress=has_progress,
+            elapsed_seconds=self.elapsed_seconds(),
+            allocated_seconds=float(self.budget.allocated_seconds),
+        )
+        self.watchdog_events.append(ev)
+        if ev.action != WatchdogAction.ALLOW:
+            await self.emit(
+                HarnessEvent(
+                    kind="watchdog",
+                    task_id=self.task_id,
+                    branch_id=self.branch_id,
+                    turn=turn,
+                    has_progress=has_progress,
+                    watchdog_event=ev,
+                    budget_tier=self.budget.tier,
+                    message=ev.reason,
+                )
+            )
         return ev
 
     async def observe_error(

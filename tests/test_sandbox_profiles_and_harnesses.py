@@ -211,6 +211,76 @@ class SandboxProfilesAndWorkspaceTests(unittest.TestCase):
         self.assertEqual(wrapped_prlimit[0], "/usr/bin/prlimit")
         self.assertTrue(any(arg.startswith("--nproc=128") for arg in wrapped_prlimit))
 
+    def test_profiled_sandbox_passes_only_user_bus_env_to_systemd_wrapper(self):
+        from bounty_hunter.sandboxes import bwrap as bwrap_mod
+        from bounty_hunter.sandboxes import profiles as profiles_mod
+        from bounty_hunter.sandboxes.base import SandboxSpec
+
+        with tempfile.TemporaryDirectory(prefix="bh-systemd-env-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "case"
+            ws.mkdir()
+            state_root = root / "state"
+            sandbox = profiles_mod.ProfiledBubblewrapSandbox(
+                SandboxSpec(
+                    task_id="systemd-env",
+                    profile_name="source_python",
+                    workspace=ws,
+                    state_root=state_root,
+                )
+            )
+            captured: list[dict] = []
+
+            def _fake_spawn(argv, stdin_data=None, **kwargs):
+                captured.append({"argv": argv, **kwargs})
+                return object()
+
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                        "XDG_RUNTIME_DIR": "/run/user/1000",
+                        "SYNTHETIC_OTHER_SETTING": "must-not-leak",
+                    },
+                ):
+                    with mock.patch.object(
+                        profiles_mod,
+                        "wrap_resource_limits",
+                        return_value=[
+                            "/usr/bin/systemd-run",
+                            "--user",
+                            "--scope",
+                            "--",
+                            "/usr/bin/bwrap",
+                        ],
+                    ), mock.patch.object(bwrap_mod, "_spawn", side_effect=_fake_spawn):
+                        sandbox._env._run_bash("true")
+                env = captured[-1]["env"]
+                self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+                self.assertEqual(env["XDG_RUNTIME_DIR"], "/run/user/1000")
+                self.assertNotIn("SYNTHETIC_OTHER_SETTING", env)
+
+                captured.clear()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                        "XDG_RUNTIME_DIR": "/run/user/1000",
+                    },
+                ):
+                    with mock.patch.object(
+                        profiles_mod,
+                        "wrap_resource_limits",
+                        return_value=["/usr/bin/bwrap", "--", "true"],
+                    ), mock.patch.object(bwrap_mod, "_spawn", side_effect=_fake_spawn):
+                        sandbox._env._run_bash("true")
+                env = captured[-1]["env"]
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", env)
+                self.assertNotIn("XDG_RUNTIME_DIR", env)
+            finally:
+                sandbox.cleanup()
+
     def test_workspace_manager_atomic_creation_containment_helpers_and_hashes(self):
         from bounty_hunter.sandboxes.bwrap import SandboxPolicyError
         from bounty_hunter.sandboxes.workspace import WorkspaceManager
@@ -673,7 +743,7 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 return PreflightResult(ok=True)
 
             def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
-                return CommandResult(returncode=0, output=command)
+                return CommandResult(returncode=1, output="failed")
 
             def cleanup(self) -> None:
                 return None
@@ -685,7 +755,8 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
                 hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
             )
             chk.save(case_dir)
-            # 6 distinct commands with zero state delta (no progress) -> Layer 2 stagnation kill!
+            # Distinct commands that fail with no useful output -> one idle model turn each;
+            # Layer 2 stagnation kills at max_idle_turns=6.
             responses = [
                 Completion(tool_calls=(ToolCall(id=f"c{i}", name="sandbox_exec", arguments={"command": f"echo step-{i}"}),))
                 for i in range(8)
@@ -709,6 +780,101 @@ class MultiHarnessAndMCPTests(unittest.TestCase):
             )
             self.assertEqual(outcome.status, "killed_by_watchdog")
             self.assertTrue(any("stagnation" in ev.reason.lower() for ev in outcome.watchdog_events))
+
+    def test_native_harness_counts_idle_per_model_turn_and_rewards_new_output(self):
+        from bounty_hunter.harnesses.base import WorkerRequest
+        from bounty_hunter.harnesses.native import NativeHarness
+        from bounty_hunter.sandboxes.base import CommandResult, ExecutionSandbox, PreflightResult, SandboxSpec
+
+        class _FailSandbox(ExecutionSandbox):
+            def __init__(self, spec: SandboxSpec) -> None:
+                self._spec = spec
+
+            @property
+            def spec(self) -> SandboxSpec:
+                return self._spec
+
+            @property
+            def is_isolated(self) -> bool:
+                return True
+
+            def preflight(self) -> PreflightResult:
+                return PreflightResult(ok=True)
+
+            def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
+                return CommandResult(returncode=1, output="failed")
+
+            def cleanup(self) -> None:
+                return None
+
+        class _UniqueOutputSandbox(_FailSandbox):
+            def execute(self, command: str, *, cwd=None, timeout=None, stdin_data=None) -> CommandResult:
+                return CommandResult(returncode=0, output=f"RESULT:{command}")
+
+        with tempfile.TemporaryDirectory(prefix="bh-turns-") as tmp:
+            case_dir = Path(tmp).resolve()
+            HypothesisChecklist(
+                case_id="c-turns",
+                hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
+            ).save(case_dir)
+            # Three failing tool calls in one model turn count as ONE idle turn (max_idle_turns=3).
+            responses = [
+                Completion(tool_calls=tuple(
+                    ToolCall(id=f"a{i}", name="sandbox_exec", arguments={"command": f"cmd-{i}"})
+                    for i in range(3)
+                )),
+                Completion(tool_calls=(ToolCall(id="b0", name="sandbox_exec", arguments={"command": "cmd-b"}),)),
+                Completion(content="done"),
+            ]
+            router, _ = _make_router(responses)
+            harness = NativeHarness(
+                router=router,
+                sandbox_factory=lambda spec: _FailSandbox(spec),
+                watchdog=Watchdog(warn_repeats=2, kill_repeats=3, max_idle_turns=3),
+            )
+            outcome = asyncio.run(
+                harness.execute(
+                    WorkerRequest(
+                        task_id="t-turns",
+                        case_id="c-turns",
+                        role=Role.RESEARCHER,
+                        prompt="Check H1",
+                        case_dir=case_dir,
+                    )
+                )
+            )
+            self.assertEqual(outcome.status, "completed")
+            self.assertFalse(any(ev.action == WatchdogAction.KILL_BRANCH for ev in outcome.watchdog_events))
+
+        with tempfile.TemporaryDirectory(prefix="bh-progress-") as tmp:
+            case_dir = Path(tmp).resolve()
+            HypothesisChecklist(
+                case_id="c-progress",
+                hypotheses=[Hypothesis(id="H1", statement="Only branch", status="testing", branch_id="br-1")],
+            ).save(case_dir)
+            responses = [
+                Completion(tool_calls=(ToolCall(id=f"u{i}", name="sandbox_exec", arguments={"command": f"inspect-{i}"}),))
+                for i in range(4)
+            ] + [Completion(content="done")]
+            router, _ = _make_router(responses)
+            harness = NativeHarness(
+                router=router,
+                sandbox_factory=lambda spec: _UniqueOutputSandbox(spec),
+                watchdog=Watchdog(warn_repeats=2, kill_repeats=3, max_idle_turns=2),
+            )
+            outcome = asyncio.run(
+                harness.execute(
+                    WorkerRequest(
+                        task_id="t-progress",
+                        case_id="c-progress",
+                        role=Role.RESEARCHER,
+                        prompt="Check H1",
+                        case_dir=case_dir,
+                    )
+                )
+            )
+            self.assertEqual(outcome.status, "completed")
+            self.assertFalse(any(ev.action == WatchdogAction.KILL_BRANCH for ev in outcome.watchdog_events))
 
     def test_mcp_server_jsonrpc_confinement_and_watchdog(self):
         from bounty_hunter.harnesses.mcp_server import MCPServer

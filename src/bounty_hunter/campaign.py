@@ -51,6 +51,7 @@ CAMPAIGN_JOB = "autonomous_campaign"
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _STATE_DEFAULTS: dict[str, Any] = {
     "running": False,
+    "stale_running": False,
     "pid": None,
     "cycle": 0,
     "started_at": None,
@@ -420,6 +421,127 @@ def _read_campaign_state(root: Path) -> tuple[dict[str, Any], Optional[str]]:
         return _merge_state_defaults(None), "campaign state invalid"
 
 
+def _pid_alive(pid: Any) -> bool:
+    """Cross-platform process liveness check safe to use on Windows.
+
+    ``os.kill(pid, 0)`` terminates processes on Windows, so Windows uses the
+    Win32 process API instead.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except (OSError, ValueError):
+            return False
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_bytes()
+            if raw:
+                tail = raw.rsplit(b")", 1)[-1].lstrip()
+                if tail[:1] == b"Z":
+                    return False
+        except OSError:
+            pass
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return False
+            handle = windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if not windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                windll.kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return False
+    return False
+
+
+def _campaign_running_live(state: Mapping[str, Any]) -> bool:
+    """Return True only when the state says running and its PID still exists.
+
+    Legacy state files without a PID stay conservative (treated as running) so
+    older workspaces are not misreported; all current writers record a PID.
+    """
+    if not bool(state.get("running", False)):
+        return False
+    pid = state.get("pid")
+    if pid is None:
+        return True
+    return _pid_alive(pid)
+
+
+def _reconcile_running_view(state: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile an in-memory state snapshot when the recorded PID is dead."""
+    if bool(state.get("running", False)) and not _campaign_running_live(state):
+        reconciled = dict(state)
+        reconciled["running"] = False
+        reconciled["stale_running"] = True
+        reconciled["active_cycle"] = None
+        reconciled["active_phase"] = None
+        reconciled["active_started_at"] = None
+        return reconciled
+    return state
+
+
+def reconcile_campaign_state(ws, *, force_pid: Optional[int] = None) -> dict[str, Any]:
+    """Persistently clear a stale ``running=true`` state.
+
+    A state is stale when its recorded PID is gone, or when ``force_pid`` is
+    supplied (the caller's own PID) and the state was written by that process
+    even though its campaign worker has already exited.
+    """
+    root = _workspace_root(ws)
+    state, error = _read_campaign_state(root)
+    if error:
+        return _reconcile_running_view(state)
+    recorded_pid = state.get("pid")
+    forced = (
+        force_pid is not None
+        and isinstance(recorded_pid, int)
+        and not isinstance(recorded_pid, bool)
+        and recorded_pid == force_pid
+    )
+    if bool(state.get("running", False)) and (not _campaign_running_live(state) or forced):
+        stale_pid = state.get("pid")
+        now_iso = utc_now().isoformat()
+        state.update(
+            {
+                "running": False,
+                "stale_running": True,
+                "updated_at": now_iso,
+                "active_cycle": None,
+                "active_phase": None,
+                "active_started_at": None,
+            }
+        )
+        try:
+            _write_campaign_state(root, state)
+        except Exception:
+            pass
+        try:
+            _append_campaign_log(
+                root,
+                f"[{now_iso}] cleared stale campaign running state pid={stale_pid}",
+            )
+        except Exception:
+            pass
+        return state
+    return _reconcile_running_view(state)
+
+
 def _stop_requested(root: Path) -> bool:
     path = campaign_stop_path(root)
     try:
@@ -473,6 +595,7 @@ def load_campaign_state(ws) -> dict[str, Any]:
     state, error = _read_campaign_state(root)
     if error:
         state["error"] = error
+    state = _reconcile_running_view(state)
     stop_marker = _stop_requested(root)
     state["stop_requested"] = bool(state.get("stop_requested")) or stop_marker
     state["stop_marker"] = stop_marker
@@ -519,6 +642,7 @@ def _write_cycle_progress_state(
     state = dict(current)
     state.update(
         {
+            "running": _campaign_running_live(current),
             "active_cycle": int(cycle),
             "active_phase": _sanitize_text(phase, 60),
             "active_started_at": started_at.isoformat(),
@@ -593,6 +717,7 @@ def _record_cycle_failure(root: Path, exc: BaseException) -> None:
     state = dict(current)
     state.update(
         {
+            "running": _campaign_running_live(current),
             "active_cycle": None,
             "active_phase": None,
             "active_started_at": None,
@@ -641,6 +766,7 @@ def _record_cycle_not_started(
         state = dict(current)
         state.update(
             {
+                "running": _campaign_running_live(current),
                 "active_cycle": None,
                 "active_phase": None,
                 "active_started_at": None,
@@ -668,6 +794,116 @@ def _record_cycle_not_started(
             pass
     except Exception:
         return
+
+
+# ---------------------------------------------------------------------------
+# Campaign lifecycle notifications
+# ---------------------------------------------------------------------------
+
+def _campaign_event_payload(
+    status: str,
+    *,
+    cycle: Optional[int] = None,
+    cycles: Optional[int] = None,
+    report: Optional[Mapping[str, Any]] = None,
+    error: Any = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"status": _sanitize_text(status, 40) or "failed"}
+    if cycle is not None:
+        try:
+            value = int(cycle)
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        if value is not None and value >= 0:
+            payload["cycle"] = value
+    if cycles is not None:
+        try:
+            value = int(cycles)
+        except (TypeError, ValueError, OverflowError):
+            value = None
+        if value is not None and value >= 0:
+            payload["cycles"] = value
+    if isinstance(report, Mapping):
+        for key in (
+            "programs_synced",
+            "diffs_detected",
+            "leads_generated",
+            "leads_qualified",
+            "leads_enqueued",
+            "leads_skipped",
+            "tasks_queued",
+        ):
+            value = report.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                payload[key] = value
+        for key in ("started_at", "finished_at"):
+            raw = report.get(key)
+            if isinstance(raw, str) and raw.strip():
+                payload[key] = _sanitize_text(raw, 64)
+    if error is not None and str(error).strip():
+        payload["error"] = _sanitize_text(error, 300)
+    return payload
+
+
+def _emit_campaign_notification(
+    root: Path,
+    kind: str,
+    payload: Mapping[str, Any],
+    *,
+    store: Any = None,
+    cfg: Any = None,
+    fingerprint: Optional[str] = None,
+) -> None:
+    """Best-effort durable notification for a campaign lifecycle outcome."""
+    if not _workspace_initialized(root):
+        return
+    own_store = store is None
+    try:
+        from bounty_hunter.core.notifications import (
+            NotificationDispatcher,
+            NotificationOutbox,
+        )
+
+        if store is None:
+            store = Store(root / "state" / "pipeline.db")
+        outbox = NotificationOutbox(store)
+        ident = (
+            payload.get("started_at")
+            or payload.get("finished_at")
+            or payload.get("cycle")
+            or utc_now().isoformat()
+        )
+        fp = fingerprint or f"{kind}:{payload.get('status', '')}:{ident}"
+        outbox.enqueue(kind, fp, dict(payload))
+        try:
+            if cfg is None:
+                cfg = load_workspace_config(root, allow_example_fallback=False)
+            dispatcher = _build_dispatcher(root, store, cfg)
+        except Exception:
+            dispatcher = NotificationDispatcher(
+                outbox,
+                alerts_log=root / "state" / "alerts.jsonl",
+            )
+        dispatcher.flush()
+    except Exception:
+        return
+    finally:
+        if own_store and store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
+
+def _run_notification_kind(status: str) -> str:
+    return {
+        "completed": "campaign_completed",
+        "stopped": "campaign_stopped",
+        "blocked": "campaign_blocked",
+        "busy": "campaign_failed",
+        "failed": "campaign_failed",
+        "error": "campaign_failed",
+    }.get(str(status or "").strip().lower(), "campaign_failed")
 
 
 # ---------------------------------------------------------------------------
@@ -1432,6 +1668,7 @@ def campaign_status(ws) -> dict[str, Any]:
     state, state_error = _read_campaign_state(root)
     if state_error:
         errors.append(state_error)
+    state = _reconcile_running_view(state)
     stop_marker = _stop_requested(root)
     heartbeat_age = _heartbeat_age(state)
     raw_active_cycle = state.get("active_cycle")
@@ -1454,6 +1691,7 @@ def campaign_status(ws) -> dict[str, Any]:
     )
     campaign = {
         "running": bool(state.get("running", False)),
+        "stale_running": bool(state.get("stale_running", False)),
         "cycle": int(state.get("cycle", 0) or 0),
         "pid": state.get("pid"),
         "started_at": state.get("started_at"),
@@ -1853,6 +2091,7 @@ def _fix_bypass_leads(
     errors: list[str],
     should_stop=None,
     resolver=None,
+    repo_cache_dir: Optional[Path] = None,
 ) -> list[Any]:
     from bounty_hunter.discovery.advisory_miner import DiffEnrichedAdvisoryMiner
     from bounty_hunter.discovery.lead_queue import DiscoveryLead
@@ -1870,9 +2109,23 @@ def _fix_bypass_leads(
         if len(seen_repos) >= max_repos:
             break
         seen_repos.add(slug)
+        local_repo: Optional[Path] = None
+        if repo_cache_dir is not None:
+            try:
+                from bounty_hunter.discovery.ast_sweep import RepoCacheManager
+
+                cached = RepoCacheManager(repo_cache_dir).repo_dir(slug)
+                if cached.is_dir() and not cached.is_symlink():
+                    local_repo = cached.resolve()
+            except Exception:
+                local_repo = None
         try:
             candidates = miner.mine_repo(
-                slug, days=14, program_hint=program.program_key, now=now
+                slug,
+                days=14,
+                program_hint=program.program_key,
+                local_repo_path=local_repo,
+                now=now,
             )
         except Exception as exc:
             errors.append(_sanitize_text(f"advisory mine {slug} failed: {type(exc).__name__}"))
@@ -1908,6 +2161,10 @@ def _fix_bypass_leads(
                         "date": candidate.date,
                         "changed_files": list(candidate.changed_files),
                         "changed_symbols": list(candidate.changed_symbols),
+                        "unified_diff": (candidate.unified_diff or "")[:16000],
+                        "sibling_callers": [
+                            dict(c) for c in candidate.sibling_callers[:25]
+                        ],
                     },
                     metadata={
                         "repo": candidate.repo,
@@ -2209,6 +2466,7 @@ def run_cycle(
     job_name: str = CAMPAIGN_JOB,
     now: Optional[datetime] = None,
     stop_event=None,
+    notify: bool = True,
 ) -> dict[str, Any]:
     """Run one fail-closed campaign cycle: sync, discover, qualify, enqueue, drain."""
     root = _workspace_root(ws)
@@ -2226,17 +2484,38 @@ def run_cycle(
             job_name=job_name,
             now=now,
             stop_event=stop_event,
+            notify=notify,
         )
     except CampaignBlocked as exc:
+        message = str(exc) or type(exc).__name__
         _record_cycle_not_started(
             root,
             status="blocked",
-            message=str(exc) or type(exc).__name__,
+            message=message,
             require_workspace=True,
         )
+        if notify:
+            payload = _campaign_event_payload("blocked", error=message)
+            _emit_campaign_notification(
+                root,
+                "campaign_blocked",
+                payload,
+                fingerprint=f"campaign_blocked:{utc_now().isoformat()}",
+            )
         raise
     except BaseException as exc:
         _record_cycle_failure(root, exc)
+        if notify:
+            payload = _campaign_event_payload(
+                "failed",
+                error=f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
+            )
+            _emit_campaign_notification(
+                root,
+                "campaign_failed",
+                payload,
+                fingerprint=f"campaign_failed:{utc_now().isoformat()}",
+            )
         raise
 
 
@@ -2254,6 +2533,7 @@ def _run_cycle_impl(
     job_name: str = CAMPAIGN_JOB,
     now: Optional[datetime] = None,
     stop_event=None,
+    notify: bool = True,
 ) -> dict[str, Any]:
     root = _workspace_root(ws)
     _load_workspace_env_lazy(root)
@@ -2286,7 +2566,7 @@ def _run_cycle_impl(
                 cycle=next_cycle,
                 timestamp=finished.isoformat(),
             )
-            return _empty_report(
+            report = _empty_report(
                 cycle=int(existing_state.get("cycle", 0) or 0),
                 started_at=started,
                 finished_at=finished,
@@ -2294,6 +2574,20 @@ def _run_cycle_impl(
                 ok=False,
                 last_cycle=previous_last_cycle,
             )
+            if notify:
+                payload = _campaign_event_payload(
+                    "busy",
+                    cycle=int(existing_state.get("cycle", 0) or 0),
+                    report=report,
+                    error=busy_message,
+                )
+                _emit_campaign_notification(
+                    root,
+                    "campaign_failed",
+                    payload,
+                    fingerprint=f"campaign_busy:{started.isoformat()}",
+                )
+            return report
 
         errors: list[str] = []
         enqueued: list[dict[str, Any]] = []
@@ -2487,6 +2781,7 @@ def _run_cycle_impl(
                             errors=errors,
                             should_stop=_check_stop,
                             resolver=pin_resolver,
+                            repo_cache_dir=repo_cache_dir,
                         )
                     )
                 if lanes["js_mining"] and not offline and not _check_stop():
@@ -2767,7 +3062,7 @@ def _run_cycle_impl(
                     "last_status": status,
                     "last_error": errors[0] if errors else None,
                     "updated_at": finished.isoformat(),
-                    "running": bool(current_state.get("running", False)),
+                    "running": _campaign_running_live(current_state),
                     "stop_requested": bool(current_state.get("stop_requested"))
                     or _stop_now(root, stop_event),
                     "active_cycle": None,
@@ -2818,7 +3113,7 @@ def _run_cycle_impl(
                         "last_status": "failed",
                         "last_error": errors[0] if errors else None,
                         "updated_at": utc_now().isoformat(),
-                        "running": bool(current_state.get("running", False)),
+                        "running": _campaign_running_live(current_state),
                         "active_cycle": None,
                         "active_phase": None,
                         "active_started_at": None,
@@ -2827,6 +3122,29 @@ def _run_cycle_impl(
                 _write_json_private(campaign_state_path(root), state, 0o600)
             except Exception:
                 pass
+        if notify:
+            final_status = str(report.get("status") or status or "failed")
+            kind = _run_notification_kind(final_status)
+            error = None
+            raw_errors = report.get("errors")
+            if isinstance(raw_errors, (list, tuple)):
+                error = next((item for item in raw_errors if str(item or "").strip()), None)
+            payload = _campaign_event_payload(
+                final_status,
+                cycle=report.get("cycle"),
+                report=report,
+                error=error,
+            )
+            _emit_campaign_notification(
+                root,
+                kind,
+                payload,
+                store=store,
+                cfg=cfg,
+                fingerprint=(
+                    f"{kind}:cycle:{report.get('cycle')}:{report.get('started_at', '')}"
+                ),
+            )
         return report
 
 
@@ -2969,27 +3287,65 @@ def run_campaign(
                 task_runner=task_runner,
                 job_name=job_name,
                 stop_event=stop_event,
+                notify=False,
             )
         except CampaignBlocked as exc:
+            message = _sanitize_text(str(exc))
+            payload = _campaign_event_payload("blocked", cycles=0, error=message)
+            _emit_campaign_notification(
+                root,
+                "campaign_blocked",
+                payload,
+                fingerprint=f"campaign_blocked:{utc_now().isoformat()}",
+            )
             return {
                 "ok": False,
                 "status": "blocked",
-                "error": _sanitize_text(str(exc)),
+                "error": message,
                 "cycles": 0,
                 "last_cycle": None,
             }
         except Exception as exc:
+            message = _sanitize_text(f"{type(exc).__name__}: {exc}")
+            payload = _campaign_event_payload("failed", cycles=0, error=message)
+            _emit_campaign_notification(
+                root,
+                "campaign_failed",
+                payload,
+                fingerprint=f"campaign_failed:{utc_now().isoformat()}",
+            )
             return {
                 "ok": False,
                 "status": "error",
-                "error": _sanitize_text(f"{type(exc).__name__}: {exc}"),
+                "error": message,
                 "cycles": 0,
                 "last_cycle": None,
             }
         cycles = 1 if report.get("status") != "busy" else 0
+        final_status = str(report.get("status", "completed"))
+        kind = _run_notification_kind(final_status)
+        raw_errors = report.get("errors")
+        error = (
+            next((item for item in raw_errors if str(item or "").strip()), None)
+            if isinstance(raw_errors, (list, tuple))
+            else None
+        )
+        payload = _campaign_event_payload(
+            final_status,
+            cycle=report.get("cycle"),
+            cycles=cycles,
+            report=report,
+            error=error,
+        )
+        _emit_campaign_notification(
+            root,
+            kind,
+            payload,
+            fingerprint=f"{kind}:cycle:{report.get('cycle')}:{report.get('started_at', '')}",
+        )
         return {
             "ok": bool(report.get("ok")),
-            "status": report.get("status", "completed"),
+            "status": final_status,
             "cycles": cycles,
             "last_cycle": report,
             "report": report,
@@ -3003,6 +3359,7 @@ def run_campaign(
         state.update(
             {
                 "running": True,
+                "stale_running": False,
                 "pid": os.getpid(),
                 "started_at": start.isoformat(),
                 "updated_at": start.isoformat(),
@@ -3020,6 +3377,13 @@ def run_campaign(
     except Exception as exc:
         detail = _sanitize_text(
             f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__, 200
+        )
+        payload = _campaign_event_payload("error", cycles=0, error=detail)
+        _emit_campaign_notification(
+            root,
+            "campaign_failed",
+            payload,
+            fingerprint=f"campaign_failed:{utc_now().isoformat()}",
         )
         return {
             "ok": False,
@@ -3045,9 +3409,33 @@ def run_campaign(
                     task_runner=task_runner,
                     job_name=job_name,
                     stop_event=stop_event,
+                    notify=False,
                 )
                 cycles += 1
                 last_cycle = report
+                if str(report.get("status") or "") == "failed":
+                    raw_errors = report.get("errors")
+                    error = (
+                        next((item for item in raw_errors if str(item or "").strip()), None)
+                        if isinstance(raw_errors, (list, tuple))
+                        else None
+                    )
+                    payload = _campaign_event_payload(
+                        "failed",
+                        cycle=report.get("cycle"),
+                        cycles=cycles,
+                        report=report,
+                        error=error,
+                    )
+                    _emit_campaign_notification(
+                        root,
+                        "campaign_failed",
+                        payload,
+                        fingerprint=(
+                            f"campaign_failed:cycle:{report.get('cycle')}:"
+                            f"{report.get('started_at', '')}"
+                        ),
+                    )
                 if on_cycle is not None:
                     try:
                         _invoke_on_cycle(on_cycle, report)
@@ -3081,6 +3469,18 @@ def run_campaign(
                     _write_campaign_state(root, state)
                 except Exception:
                     pass
+                payload = _campaign_event_payload(
+                    "blocked",
+                    cycles=cycles,
+                    report=last_cycle if isinstance(last_cycle, Mapping) else None,
+                    error=message,
+                )
+                _emit_campaign_notification(
+                    root,
+                    "campaign_blocked",
+                    payload,
+                    fingerprint=f"campaign_blocked:{start.isoformat()}:{cycles}",
+                )
                 return {
                     "ok": False,
                     "status": "blocked",
@@ -3110,6 +3510,15 @@ def run_campaign(
                     _write_campaign_state(root, state)
                 except Exception:
                     pass
+                payload = _campaign_event_payload(
+                    "failed", cycles=cycles, error=message
+                )
+                _emit_campaign_notification(
+                    root,
+                    "campaign_failed",
+                    payload,
+                    fingerprint=f"campaign_failed:{start.isoformat()}:{cycles}:{utc_now().isoformat()}",
+                )
             if _stop_now(root, stop_event):
                 break
             _sleep_interruptible(effective_interval, stop_event, root)
@@ -3135,6 +3544,23 @@ def run_campaign(
             )
         except Exception:
             pass
+    payload = _campaign_event_payload(
+        "stopped",
+        cycle=(
+            last_cycle.get("cycle")
+            if isinstance(last_cycle, Mapping)
+            else None
+        ),
+        cycles=cycles,
+        report=last_cycle if isinstance(last_cycle, Mapping) else None,
+    )
+    _emit_campaign_notification(
+        root,
+        "campaign_stopped",
+        payload,
+        cfg=cfg,
+        fingerprint=f"campaign_stopped:{start.isoformat()}",
+    )
     return {
         "ok": True,
         "status": "stopped",

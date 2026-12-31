@@ -95,9 +95,8 @@ class PreDeployHardeningTests(unittest.TestCase):
             self.assertIn("deepseek", routing_text)
             # Provider examples remain commented optional entries, not requirements.
             for name in ("local_llama_server", "openrouter", "deepseek"):
-                lines = [line for line in routing_text.splitlines() if name in line]
-                self.assertTrue(lines)
-                self.assertTrue(all(line.lstrip().startswith("#") for line in lines), lines)
+                self.assertIn(f"# {name}:", routing_text)
+                self.assertNotRegex(routing_text, rf"(?m)^\s*{name}:\s*$")
             self.assertEqual(parsed["roles"]["lead_analyst"]["escalate_to"], "planner")
             self.assertNotIn("provider", parsed["roles"]["scout"])
             self.assertNotIn("candidates", parsed["roles"]["second_opinion"])

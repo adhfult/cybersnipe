@@ -69,6 +69,37 @@ class WatchdogAndPivotTests(unittest.TestCase):
         wd.record_action("t1", "b2", "hypothesis_settled", {"id": "H1"}, "ok", has_progress=True)
         self.assertEqual(wd.idle_turns("b2"), 0)
 
+    def test_layer2_turn_accounting_and_loop_checks_are_independent(self):
+        self.assertEqual(Watchdog().max_idle_turns, 12)
+        wd = Watchdog(warn_repeats=2, kill_repeats=3, max_idle_turns=3)
+        # Per-tool calls with advance_idle=False still detect loops but do not advance idle.
+        for idx in range(4):
+            ev = wd.record_action(
+                "t1", "b1", "sandbox_exec", {"command": f"false-{idx}"}, "failed",
+                has_progress=False, advance_idle=False,
+            )
+            self.assertEqual(ev.action, WatchdogAction.ALLOW)
+        self.assertEqual(wd.idle_turns("b1"), 0)
+        ev_turn1 = wd.record_turn("t1", "b1", has_progress=False)
+        self.assertEqual(ev_turn1.action, WatchdogAction.ALLOW)
+        self.assertEqual(wd.idle_turns("b1"), 1)
+        # Duplicate loop still kills even when idle accounting is deferred.
+        wd.record_action("t1", "b1", "rg", {"p": "x"}, "none", has_progress=True, advance_idle=False)
+        wd.record_action("t1", "b1", "rg", {"p": "x"}, "none", has_progress=True, advance_idle=False)
+        ev_loop = wd.record_action(
+            "t1", "b1", "rg", {"p": "x"}, "none", has_progress=True, advance_idle=False,
+        )
+        self.assertEqual(ev_loop.action, WatchdogAction.KILL_BRANCH)
+        self.assertIn("action loop", ev_loop.reason.lower())
+        # Progress resets idle, otherwise the threshold kills on the documented turn.
+        for _ in range(2):
+            ev = wd.record_turn("t1", "b2", has_progress=False)
+            self.assertEqual(ev.action, WatchdogAction.ALLOW)
+        ev_kill = wd.record_turn("t1", "b2", has_progress=False)
+        self.assertEqual(ev_kill.action, WatchdogAction.KILL_BRANCH)
+        self.assertIn("stagnation", ev_kill.reason.lower())
+        self.assertEqual(wd.record_turn("t1", "b3", has_progress=True).idle_turns, 0)
+
     def test_layer3_typed_error_matrix_zero_retries_on_permanent(self):
         wd = Watchdog(transient_max_retries=3, permanent_max_retries=0)
         self.assertEqual(classify_error(status_code=429), ErrorKind.TRANSIENT)

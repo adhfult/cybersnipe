@@ -50,7 +50,7 @@ class Watchdog:
         *,
         warn_repeats: int = 2,
         kill_repeats: int = 3,
-        max_idle_turns: int = 6,
+        max_idle_turns: int = 12,
         transient_max_retries: int = 3,
         permanent_max_retries: int = 0,
         backoff_base_seconds: float = 2.0,
@@ -86,6 +86,7 @@ class Watchdog:
         has_progress: bool = False,
         elapsed_seconds: float = 0.0,
         allocated_seconds: Optional[float] = None,
+        advance_idle: bool = True,
     ) -> WatchdogEvent:
         if allocated_seconds is not None and elapsed_seconds > allocated_seconds:
             return WatchdogEvent(
@@ -101,10 +102,11 @@ class Watchdog:
         self._loop_counts[(branch_id, fp)] += 1
         repeats = self._loop_counts[(branch_id, fp)]
 
-        if has_progress:
-            self._idle_turns[branch_id] = 0
-        else:
-            self._idle_turns[branch_id] += 1
+        if advance_idle:
+            if has_progress:
+                self._idle_turns[branch_id] = 0
+            else:
+                self._idle_turns[branch_id] += 1
         idle = self._idle_turns[branch_id]
 
         if repeats >= self.kill_repeats:
@@ -119,7 +121,7 @@ class Watchdog:
                 idle_turns=idle,
             )
 
-        if idle >= self.max_idle_turns:
+        if advance_idle and idle >= self.max_idle_turns:
             return WatchdogEvent(
                 task_id=task_id,
                 branch_id=branch_id,
@@ -151,6 +153,48 @@ class Watchdog:
             reason="ok",
             fingerprint=fp,
             repeat_count=repeats,
+            idle_turns=idle,
+        )
+
+    def record_turn(
+        self,
+        task_id: str,
+        branch_id: str,
+        *,
+        has_progress: bool = False,
+        elapsed_seconds: float = 0.0,
+        allocated_seconds: Optional[float] = None,
+    ) -> WatchdogEvent:
+        """Advance the mechanical stagnation counter once per model turn."""
+        if allocated_seconds is not None and elapsed_seconds > allocated_seconds:
+            return WatchdogEvent(
+                task_id=task_id,
+                branch_id=branch_id,
+                layer=2,
+                action=WatchdogAction.KILL_BRANCH,
+                reason=f"tier time budget exhausted ({elapsed_seconds:.1f}s > {allocated_seconds:.1f}s)",
+                idle_turns=self._idle_turns[branch_id],
+            )
+        if has_progress:
+            self._idle_turns[branch_id] = 0
+        else:
+            self._idle_turns[branch_id] += 1
+        idle = self._idle_turns[branch_id]
+        if idle >= self.max_idle_turns:
+            return WatchdogEvent(
+                task_id=task_id,
+                branch_id=branch_id,
+                layer=2,
+                action=WatchdogAction.KILL_BRANCH,
+                reason=f"mechanical stagnation: {idle} idle turns without state delta",
+                idle_turns=idle,
+            )
+        return WatchdogEvent(
+            task_id=task_id,
+            branch_id=branch_id,
+            layer=2,
+            action=WatchdogAction.ALLOW,
+            reason="ok",
             idle_turns=idle,
         )
 

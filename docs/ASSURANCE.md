@@ -182,7 +182,7 @@ follow the same review procedure. No local file can prove its own freshness.
 | Credentials | OS keyring or launch input | Revoke locally and rotate at each issuer after exposure |
 | Cases, evidence and approvals | Private workspace | Keep only for the approved program and legal retention window |
 | Backup copies | Private database and manifest without encryption | Encrypt and expire pairs together. Keep the identity separately protected |
-| Delivery attempts | Receipt metadata only | Rotate private logs and review receiver retention before enabling a webhook |
+| Delivery attempts | Receipt metadata plus allowlisted campaign kind/summary only | Rotate private logs and review receiver retention before enabling a webhook |
 | Diagnostics | Local aggregates | Preview pruning with `workspace-care prune --days 30` and add `--apply` after review |
 | Checkpoints | Local digest chain | Store accepted heads independently, preserve through incident review |
 

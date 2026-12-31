@@ -680,6 +680,69 @@ class CostTrackerAndBudgetTests(unittest.TestCase):
 
 
 class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
+    def test_pricing_per_million_supports_provider_qualified_and_mapping_rates(self) -> None:
+        tracker = CostTracker(
+            pricing_per_million={
+                "shared-model": (1.0, 2.0),
+                "prov-a/shared-model": (0.5, 1.5),
+                "col:colon-model": (2.0, 4.0),
+            }
+        )
+        qualified = Completion(
+            content="ok",
+            model="shared-model",
+            provider="prov-a",
+            family="fam",
+            usage=UsageCost(input_tokens=1_000_000, output_tokens=500_000),
+        )
+        entry = tracker.record(case_id="c1", task_id="t1", role="researcher", completion=qualified)
+        self.assertAlmostEqual(entry.cost_usd, 1.25)
+
+        fallback = Completion(
+            content="ok",
+            model="shared-model",
+            provider="other",
+            family="fam",
+            usage=UsageCost(input_tokens=1_000_000, output_tokens=500_000),
+        )
+        entry2 = tracker.record(case_id="c1", task_id="t2", role="researcher", completion=fallback)
+        self.assertAlmostEqual(entry2.cost_usd, 2.0)
+
+        colon = Completion(
+            content="ok",
+            model="colon-model",
+            provider="col",
+            family="fam",
+            usage=UsageCost(input_tokens=500_000, output_tokens=250_000),
+        )
+        entry3 = tracker.record(case_id="c1", task_id="t3", role="researcher", completion=colon)
+        self.assertAlmostEqual(entry3.cost_usd, 2.0)
+
+        reported = Completion(
+            content="ok",
+            model="shared-model",
+            provider="prov-a",
+            family="fam",
+            usage=UsageCost(input_tokens=1_000_000, output_tokens=500_000, cost_usd=0.25),
+        )
+        entry4 = tracker.record(case_id="c1", task_id="t4", role="researcher", completion=reported)
+        self.assertAlmostEqual(entry4.cost_usd, 0.25)
+
+        mapping_router = LLMRouter.from_dict(
+            {
+                "providers": {},
+                "roles": {},
+                "pricing_per_million": {
+                    "mapped-model": {"input": 1.5, "output": 3.0},
+                    "list-model": [0.25, 0.75],
+                    "malformed": "ignored",
+                },
+            }
+        )
+        self.assertEqual(mapping_router.cost_tracker.pricing_per_million["mapped-model"], (1.5, 3.0))
+        self.assertEqual(mapping_router.cost_tracker.pricing_per_million["list-model"], (0.25, 0.75))
+        self.assertNotIn("malformed", mapping_router.cost_tracker.pricing_per_million)
+
     def test_failover_on_429_500_and_circuit_breaker_transitions(self) -> None:
         primary_calls = 0
         fallback_calls = 0
@@ -1032,6 +1095,11 @@ class RouterFailoverCircuitBreakerAndConsensusTests(unittest.TestCase):
         self.assertEqual(router.providers, {})
         self.assertEqual(router.roles["researcher"].provider, "")
         self.assertEqual(router.roles["researcher"].model, "")
+        self.assertEqual(
+            router.cost_tracker.pricing_per_million["deepseek-v4.1-flash"], (0.30, 1.20)
+        )
+        self.assertEqual(router.cost_tracker.pricing_per_million["glm-5.3"], (1.40, 4.40))
+        self.assertEqual(router.cost_tracker.pricing_per_million["mimo-v2.6-pro"], (0.435, 0.87))
 
     def test_half_open_probe_releases_on_permanent_error_cancelled_and_missing_provider(self) -> None:
         now = [100.0]

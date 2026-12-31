@@ -93,7 +93,7 @@ nothing else — they pass through every other gate identically to real cases.
   - Tier 0 (Quick Screen, 5–8m / 12 turns) → Tier 1 (+15m on mechanical reachable sink + hypothesis)
     → Tier 2 (+35m on executable PoC signal + `evidence_refs`) → Tier 3 (+30m on reliable PoC + non-dup + cash-eligible).
 - **3-Layer Watchdog (`core/watchdog.py`):** warns at 2 identical actions, kills branch at 3, cuts
-  stagnation after `max_idle_turns=6`, applies 0 retries on permanent policy/env denials, and performs
+  stagnation after `max_idle_turns=12` idle model turns (useful non-duplicate tool output counts as progress; per-call identical loops are still stopped at 3 repeats), applies 0 retries on permanent policy/env denials, and performs
   context-pruned branch pivots in `checklist.json`.
 - On `NO FINDING`, settles immediately and notifies the async orchestrator for `< 1s` next-lead dispatch.
 - Every active HTTP request (including redirect hops) must pass `scope_guard.authorize` / `authorize_chain`

@@ -308,14 +308,30 @@ class LLMRouter:
             stage_caps_usd={str(k): float(v) for k, v in (caps_raw.get("stage_caps_usd") or {}).items()},
             stage_caps_tokens={str(k): int(v) for k, v in (caps_raw.get("stage_caps_tokens") or {}).items()},
         )
+        pricing: dict[str, tuple[float, float]] = {}
+        raw_pricing = data.get("pricing_per_million") or {}
+        if isinstance(raw_pricing, Mapping):
+            for key, value in raw_pricing.items():
+                rates: Optional[tuple[float, float]] = None
+                if isinstance(value, (list, tuple)) and len(value) == 2:
+                    try:
+                        rates = (float(value[0]), float(value[1]))
+                    except (TypeError, ValueError):
+                        rates = None
+                elif isinstance(value, Mapping):
+                    raw_in = value.get("input", value.get("input_per_million"))
+                    raw_out = value.get("output", value.get("output_per_million"))
+                    if raw_in is not None and raw_out is not None:
+                        try:
+                            rates = (float(raw_in), float(raw_out))
+                        except (TypeError, ValueError):
+                            rates = None
+                if rates is not None:
+                    pricing[str(key)] = rates
         tracker = CostTracker(
             store=store,
             caps=caps,
-            pricing_per_million={
-                str(k): (float(v[0]), float(v[1]))
-                for k, v in (data.get("pricing_per_million") or {}).items()
-                if isinstance(v, (list, tuple)) and len(v) == 2
-            },
+            pricing_per_million=pricing,
         )
         return cls(
             providers,

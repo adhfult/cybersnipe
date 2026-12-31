@@ -73,6 +73,7 @@ class CostTracker:
         model: str,
         input_tokens: int,
         output_tokens: int,
+        provider: str = "",
         reported_cost_usd: float = 0.0,
         local: bool = False,
     ) -> float:
@@ -80,7 +81,15 @@ class CostTracker:
             return 0.0
         if reported_cost_usd > 0.0:
             return float(reported_cost_usd)
-        rates = self.pricing_per_million.get(model)
+        keys = []
+        if provider:
+            keys.extend((f"{provider}/{model}", f"{provider}:{model}"))
+        keys.append(model)
+        rates = None
+        for key in keys:
+            if key in self.pricing_per_million:
+                rates = self.pricing_per_million[key]
+                break
         if not rates:
             return 0.0
         in_rate, out_rate = rates
@@ -178,6 +187,7 @@ class CostTracker:
         ts = created_at or utc_now()
         cost_usd = self.estimate_cost_usd(
             model=completion.model,
+            provider=completion.provider,
             input_tokens=completion.usage.input_tokens,
             output_tokens=completion.usage.output_tokens,
             reported_cost_usd=completion.usage.cost_usd,
