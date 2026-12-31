@@ -23,6 +23,41 @@ from bounty_hunter.core.store import Store, _iso
 DEFAULT_RETRY_AFTER_SECONDS = 1800
 SUBMITTED_STATUSES = frozenset({"submitted", "delivered"})
 ACKED_OUTCOMES = frozenset({"delivered"})
+PUBLIC_CAMPAIGN_KINDS = frozenset(
+    {
+        "campaign_completed",
+        "campaign_failed",
+        "campaign_stopped",
+        "campaign_blocked",
+    }
+)
+_PUBLIC_CAMPAIGN_STATUS = {
+    "campaign_completed": "completed",
+    "campaign_failed": "failed",
+    "campaign_stopped": "stopped",
+    "campaign_blocked": "blocked",
+}
+_PUBLIC_COUNT_FIELDS = (
+    ("programs_synced", "programs"),
+    ("leads_enqueued", "leads_enqueued"),
+    ("tasks_queued", "tasks_queued"),
+)
+
+
+def _public_campaign_summary(kind: str, payload: Mapping[str, Any]) -> str:
+    """Bounded, non-sensitive summary for allowlisted campaign lifecycle events."""
+    status = _PUBLIC_CAMPAIGN_STATUS.get(kind, "unknown")
+    parts: list[str] = []
+    cycle = payload.get("cycle")
+    if isinstance(cycle, int) and not isinstance(cycle, bool) and cycle >= 0:
+        parts.append(f"cycle {cycle}")
+    parts.append(status)
+    summary_parts = [" ".join(parts)]
+    for key, label in _PUBLIC_COUNT_FIELDS:
+        value = payload.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            summary_parts.append(f"{label}={value}")
+    return "; ".join(summary_parts)[:200]
 
 
 def event_fingerprint(*parts: Any) -> str:
@@ -238,6 +273,9 @@ class NotificationDispatcher:
                 "attempt": attempt,
                 "execution_id": exec_id,
             }
+            if ev.kind in PUBLIC_CAMPAIGN_KINDS:
+                record["kind"] = ev.kind
+                record["summary"] = _public_campaign_summary(ev.kind, ev.payload)
             ok = self.alerts_log is not None or self.webhook_url is not None
             try:
                 self._append_log(record)

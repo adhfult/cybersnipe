@@ -136,9 +136,13 @@ or authorize external work.
   last cycle's counts and errors. Rejected/skipped lead reasons, failed or
   blocked task details, and blocked/no-progress notes explain why a running
   campaign has not produced new cases or findings. Start requires explicit
-  confirmation; Stop ends the active loop and never submits reports. Campaign
-  and status failures show sanitized, actionable error details instead of a
-  generic error.
+  confirmation; Stop ends the active loop and never submits reports. Stopping
+  or closing the desktop keeps your saved dispatch gate and
+  `state/scout_dispatch.enabled` marker, and a stale `running` state whose
+  recorded PID has exited no longer blocks a new Start. Campaign run outcomes
+  (completed, failed, stopped and blocked) are also queued through the
+  notification outbox. Campaign and status failures show sanitized,
+  actionable error details instead of a generic error.
 - **Findings**: review finding packets. Public submission still requires
   independent review and explicit per-report owner approval.
 - **Health** shows local status and offers a preview of the diagnostic export.
@@ -289,7 +293,10 @@ The campaign is fail-closed and requires explicit dispatch opt-in. `--enable`
 (or GUI Start confirmation) writes `pipeline.dispatch_enabled: true` and the
 consistent `state/scout_dispatch.enabled` marker; saving the desktop gate
 verifies both and surfaces write or verification failures instead of reporting
-success. A missing, malformed or disagreeing marker blocks the CLI. Safe defaults remain
+success. A missing, malformed or disagreeing marker blocks the CLI. The saved
+dispatch gate and marker persist when a campaign stops, the desktop campaign
+thread exits or the desktop closes; only an explicit disable action turns them
+off. Safe defaults remain
 `dispatch_enabled: false`, `cron_paused: true` and
 `allow_active_testing_default: false`; `--disable` turns dispatch off. Public
 report submission is never autonomous and owner approval is always required.

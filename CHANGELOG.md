@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Make campaign stopping and restarting reliable: reconcile a stale
+  `running: true` state whose recorded PID has exited so the desktop re-enables
+  **Start**, keep the dispatch gate and `state/scout_dispatch.enabled` marker
+  enabled when a campaign stops or its thread exits, and enqueue
+  `campaign_completed`, `campaign_failed`, `campaign_stopped` and
+  `campaign_blocked` notifications through the existing receipt-acked outbox.
+  Campaign delivery records include only an allowlisted kind and bounded
+  numeric summary; full payloads remain in the private database.
 - Make autonomous campaign progress and dead ends visible: while a cycle is
   running, log and persist the active cycle/phase with a heartbeat, and show the
   active phase, last-cycle counts, cycle errors, rejected/skipped lead reasons

@@ -1019,8 +1019,10 @@ class Desktop:
             self._stop_requested = False
             self._campaign_workspace = None
             try:
-                import workspace_ui
-                workspace_ui.save_rules(workspace, dispatch_enabled=False)
+                from bounty_hunter import campaign
+                reconcile = getattr(campaign, "reconcile_campaign_state", None)
+                if callable(reconcile):
+                    reconcile(workspace, force_pid=os.getpid())
             except Exception:
                 pass
             if self._worker_error:
@@ -1383,6 +1385,7 @@ class Desktop:
                                   + _error_text(error, "campaign worker failed"))
 
     def _stop_campaign(self):
+        import threading
         self._stop_requested = True
         if self.stop_event is not None:
             self.stop_event.set()
@@ -1392,19 +1395,33 @@ class Desktop:
             workspace_ui.request_campaign_stop(workspace)
         except Exception:
             pass
-        try:
-            import workspace_ui
-            workspace_ui.save_rules(workspace, dispatch_enabled=False)
-        except Exception:
+        thread = self.campaign_thread
+        if thread is not None and thread is not threading.current_thread():
             try:
-                from bounty_hunter import campaign
-                setter = getattr(campaign, "set_dispatch", None)
-                if callable(setter):
-                    setter(workspace, False)
+                thread.join(timeout=0.5)
             except Exception:
                 pass
-        self._set_note("Stopping campaign now…")
+        try:
+            from bounty_hunter import campaign
+            reconcile = getattr(campaign, "reconcile_campaign_state", None)
+            if callable(reconcile):
+                if thread is None or not thread.is_alive():
+                    reconcile(workspace, force_pid=os.getpid())
+                else:
+                    reconcile(workspace)
+        except Exception:
+            pass
+        worker_error = getattr(self, "_worker_error", None)
+        if thread is not None and not thread.is_alive():
+            try:
+                self._sync_threads()
+            except Exception:
+                pass
         self._fetch_status()
+        if thread is not None and thread.is_alive():
+            self._set_note("Stopping campaign now…")
+        elif not worker_error:
+            self._set_note("Campaign stopped. Dispatch settings and markers were kept.")
         self.draw()
 
     def _confirm_run_cycle(self):
