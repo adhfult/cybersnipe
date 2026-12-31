@@ -617,9 +617,37 @@ def _reason(code: int) -> str:
     return {200: "OK", 403: "Forbidden", 502: "Bad Gateway"}.get(code, "Error")
 
 
-class _Server(socketserver.ThreadingUnixStreamServer):
+_UNIX_SOCKETS_AVAILABLE = all(
+    hasattr(mod, attr)
+    for mod, attr in (
+        (socket, "AF_UNIX"),
+        (socketserver, "UnixStreamServer"),
+        (socketserver, "ThreadingUnixStreamServer"),
+    )
+)
+
+_UnixServerBase = (
+    socketserver.ThreadingUnixStreamServer
+    if _UNIX_SOCKETS_AVAILABLE
+    else socketserver.TCPServer
+)
+
+
+def _require_unix_sockets() -> None:
+    if not _UNIX_SOCKETS_AVAILABLE:
+        raise RuntimeError(
+            "scope_proxy requires Unix-domain sockets, but "
+            "socketserver.ThreadingUnixStreamServer is unavailable on this platform"
+        )
+
+
+class _Server(_UnixServerBase):
     daemon_threads = True
     allow_reuse_address = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        _require_unix_sockets()
+        super().__init__(*args, **kwargs)
 
 
 def _is_socket(path: Path) -> bool:
@@ -631,6 +659,7 @@ def _is_socket(path: Path) -> bool:
 
 def serve(sock_path: str | Path, proxy: ScopeProxy, *, ready: threading.Event | None = None) -> _Server:
     """Bind the 0600 Unix socket and start serving in a background thread."""
+    _require_unix_sockets()
     path = Path(sock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
@@ -742,7 +771,11 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, TypeError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1
-    server = serve(args.socket, proxy)
+    try:
+        server = serve(args.socket, proxy)
+    except RuntimeError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
     print(f"scope proxy listening on {args.socket}", flush=True)
     try:
         while True:

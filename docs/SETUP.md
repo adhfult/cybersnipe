@@ -140,7 +140,11 @@ cases/tasks and drains the orchestrator. It accepts `--once`, `--enable` or
 `--enable` (or GUI **Start** confirmation) writes `pipeline.dispatch_enabled:
 true` and the consistent `state/scout_dispatch.enabled` marker; saving the
 desktop gate verifies both and surfaces write or verification failures; a
-missing, malformed or disagreeing marker blocks the CLI. Safe defaults stay
+missing, malformed or disagreeing marker blocks the CLI. On native Windows,
+campaign start and saving rules work without Unix-domain socket support:
+`scope_proxy` is loaded lazily and fails closed if
+`socketserver.ThreadingUnixStreamServer` is unavailable, and saving rules
+persists the dispatch gate check/enable state. Safe defaults stay
 `dispatch_enabled: false`, `cron_paused: true` and
 `allow_active_testing_default: false`. Discovery lanes/caps are configured in
 the optional `discovery:` section of `config/pipeline.yaml`; source assets
