@@ -1,5 +1,7 @@
 """Security gates, board binding, and sandboxed proxy helpers."""
 
+import importlib as _importlib
+
 from bounty_hunter.security import (
     active_grant,
     board_store,
@@ -9,7 +11,6 @@ from bounty_hunter.security import (
     registry_guard,
     scope_client,
     scope_guard,
-    scope_proxy,
 )
 from bounty_hunter.security.board_store import (
     DEDICATED_BOARD,
@@ -63,3 +64,20 @@ __all__ = [
     "recompute_ready",
     "write_txn",
 ]
+
+# ``scope_proxy`` binds Unix-domain sockets and is imported lazily so Windows
+# imports of the security package (including campaign/runtime startup) do not
+# touch socketserver.ThreadingUnixStreamServer until the proxy is requested.
+_LAZY_SUBMODULES = frozenset({"scope_proxy"})
+
+
+def __getattr__(name: str):
+    if name in _LAZY_SUBMODULES:
+        module = _importlib.import_module(f"{__name__}.{name}")
+        globals()[name] = module
+        return module
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

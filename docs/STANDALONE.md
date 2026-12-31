@@ -302,7 +302,11 @@ source assets fail closed and are not processed.
   `state/scout_dispatch.enabled` marker and controls consistent. A missing,
   malformed or disagreeing marker blocks the CLI. On Windows, private
   configuration, state and dispatch marker writes and marker verification use
-  hardened file handling. See
+  hardened file handling. Campaign start and saving Setup rules do not require
+  Unix-domain socket support: `scope_proxy` is loaded lazily and fails closed
+  with a clear error when Python lacks
+  `socketserver.ThreadingUnixStreamServer`, and saving rules persists the
+  dispatch gate check/enable state. See
   [preview and dispatch checks](ASSURANCE.md#preview-and-dispatch-checks) and
   [local automation](AUTOMATION.md). Never enable it as part of initial setup.
 

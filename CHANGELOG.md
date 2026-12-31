@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Make Windows desktop campaign start and dispatch saves reliable: load
+  `scope_proxy` lazily and fail closed when Python lacks
+  `socketserver.ThreadingUnixStreamServer`, so campaign/runtime imports no
+  longer break campaign start, and persist the dispatch gate check/enable state
+  when saving rules.
 - Treat `second_opinion` as optional at runtime: when unassigned in routing
   configuration it is skipped after the reviewer PASS and does not block
   campaigns, so one configured model provider/API key can start a campaign.
