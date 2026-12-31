@@ -221,6 +221,40 @@ def test_blocked_and_no_progress_reasons_explain_scout_and_empty_cycles():
     assert autonomy_view.no_progress_reasons(blocked_status, limit=0) == []
 
 
+def test_readiness_ready_has_no_blockers_and_unavailable_status_is_specific():
+    valid = {
+        "initialized": True,
+        "ready": True,
+        "config": {"failures": 0, "warnings": 0},
+        "providers": [
+            {
+                "name": "deepseek",
+                "local": False,
+                "configured": True,
+                "referenced": True,
+                "api_key_env": "DEEPSEEK_API_KEY",
+            }
+        ],
+        "roles": {"scout": {"provider": "deepseek", "model": "deepseek-chat"}},
+        "missing_env": [],
+    }
+    result = autonomy_view.readiness(valid)
+    assert result == {"ready": True, "blockers": [], "notes": []}
+
+    unavailable = {
+        **valid,
+        "ready": False,
+        "fallback": True,
+        "error": "campaign status unavailable",
+    }
+    result = autonomy_view.readiness(unavailable)
+    assert result["ready"] is False
+    assert result["blockers"] == [
+        "Live campaign status is unavailable: campaign status unavailable. Refresh the workspace status."
+    ]
+    assert not any("Resolve setup diagnostics" in line for line in result["blockers"] + result["notes"])
+
+
 def test_status_signature_tracks_phase_last_cycle_and_task_reasons_but_health_ignores_them():
     from standalone.native.desktop import Desktop
 

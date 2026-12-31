@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
@@ -360,7 +360,10 @@ class ScoutRole:
             emitted_scope_hash = contracts.scope_hash(scope_dict)
 
             if self.store is not None:
-                self.store.upsert_program(detail)
+                # Keep the program row's scope hash aligned with the emitted,
+                # pinned source-only scope so the pre-dispatch barrier accepts
+                # downstream roles bound to this exact scope.
+                self.store.upsert_program(replace(detail, scope_hash=emitted_scope_hash))
                 existing_case = self.store.get_case(case_id)
                 metadata: dict[str, Any] = dict(existing_case.metadata) if existing_case else {}
                 metadata["program_key"] = detail.program_key

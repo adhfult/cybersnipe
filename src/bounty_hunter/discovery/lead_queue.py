@@ -179,8 +179,9 @@ class LeadQueue:
                 candidates.add(normalized.lower())
             if target_lower and target_lower in candidates:
                 matched_source = True
-                matched_eligible = bool(asset.bounty_eligible)
-                break
+                if asset.bounty_eligible is True:
+                    matched_eligible = True
+                    break
         if not matched_source:
             return (
                 f"target_asset {lead.target_asset!r} is not a source/contract asset in "
@@ -196,6 +197,10 @@ class LeadQueue:
         for asset in program.assets:
             if str(asset.asset_type or "").strip().lower() not in ("source", "contract"):
                 continue
+            # Ineligible source assets are excluded from the emitted scope, so
+            # they must not poison an eligible source lead.
+            if asset.bounty_eligible is not True:
+                continue
             identifier = str(asset.identifier or "").strip()
             try:
                 url = source_url_for_identifier(identifier)
@@ -205,11 +210,6 @@ class LeadQueue:
                 continue
             included_sources += 1
             asset_kind = str(asset.asset_type or "source").strip().lower()
-            if not bool(asset.bounty_eligible):
-                return (
-                    f"{asset_kind} asset {url!r} is not explicitly bounty-eligible; "
-                    f"Scout cannot emit a source-only scope for {program.program_key}"
-                )
             ref = (
                 str(asset.ref or "").strip()
                 or pins.get(identifier.lower(), "")
@@ -222,8 +222,8 @@ class LeadQueue:
                 )
         if included_sources == 0:
             return (
-                f"no https source/contract assets in verified scope for {program.program_key}; "
-                "Scout cannot emit a pinned source-only scope"
+                f"no eligible https source/contract assets in verified scope for "
+                f"{program.program_key}; Scout cannot emit a pinned source-only scope"
             )
         return None
 
