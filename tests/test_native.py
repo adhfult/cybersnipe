@@ -1292,11 +1292,13 @@ def test_app_files_includes_native_ui_and_case_sources_excludes_cli_and_adapters
                  "standalone/native/case_view.py", "standalone/native/casebook.py",
                  "standalone/native/case_dialogs.py", "standalone/native/surface.py",
                  "standalone/native/desktop_controls.py", "standalone/native/performance.py",
-                 "standalone/native/workspace_ui.py", "standalone/native/autonomy_view.py"):
+                 "standalone/native/workspace_ui.py", "standalone/native/autonomy_view.py",
+                 "skills/idor-bola/SKILL.md"):
         files[name] = (ROOT / name).read_bytes()
     app = app_files(files)
     for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py", "surface.py",
-                 "desktop_controls.py", "performance.py", "workspace_ui.py", "autonomy_view.py"):
+                 "desktop_controls.py", "performance.py", "workspace_ui.py", "autonomy_view.py",
+                 "skills/idor-bola/SKILL.md"):
         assert name in app
     cases = case_sources(files)
     assert {"case_view.py", "casebook.py", "surface.py"} <= cases.keys()
