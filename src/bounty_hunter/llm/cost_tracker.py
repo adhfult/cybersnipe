@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from bounty_hunter.core.models import CostEntry, utc_cost_time, utc_now
 from bounty_hunter.core.store import Store
+from bounty_hunter.llm.pricing import estimate_tokens_cost, lookup_rate, storage_pricing
 from bounty_hunter.llm.providers.base import BudgetExceededError
 from bounty_hunter.llm.types import Completion
 
@@ -50,11 +52,11 @@ class CostTracker:
         *,
         store: Optional[Store] = None,
         caps: Optional[BudgetCaps] = None,
-        pricing_per_million: Optional[Mapping[str, tuple[float, float]]] = None,
+        pricing_per_million: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.store = store
         self.caps = caps or BudgetCaps()
-        self.pricing_per_million = dict(pricing_per_million or {})
+        self.pricing_per_million = storage_pricing(pricing_per_million or {})
 
         self._case_usd: dict[str, float] = defaultdict(float)
         self._case_tokens: dict[str, int] = defaultdict(int)
@@ -76,24 +78,19 @@ class CostTracker:
         provider: str = "",
         reported_cost_usd: float = 0.0,
         local: bool = False,
+        cached_tokens: int = 0,
     ) -> float:
         if local:
             return 0.0
         if reported_cost_usd > 0.0:
             return float(reported_cost_usd)
-        keys = []
-        if provider:
-            keys.extend((f"{provider}/{model}", f"{provider}:{model}"))
-        keys.append(model)
-        rates = None
-        for key in keys:
-            if key in self.pricing_per_million:
-                rates = self.pricing_per_million[key]
-                break
-        if not rates:
+        card = lookup_rate(self.pricing_per_million, provider, model)
+        if card is None:
             return 0.0
-        in_rate, out_rate = rates
-        return (max(0, input_tokens) * in_rate + max(0, output_tokens) * out_rate) / 1_000_000.0
+        estimated = estimate_tokens_cost(card, input_tokens, output_tokens, cached_tokens)
+        if estimated is None or not math.isfinite(estimated):
+            return 0.0
+        return float(estimated)
 
     def get_case_spend(self, case_id: str) -> float:
         if self.store is not None and case_id:
@@ -190,6 +187,7 @@ class CostTracker:
             provider=completion.provider,
             input_tokens=completion.usage.input_tokens,
             output_tokens=completion.usage.output_tokens,
+            cached_tokens=completion.usage.cached_tokens,
             reported_cost_usd=completion.usage.cost_usd,
             local=local,
         )

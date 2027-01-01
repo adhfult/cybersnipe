@@ -602,10 +602,39 @@ def load_campaign_state(ws) -> dict[str, Any]:
     return state
 
 
+def _livestream_redaction_enabled(root: Path) -> bool:
+    env = os.environ.get("BOUNTY_REDACTED_LIVESTREAM", "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    config_dir = root / "config"
+    for name in ("pipeline.yaml", "pipeline.json"):
+        path = config_dir / name
+        try:
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            data = load_yaml_file(path)
+            if not isinstance(data, Mapping):
+                continue
+            section = data.get("autonomy")
+            if isinstance(section, Mapping) and section.get("redacted_livestream") is True:
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
 def _append_campaign_log(root: Path, message: Any) -> None:
     line = _sanitize_text(message, 300)
     if not line:
         return
+    try:
+        if _livestream_redaction_enabled(Path(root)):
+            from bounty_hunter.core.redaction import redact_for_livestream
+
+            line = redact_for_livestream(line)
+    except Exception:  # noqa: BLE001 — never emit raw text if redaction fails
+        line = "[REDACTED: livestream redaction failed]"
     _ensure_private_dir(root / "state", 0o700)
     path = campaign_log_path(root)
     info = _lstat(path)

@@ -10,6 +10,13 @@ import sqlite3
 
 from .config_io import load_yaml_file
 from .recovery import checked_path, database_generation, read_only
+from bounty_hunter.llm.pricing import (
+    estimate_tokens_cost,
+    load_rate_card_file,
+    lookup_rate,
+    merge_pricing,
+    pricing_source_info,
+)
 
 
 def _amount(value):
@@ -57,27 +64,16 @@ def _estimate(prices, provider, model, inputs, outputs, cached):
         return None
     if cached > inputs or not (inputs or outputs):
         return None
-    bare = model.removeprefix(provider + "/")
-    keys = (f"{provider}/{model}", f"{provider}:{model}", f"{provider}/{bare}",
-            f"{provider}:{bare}", model, bare)
-    rate = next((prices[k] for k in keys if k in prices), None)
-    if isinstance(rate, (list, tuple)) and len(rate) == 2:
-        incoming, outgoing = rate
-        hit = incoming
-    elif isinstance(rate, dict):
-        incoming = rate.get("input", rate.get("input_per_million"))
-        outgoing = rate.get("output", rate.get("output_per_million"))
-        hit = rate.get("cached_input", rate.get("cached_input_per_million", incoming))
-    else:
+    card = lookup_rate(prices, provider, model)
+    if card is None:
         return None
-    total = Decimal(0)
-    for count, raw in ((inputs - cached, incoming), (cached, hit), (outputs, outgoing)):
-        if count:
-            price = _amount(raw)
-            if price is None:
-                return None
-            total += count * price
-    return total / 1_000_000
+    estimated = estimate_tokens_cost(card, inputs, outputs, cached)
+    if estimated is None:
+        return None
+    try:
+        return Decimal(str(estimated))
+    except InvalidOperation:
+        return None
 
 
 @dataclass
@@ -150,7 +146,7 @@ def _provider_lines(groups, providers):
             yield f"{alias}    ·    {', '.join(names)}"
 
 
-def _report(day, groups, providers):
+def _report(day, groups, providers, meta=None):
     total = sum((g.total for g in groups.values()), Decimal(0))
     estimates = sum(g.estimates for g in groups.values())
     missing = sum(g.missing for g in groups.values())
@@ -165,12 +161,43 @@ def _report(day, groups, providers):
             details.append(f"{'Known subtotal' if missing else 'Total'}    {_money(total, detail=True)} USD")
         if missing:
             details.append(f"Unpriced calls excluded    {missing}")
+        if meta and meta.get("rate_card_file"):
+            source = Path(str(meta["rate_card_file"])).name
+            line = f"Rate card    offline · {source}" if source else "Rate card    offline"
+            if meta.get("as_of"):
+                line += f" · as of {meta['as_of']}"
+            details.append(line)
         details.extend(_provider_lines(groups, providers))
     details.extend(("", "Recorded amounts can include earlier estimates. ~ means current token prices "
                     "were also used. + means some calls have no usable price.",
                     "Key names reflect current settings. The ledger does not identify past keys or "
                     "include usage outside this workspace. Check the provider invoice for final charges."))
     return {"label": label, "text": "\n".join(details)}
+
+
+def _rate_card_version(root, routing_path):
+    try:
+        settings = load_yaml_file(checked_path(routing_path))
+    except Exception:
+        return None
+    card_file = settings.get("rate_card_file")
+    if not isinstance(card_file, str) or not card_file.strip():
+        return None
+    card_path = Path(card_file).expanduser()
+    if not card_path.is_absolute():
+        card_path = root / card_path
+    try:
+        info = card_path.lstat()
+    except OSError:
+        return (str(card_path), None)
+    return (
+        str(card_path),
+        info.st_mode,
+        info.st_ino,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_size,
+    )
 
 
 def _config_version(root):
@@ -183,8 +210,11 @@ def _config_version(root):
         except OSError:
             return None
         if info.st_size <= 2 * 1024 * 1024:
-            return (path, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+            version = (path, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+            card_version = _rate_card_version(root, path)
+            return version + (card_version,) if card_version is not None else version
         break
+    return None
 
 
 def _settings(version):
@@ -198,10 +228,33 @@ def _settings(version):
         return {}
 
 
-def _read_period(root, prefix, config_version):
+def _configured_pricing(settings, root):
+    config_pricing = _mapping(settings.get("pricing_per_million"))
+    card_source = None
+    meta = {}
+    card_file = settings.get("rate_card_file")
+    if isinstance(card_file, str) and card_file.strip():
+        card_path = Path(card_file).expanduser()
+        if not card_path.is_absolute():
+            card_path = root / card_path
+        try:
+            loaded = load_rate_card_file(card_path)
+        except (OSError, ValueError):
+            loaded = None
+        if loaded is not None:
+            card_source = loaded
+            meta = pricing_source_info(loaded, rate_card_path=card_path)
+            meta["rate_card_file"] = str(card_path)
+    inline_card = settings.get("rate_card")
+    if isinstance(inline_card, dict):
+        card_source = merge_pricing(inline_card, card_source)
+    return merge_pricing(config_pricing, card_source), meta
+
+
+def _read_period(root, prefix, config_version, *, include_meta=False):
     """Group one UTC day or month in a single read transaction using the time index."""
     groups = {}
-    providers = prices = {}
+    providers = prices = meta = {}
     with read_only(root / "state" / "pipeline.db") as db:
         db.execute("PRAGMA busy_timeout=100")
         rows = db.execute("""
@@ -212,7 +265,7 @@ def _read_period(root, prefix, config_version):
             if not groups:
                 settings = _settings(config_version)
                 providers = _mapping(settings.get("providers"))
-                prices = _mapping(settings.get("pricing_per_million"))
+                prices, meta = _configured_pricing(settings, root)
             if not isinstance(provider, str) or not isinstance(model, str):
                 raise ValueError("Invalid ledger identifiers")
             # Schema 4 writes canonical UTC timestamps, including migrated rows.
@@ -226,6 +279,8 @@ def _read_period(root, prefix, config_version):
             if key not in groups:
                 groups[key] = _Spend()
             groups[key].add(cost, prices, local, provider, model, tokens)
+    if include_meta:
+        return groups, providers, meta
     return groups, providers
 
 
@@ -233,8 +288,8 @@ def _read_period(root, prefix, config_version):
 def _snapshot(root, day, generation, config_version):
     if generation[0] is None:
         return _report(day, {}, {})
-    rows, providers = _read_period(root, day + "T", config_version)
-    return _report(day, {name: row for (_, name), row in rows.items()}, providers)
+    rows, providers, meta = _read_period(root, day + "T", config_version, include_meta=True)
+    return _report(day, {name: row for (_, name), row in rows.items()}, providers, meta)
 
 
 def daily_report(workspace, *, now=None):

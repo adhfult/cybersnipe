@@ -1237,6 +1237,7 @@ def _run_verify(args: argparse.Namespace) -> int:
     kind = args.kind
     case_dir = Path(args.case_dir).resolve() if args.case_dir else None
     finding_dir = Path(args.finding_dir).resolve() if args.finding_dir else None
+    details: dict[str, Any] = {}
 
     ok = False
     message = ""
@@ -1246,6 +1247,57 @@ def _run_verify(args: argparse.Namespace) -> int:
                 raise contracts.ContractDenied("--case-dir is required for scout verification")
             cid = args.case_id or case_dir.name
             ok, message = contracts.verify_handoff_or_explain(case_dir, cid)
+        elif kind == "finding":
+            if case_dir is None:
+                raise contracts.ContractDenied("--case-dir is required for finding verification")
+            if finding_dir is None:
+                fid = getattr(args, "finding_id", None)
+                if not fid or "/" in fid or "\\" in fid or ".." in fid:
+                    raise contracts.ContractDenied("--finding-dir or safe --finding-id is required")
+                finding_dir = (case_dir / "findings" / fid).resolve()
+                try:
+                    finding_dir.relative_to(case_dir)
+                except ValueError:
+                    raise contracts.ContractDenied("finding path escapes case directory") from None
+            if finding_dir.is_symlink() or not finding_dir.is_dir():
+                raise contracts.ContractDenied("finding directory is missing or unsafe")
+            fpath = finding_dir / "finding.json"
+            if fpath.is_symlink() or not fpath.is_file():
+                raise contracts.ContractDenied("finding.json is missing or unsafe")
+            raw_finding = json.loads(fpath.read_text(encoding="utf-8"))
+            if not isinstance(raw_finding, dict):
+                raise contracts.ContractDenied("finding.json must be a JSON object")
+            from bounty_hunter.roles.finding_gate import evaluate_finding, resolve_evidence_paths
+
+            try:
+                ev_paths = resolve_evidence_paths(finding_dir, raw_finding)
+            except ValueError:
+                ev_paths = []
+            gate = evaluate_finding(
+                raw_finding,
+                evidence_paths=ev_paths,
+                finding_dir=finding_dir,
+                strict=bool(getattr(args, "strict", False)),
+            )
+            details["gate"] = {
+                "ok": gate.ok,
+                "errors": list(gate.errors),
+                "warnings": list(gate.warnings),
+                "claimed_severity": gate.claimed_severity,
+                "effective_severity": gate.effective_severity,
+                "severity_cap": gate.severity_cap,
+                "evidence_tier": gate.evidence_tier,
+                "duplicate_ok": gate.duplicate_ok,
+                "score": gate.score,
+            }
+            ok = bool(gate.ok)
+            if ok:
+                message = (
+                    f"finding gate passed: score={gate.score} "
+                    f"effective_severity={gate.effective_severity} evidence_tier={gate.evidence_tier}"
+                )
+            else:
+                message = "finding gate failed: " + "; ".join(gate.errors)
         elif kind == "fix":
             if finding_dir is None:
                 raise contracts.ContractDenied("--finding-dir is required for fix verification")
@@ -1277,7 +1329,10 @@ def _run_verify(args: argparse.Namespace) -> int:
         message = str(exc)
 
     if args.json:
-        print(json.dumps({"ok": ok, "kind": kind, "message": message}, indent=2))
+        payload: dict[str, Any] = {"ok": ok, "kind": kind, "message": message}
+        if details:
+            payload.update(details)
+        print(json.dumps(payload, indent=2))
     else:
         print(("OK: " if ok else "DENIED: ") + message)
     return 0 if ok else 1
@@ -1350,6 +1405,466 @@ def _run_notify(args: argparse.Namespace) -> int:
         return 0
     finally:
         store.close()
+
+
+def _run_inbox(args: argparse.Namespace) -> int:
+    ws = _default_workspace(args.workspace)
+    try:
+        from bounty_hunter.autonomy.operator_inbox import OperatorInbox
+
+        inbox = OperatorInbox(ws)
+        sub = getattr(args, "inbox_command", None)
+        if sub == "list":
+            items = inbox.list_items(status=getattr(args, "status", None))
+            payload = {"items": [item.to_dict() for item in items]}
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                if not items:
+                    print("Inbox empty.")
+                for item in items:
+                    print(f"{item.id} [{item.kind}/{item.status}] {item.title}")
+            return 0
+        if sub == "park":
+            item = inbox.park(
+                title=args.title,
+                body=args.body or "",
+                kind=args.kind,
+                action_needed=args.action_needed or "",
+                recommendation=args.recommendation or "",
+                case_id=args.case_id or "",
+                task_id=args.task_id or "",
+            )
+            if args.json:
+                print(json.dumps(item.to_dict(), indent=2))
+            else:
+                print(f"Parked {item.id} ({item.status}) — operator action recorded, nothing executed.")
+            return 0
+        if sub == "resolve":
+            item = inbox.resolve(
+                args.item_id,
+                args.decision,
+                note=args.note or "",
+                actor=args.actor,
+            )
+            if args.json:
+                print(json.dumps(item.to_dict(), indent=2))
+            else:
+                print(f"Resolved {item.id}: {item.decision} (operator record only)")
+            return 0
+        if sub == "steer":
+            message = inbox.add_steering(
+                args.text,
+                case_id=args.case_id or "",
+                task_id=args.task_id or "",
+                source=args.source,
+            )
+            if args.json:
+                print(json.dumps(message.to_dict(), indent=2))
+            else:
+                print(f"Queued steering {message.id}")
+            return 0
+        if sub == "drain":
+            messages = inbox.drain_steering(
+                case_id=getattr(args, "case_id", None),
+                task_id=getattr(args, "task_id", None),
+            )
+            payload = {"messages": [m.to_dict() for m in messages]}
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Drained {len(messages)} steering message(s).")
+                for message in messages:
+                    print(f"- {message.id}: {message.text}")
+            return 0
+        if sub == "summary":
+            summary = inbox.summarize()
+            if args.json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(
+                    f"Open: {summary['open']} | Resolved: {summary['resolved']} | "
+                    f"Pending steering: {summary['pending_steering']}"
+                )
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Inbox error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _autonomy_payload(value: Any) -> Any:
+    if value is None:
+        return None
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            return value.to_dict()
+        except Exception:  # noqa: BLE001
+            pass
+    from dataclasses import asdict, is_dataclass
+
+    if is_dataclass(value):
+        return asdict(value)
+    if isinstance(value, (list, tuple)):
+        return [_autonomy_payload(v) for v in value]
+    if isinstance(value, Mapping):
+        return {str(k): _autonomy_payload(v) for k, v in value.items()}
+    return value
+
+
+def _run_skills(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy.skills import SkillCatalog
+
+        roots: list[Path] = [ws / "skills"]
+        try:
+            from bounty_hunter.core.settings import default_repo_root
+
+            repo_skills = Path(default_repo_root()) / "skills"
+            if repo_skills.is_dir() and repo_skills not in roots:
+                roots.append(repo_skills)
+        except Exception:  # noqa: BLE001
+            pass
+        catalog = SkillCatalog(ws, roots=roots)
+        sub = getattr(args, "skills_command", None)
+        if sub == "list":
+            entries = [dict(entry) for entry in catalog.list_skills()]
+            if args.json:
+                print(json.dumps({"skills": entries}, indent=2))
+            else:
+                if not entries:
+                    print("No skills found.")
+                for entry in entries:
+                    print(f"{entry['name']}: {entry['description']}")
+            return 0
+        if sub == "show":
+            doc = catalog.load(args.name)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "name": doc.name,
+                            "description": doc.description,
+                            "body": doc.body,
+                            "untrusted": True,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(catalog.render_prompt_block(args.name))
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Skills error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _run_memory(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy.memory import WorkspaceMemory
+
+        memory = WorkspaceMemory(ws)
+        sub = getattr(args, "memory_command", None)
+        if sub == "remember":
+            entry = memory.remember(
+                args.content,
+                key=getattr(args, "key", None),
+                tags=list(getattr(args, "tag", None) or []),
+                source="operator",
+            )
+            payload = {
+                "key": entry.key,
+                "content": entry.content,
+                "tags": list(entry.tags),
+                "updated_at": entry.updated_at,
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Stored memory {entry.key}")
+            return 0
+        if sub == "recall":
+            entries = memory.recall(args.query, limit=int(getattr(args, "limit", 5) or 5))
+            payload = {
+                "entries": [
+                    {
+                        "key": e.key,
+                        "content": e.content,
+                        "tags": list(e.tags),
+                        "updated_at": e.updated_at,
+                    }
+                    for e in entries
+                ]
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                if not entries:
+                    print("No matching memory entries.")
+                for entry in entries:
+                    print(f"{entry.key}: {entry.content}")
+            return 0
+        if sub == "list":
+            entries = memory.list_entries()
+            payload = {
+                "entries": [
+                    {
+                        "key": e.key,
+                        "content": e.content,
+                        "tags": list(e.tags),
+                        "updated_at": e.updated_at,
+                    }
+                    for e in entries
+                ]
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                if not entries:
+                    print("Memory empty.")
+                for entry in entries:
+                    print(f"{entry.key}: {entry.content}")
+            return 0
+        if sub == "forget":
+            removed = memory.forget(args.key)
+            if args.json:
+                print(json.dumps({"ok": True, "removed": bool(removed), "key": args.key}, indent=2))
+            else:
+                print(f"{'Removed' if removed else 'Not found'}: {args.key}")
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Memory error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _run_schedule(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy.scheduling import HuntScheduler
+
+        scheduler = HuntScheduler(ws)
+        sub = getattr(args, "schedule_command", None)
+        if sub == "add":
+            metadata = None
+            if getattr(args, "metadata", None):
+                metadata = json.loads(args.metadata)
+                if not isinstance(metadata, dict):
+                    raise ValueError("--metadata must be a JSON object")
+            schedule = scheduler.add_schedule(
+                args.goal,
+                args.interval,
+                enabled=False,
+                paused=True,
+                schedule_id=getattr(args, "id", None) or None,
+                metadata=metadata,
+            )
+            payload = schedule.to_dict()
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Added schedule {schedule.id} (disabled, paused): {schedule.goal}")
+            return 0
+        if sub == "list":
+            schedules = [item.to_dict() for item in scheduler.list_schedules()]
+            if args.json:
+                print(json.dumps({"schedules": schedules}, indent=2))
+            else:
+                if not schedules:
+                    print("No schedules.")
+                for item in schedules:
+                    state = "enabled" if item["enabled"] and not item["paused"] else (
+                        "paused" if item["paused"] else "disabled"
+                    )
+                    print(f"{item['id']} [{state}] every {item['interval_seconds']}s: {item['goal']}")
+            return 0
+        if sub == "show":
+            schedule = scheduler.get_schedule(args.id)
+            if schedule is None:
+                raise KeyError(f"schedule not found: {args.id}")
+            payload = schedule.to_dict()
+            print(json.dumps(payload, indent=2) if args.json else json.dumps(payload, indent=2))
+            return 0
+        if sub in ("enable", "disable"):
+            schedule = scheduler.set_enabled(args.id, sub == "enable")
+            if args.json:
+                print(json.dumps(schedule.to_dict(), indent=2))
+            else:
+                print(f"Schedule {schedule.id} enabled={schedule.enabled}")
+            return 0
+        if sub == "pause":
+            schedule = scheduler.set_paused(args.id, True)
+            if args.json:
+                print(json.dumps(schedule.to_dict(), indent=2))
+            else:
+                print(f"Schedule {schedule.id} paused")
+            return 0
+        if sub == "resume":
+            schedule = scheduler.set_paused(args.id, False, enabled=True)
+            if args.json:
+                print(json.dumps(schedule.to_dict(), indent=2))
+            else:
+                print(f"Schedule {schedule.id} enabled and unpaused")
+            return 0
+        if sub == "remove":
+            removed = scheduler.remove(args.id)
+            if args.json:
+                print(json.dumps({"ok": True, "removed": bool(removed), "id": args.id}, indent=2))
+            else:
+                print(f"{'Removed' if removed else 'Not found'}: {args.id}")
+            return 0
+        if sub == "due":
+            now = getattr(args, "now", None) or None
+            due = [item.to_dict() for item in scheduler.due(now=now)]
+            if args.json:
+                print(json.dumps({"due": due}, indent=2))
+            else:
+                if not due:
+                    print("No due schedules.")
+                for item in due:
+                    print(f"{item['id']}: {item['goal']}")
+            return 0
+        if sub == "run-due":
+            from bounty_hunter.autonomy.hunt_runtime import format_goal_outcome, run_hunt
+
+            results: list[dict[str, Any]] = []
+
+            def _runner(schedule: Any) -> Any:
+                max_iter = getattr(args, "max_iterations", None) or 1
+                outcome = run_hunt(
+                    ws,
+                    schedule.goal,
+                    max_iterations=max_iter,
+                    fixtures_dir=getattr(args, "fixtures_dir", None),
+                )
+                return outcome
+
+            current = getattr(args, "now", None) or None
+            due_items = scheduler.due(now=current)
+            for item in due_items:
+                outcome = _runner(item)
+                updated = scheduler.mark_run(item.id, now=current)
+                results.append(
+                    {
+                        "schedule_id": item.id,
+                        "next_run_at": updated.next_run_at,
+                        "status": str(getattr(outcome, "status", "")),
+                        "summary": format_goal_outcome(outcome),
+                    }
+                )
+            if args.json:
+                print(
+                    json.dumps(
+                        {"executed": len(results), "results": results},
+                        indent=2,
+                        default=str,
+                    )
+                )
+            else:
+                print(f"Executed {len(results)} due schedule(s).")
+                for item in results:
+                    print(f"- {item['schedule_id']}: {item['status']}")
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Schedule error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _run_hunt(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy.hunt_runtime import format_goal_outcome, run_hunt
+
+        max_iterations = getattr(args, "max_iterations", None)
+        if getattr(args, "once", False) and max_iterations is None:
+            max_iterations = 1
+        kwargs: dict[str, Any] = {}
+        if getattr(args, "fixtures_dir", None):
+            kwargs["fixtures_dir"] = args.fixtures_dir
+        outcome = run_hunt(ws, args.goal, max_iterations=max_iterations, **kwargs)
+        status = str(getattr(outcome, "status", "") or "")
+        if args.json:
+            print(json.dumps(_autonomy_payload(outcome), indent=2, default=str))
+        else:
+            print(format_goal_outcome(outcome))
+        return 0 if status not in ("error",) else 1
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Hunt error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_redact(args: argparse.Namespace) -> int:
+    try:
+        from bounty_hunter.core.redaction import Redactor
+
+        if getattr(args, "text", None) is not None:
+            text = args.text
+        elif getattr(args, "file", None):
+            if args.file == "-":
+                text = sys.stdin.read()
+            else:
+                path = Path(args.file)
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("input file must be a regular non-symlink file")
+                text = path.read_text(encoding="utf-8", errors="replace")
+        else:
+            raise ValueError("provide --text or --file")
+        extra_terms = list(getattr(args, "extra_term", None) or [])
+        redactor = Redactor(extra_terms=extra_terms, strict=bool(getattr(args, "strict", False)))
+        redacted, report = redactor.redact_text_with_report(text)
+        if args.json:
+            print(json.dumps({"redacted": redacted, "report": report.to_dict()}, indent=2))
+        else:
+            print(redacted)
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Redact error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_benchmark(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy import benchmark as bench_module
+
+        report = bench_module.run_benchmark(
+            ws,
+            fixture_port=int(getattr(args, "fixture_port", 0) or 0),
+        )
+        payload = _autonomy_payload(report)
+        if args.json:
+            print(json.dumps(payload, indent=2, default=str))
+        else:
+            print(bench_module.format_report(report))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Benchmark error: {exc}", file=sys.stderr)
+        return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1434,11 +1949,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_app.add_argument("--accept", help="Exact SHA-256 from the reviewed preview")
     p_app.add_argument("--json", action="store_true")
 
-    p_ver = sub.add_parser("verify", help="Verify scout handoff, fix packet, pipeline packet, or submit_gate")
-    p_ver.add_argument("--kind", choices=("scout", "fix", "pipeline", "submit"), required=True)
+    p_ver = sub.add_parser("verify", help="Verify scout handoff, finding gate, fix packet, pipeline packet, or submit_gate")
+    p_ver.add_argument("--kind", choices=("scout", "finding", "fix", "pipeline", "submit"), required=True)
     p_ver.add_argument("--case-dir")
     p_ver.add_argument("--case-id")
     p_ver.add_argument("--finding-dir")
+    p_ver.add_argument("--finding-id")
+    p_ver.add_argument("--strict", action="store_true", help="Treat finding-gate lint warnings as errors")
     p_ver.add_argument("--author", default="bounty")
     p_ver.add_argument("--researcher-family")
     p_ver.add_argument("--json", action="store_true")
@@ -1460,6 +1977,140 @@ def build_parser() -> argparse.ArgumentParser:
     p_nflush = p_notify_sub.add_parser("flush", help="Flush pending notifications to alerts.jsonl and optional webhook")
     p_nflush.add_argument("--workspace", help="Workspace root override")
     p_nflush.add_argument("--json", action="store_true")
+
+    p_inbox = sub.add_parser("inbox", help="Operator handoff queue and steering (never executes or approves submissions)")
+    p_inbox_sub = p_inbox.add_subparsers(dest="inbox_command")
+
+    p_ilist = p_inbox_sub.add_parser("list", help="List parked operator items")
+    p_ilist.add_argument("--workspace", help="Workspace root override")
+    p_ilist.add_argument("--status", choices=("open", "resolved"))
+    p_ilist.add_argument("--json", action="store_true")
+
+    p_ipark = p_inbox_sub.add_parser("park", help="Park an item for operator attention")
+    p_ipark.add_argument("--workspace", help="Workspace root override")
+    p_ipark.add_argument("--title", required=True)
+    p_ipark.add_argument("--body", default="")
+    p_ipark.add_argument("--kind", default="operator_action")
+    p_ipark.add_argument("--action-needed", default="")
+    p_ipark.add_argument("--recommendation", default="")
+    p_ipark.add_argument("--case-id", default="")
+    p_ipark.add_argument("--task-id", default="")
+    p_ipark.add_argument("--json", action="store_true")
+
+    p_iresolve = p_inbox_sub.add_parser("resolve", help="Record a single-use operator decision")
+    p_iresolve.add_argument("--workspace", help="Workspace root override")
+    p_iresolve.add_argument("item_id")
+    p_iresolve.add_argument("--decision", required=True, choices=("approve", "deny", "steer", "ack"))
+    p_iresolve.add_argument("--note", default="")
+    p_iresolve.add_argument("--actor", default="owner")
+    p_iresolve.add_argument("--json", action="store_true")
+
+    p_isteer = p_inbox_sub.add_parser("steer", help="Queue one-time steering for a case/task")
+    p_isteer.add_argument("--workspace", help="Workspace root override")
+    p_isteer.add_argument("text")
+    p_isteer.add_argument("--case-id", default="")
+    p_isteer.add_argument("--task-id", default="")
+    p_isteer.add_argument("--source", default="owner")
+    p_isteer.add_argument("--json", action="store_true")
+
+    p_idrain = p_inbox_sub.add_parser("drain", help="Claim pending steering messages once")
+    p_idrain.add_argument("--workspace", help="Workspace root override")
+    p_idrain.add_argument("--case-id")
+    p_idrain.add_argument("--task-id")
+    p_idrain.add_argument("--json", action="store_true")
+
+    p_isummary = p_inbox_sub.add_parser("summary", help="Summarize inbox and steering counts")
+    p_isummary.add_argument("--workspace", help="Workspace root override")
+    p_isummary.add_argument("--json", action="store_true")
+
+    p_skills = sub.add_parser("skills", help="List or show methodology skill runbooks (untrusted reference data)")
+    p_skills_sub = p_skills.add_subparsers(dest="skills_command")
+    p_slist = p_skills_sub.add_parser("list", help="List available skill runbooks")
+    p_slist.add_argument("--workspace", help="Workspace root override")
+    p_slist.add_argument("--json", action="store_true")
+    p_sshow = p_skills_sub.add_parser("show", help="Show one skill runbook wrapped as untrusted reference data")
+    p_sshow.add_argument("name")
+    p_sshow.add_argument("--workspace", help="Workspace root override")
+    p_sshow.add_argument("--json", action="store_true")
+
+    p_memory = sub.add_parser("memory", help="Manage bounded, redacted workspace memory notes")
+    p_memory_sub = p_memory.add_subparsers(dest="memory_command")
+    p_mrem = p_memory_sub.add_parser("remember", help="Store a memory note")
+    p_mrem.add_argument("content")
+    p_mrem.add_argument("--key")
+    p_mrem.add_argument("--tag", action="append", default=[])
+    p_mrem.add_argument("--workspace", help="Workspace root override")
+    p_mrem.add_argument("--json", action="store_true")
+    p_mrec = p_memory_sub.add_parser("recall", help="Recall matching memory notes")
+    p_mrec.add_argument("query")
+    p_mrec.add_argument("--limit", type=int, default=5)
+    p_mrec.add_argument("--workspace", help="Workspace root override")
+    p_mrec.add_argument("--json", action="store_true")
+    p_mlist = p_memory_sub.add_parser("list", help="List memory notes")
+    p_mlist.add_argument("--workspace", help="Workspace root override")
+    p_mlist.add_argument("--json", action="store_true")
+    p_mforget = p_memory_sub.add_parser("forget", help="Remove a memory note by key")
+    p_mforget.add_argument("key")
+    p_mforget.add_argument("--workspace", help="Workspace root override")
+    p_mforget.add_argument("--json", action="store_true")
+
+    p_sched = sub.add_parser("schedule", help="Manage persistent hunt schedules (created disabled and paused)")
+    p_sched_sub = p_sched.add_subparsers(dest="schedule_command")
+    p_sadd = p_sched_sub.add_parser("add", help="Add a disabled, paused schedule")
+    p_sadd.add_argument("--goal", required=True)
+    p_sadd.add_argument("--interval", type=float, required=True)
+    p_sadd.add_argument("--id")
+    p_sadd.add_argument("--metadata")
+    p_sadd.add_argument("--workspace", help="Workspace root override")
+    p_sadd.add_argument("--json", action="store_true")
+    p_slist2 = p_sched_sub.add_parser("list", help="List schedules")
+    p_slist2.add_argument("--workspace", help="Workspace root override")
+    p_slist2.add_argument("--json", action="store_true")
+    p_sshow2 = p_sched_sub.add_parser("show", help="Show one schedule")
+    p_sshow2.add_argument("id")
+    p_sshow2.add_argument("--workspace", help="Workspace root override")
+    p_sshow2.add_argument("--json", action="store_true")
+    for action_name, help_text in (
+        ("enable", "Enable a schedule (still paused unless resumed)"),
+        ("disable", "Disable a schedule"),
+        ("pause", "Pause a schedule"),
+        ("resume", "Explicitly enable and unpause a schedule"),
+        ("remove", "Remove a schedule"),
+    ):
+        p_act = p_sched_sub.add_parser(action_name, help=help_text)
+        p_act.add_argument("id")
+        p_act.add_argument("--workspace", help="Workspace root override")
+        p_act.add_argument("--json", action="store_true")
+    p_sdue = p_sched_sub.add_parser("due", help="List due enabled, unpaused schedules")
+    p_sdue.add_argument("--now")
+    p_sdue.add_argument("--workspace", help="Workspace root override")
+    p_sdue.add_argument("--json", action="store_true")
+    p_srundue = p_sched_sub.add_parser("run-due", help="Run due enabled, unpaused schedules (dispatch gate still applies)")
+    p_srundue.add_argument("--now")
+    p_srundue.add_argument("--max-iterations", type=int)
+    p_srundue.add_argument("--fixtures-dir")
+    p_srundue.add_argument("--workspace", help="Workspace root override")
+    p_srundue.add_argument("--json", action="store_true")
+
+    p_hunt = sub.add_parser("hunt", help="Run a goal-driven hunt over the fail-closed campaign loop")
+    p_hunt.add_argument("--goal", required=True)
+    p_hunt.add_argument("--max-iterations", type=int)
+    p_hunt.add_argument("--once", action="store_true", help="Run at most one goal iteration")
+    p_hunt.add_argument("--fixtures-dir")
+    p_hunt.add_argument("--workspace", help="Workspace root override")
+    p_hunt.add_argument("--json", action="store_true")
+
+    p_redact = sub.add_parser("redact", help="Redact secrets, hosts, paths, and custom terms from text")
+    p_redact.add_argument("--text")
+    p_redact.add_argument("--file")
+    p_redact.add_argument("--strict", action="store_true", help="Livestream fail-closed redaction mode")
+    p_redact.add_argument("--extra-term", action="append", default=[])
+    p_redact.add_argument("--json", action="store_true")
+
+    p_bench = sub.add_parser("benchmark", help="Offline workspace metrics and loopback benchmark")
+    p_bench.add_argument("--workspace", help="Workspace root override")
+    p_bench.add_argument("--fixture-port", type=int, default=0)
+    p_bench.add_argument("--json", action="store_true")
 
     return parser
 
@@ -1515,6 +2166,28 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "notify_command", None) == "flush":
             return _run_notify(args)
         parser.parse_args(["notify", "--help"])
+    if cmd == "inbox":
+        if getattr(args, "inbox_command", None) is None:
+            parser.parse_args(["inbox", "--help"])
+        return _run_inbox(args)
+    if cmd == "skills":
+        if getattr(args, "skills_command", None) is None:
+            parser.parse_args(["skills", "--help"])
+        return _run_skills(args)
+    if cmd == "memory":
+        if getattr(args, "memory_command", None) is None:
+            parser.parse_args(["memory", "--help"])
+        return _run_memory(args)
+    if cmd == "schedule":
+        if getattr(args, "schedule_command", None) is None:
+            parser.parse_args(["schedule", "--help"])
+        return _run_schedule(args)
+    if cmd == "hunt":
+        return _run_hunt(args)
+    if cmd == "redact":
+        return _run_redact(args)
+    if cmd == "benchmark":
+        return _run_benchmark(args)
     parser.error(f"unknown command: {cmd}")
 
 
