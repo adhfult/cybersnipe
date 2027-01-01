@@ -13,6 +13,7 @@ from bounty_hunter.llm.providers.base import (
     LLMProvider,
     PermanentLLMError,
     messages_to_openai_dicts,
+    reasoning_to_text,
     request_json,
     safe_json_loads,
     tools_to_openai_dicts,
@@ -152,6 +153,10 @@ class OpenAICompatProvider(LLMProvider):
         if isinstance(content, list):
             content = "".join(str(part.get("text", "")) for part in content if isinstance(part, Mapping))
 
+        reasoning = reasoning_to_text(message.get("reasoning_content"))
+        if not reasoning:
+            reasoning = reasoning_to_text(message.get("reasoning"))
+
         raw_calls = message.get("tool_calls") or ()
         parsed_calls: list[ToolCall] = []
         for idx, raw_call in enumerate(raw_calls):
@@ -195,6 +200,7 @@ class OpenAICompatProvider(LLMProvider):
             family=self.family,
             usage=usage,
             raw=dict(data),
+            reasoning=reasoning,
         )
 
     async def health_check(self) -> bool:

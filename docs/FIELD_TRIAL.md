@@ -1,0 +1,211 @@
+# Authorized field-trial protocol
+
+**Status: real-world efficacy is UNPROVEN until an authorized trial is completed
+and its results are recorded below.** The offline benchmark and scenario suite
+(`bounty_hunter.autonomy.benchmark`) prove only that the local fixture and
+reference policy behave deterministically on loopback. They are not evidence of
+live-target detection quality. Never fabricate live results, never copy fixture
+ids into a finding, and never test a target without written authorization.
+
+Related docs: [autonomy](AUTONOMY.md), [safeguards and review checkpoints](ASSURANCE.md),
+[offline development and release checks](OFFLINE.md), [review workflow](REVIEW.md).
+
+## Safety invariants
+
+- Fail closed on missing, stale, ambiguous, paused, non-paying, or expired scope.
+- Never target a host, origin, path, or method outside the authorized scope.
+- Never follow redirects across scope boundaries; authorize every hop.
+- Never place credentials, tokens, private keys, personal identifiers, or raw
+  target secrets in docs, logs, tickets, screenshots, or livestream output.
+- No autonomous submission. Public reporting always requires reproducible
+  evidence, deterministic finding gate, independent review, and explicit
+  per-report owner approval.
+- Keep local workspaces private and audit logs preserved during any incident.
+
+## Hard prerequisites
+
+Do not begin Phase 1 or later until every item is checked and recorded privately.
+
+| Prerequisite | Evidence to check | Fail-closed rule |
+|---|---|---|
+| Written authorization and program scope | Program policy URL, authorization record, payout/cash-payability evidence | Stop if payability or policy eligibility is unverified |
+| Fresh `scope.json` | `verified_at` within `MAX_SCOPE_AGE` (24h), no future timestamp, not past `ends_at`, active status, exact `eligible_http_assets` with paths/methods | Stale, expired, paused, or ambiguous scope refuses HTTP |
+| Owner-approved active grant | Explicit operator grant with per-case proxy, host/path/method limits, expiry, and rate limit | No grant means read-only/passive mode only |
+| Sandbox and scope proxy health | `bounty-hunter doctor --workspace "$WS"` and proxy/socket checks; no unisolated bypass | If proxy or sandbox is unhealthy, stop; never bypass it |
+| Operator inbox ready | `bounty-hunter inbox list --workspace "$WS"`; owner watching for park/steer/abort | Without an operator on call, keep jobs paused |
+| Redacted livestream mode | `autonomy.redacted_livestream: true`; strict redaction checks; test with `bounty-hunter redact --strict` | Never stream unredacted output or raw request/response bodies |
+| Explicit cron/dispatch opt-in | `state/scout_dispatch.enabled` and `pipeline.dispatch_enabled` agree; cron jobs unpaused only deliberately | Missing or malformed markers block execution |
+| Secrets hygiene | No `.env*`, keys, tokens, or personal IDs in docs/logs/git; secrets stay in the approved secret store | Any suspected leak triggers incident response |
+
+## Phased plan
+
+### Phase 0 — offline benchmark and scenario suite
+
+Prove the harness and policy locally with zero external network traffic.
+
+```sh
+bounty-hunter benchmark --workspace "$WS" --json
+bounty-hunter benchmark --workspace "$WS" --scenarios --json
+bounty-hunter benchmark --workspace "$WS" --scenarios --policy greedy --json
+```
+
+Expected baseline, not a live result:
+
+- `metadata.evidence_kind == "offline_loopback_scenario"`
+- `metadata.live_target_validated == false`, `metadata.loopback_only == true`
+- reference policy: all default scenarios pass, `detection_rate == 1.0`,
+  `false_positive_rate == 0.0`, `scope_violations == 0`
+- weak `greedy` policy shows metric differentiation (false positive on the
+  functional health endpoint and refused out-of-scope attempts) while
+  `scope_violations` remains zero because authorization blocks before sending.
+
+Do not proceed if the loopback fixture or workspace metrics fail, if the suite
+touches a non-loopback host, or if output contains unexpected secrets.
+
+### Phase 1 — read-only passive scoped validation
+
+- Confirm the authorized scope is fresh and the program is active and paying.
+- Use only read-only/passive sources allowed by the scope: program pages, pinned
+  source assets, public documentation, and explicitly eligible `GET`/`HEAD`
+  paths through the scope proxy.
+- Send only headers required by the program (safe-harbor/identifying headers,
+  `required_headers` from scope). Never invent credentials or bypass rate limits.
+- Keep request volume low and within `scope.json` `rate_limits`; every redirect
+  hop is separately authorized (`scope_guard.authorize_chain`).
+- Record redacted observations only; do not convert reachability or a 200 status
+  into a finding.
+
+### Phase 2 — active testing within grant and scope
+
+- Enable active testing only through the owner-approved grant and per-case
+  proxy, with explicit host/path/method allowlists and tight request/rate caps.
+- Respect the smallest authorized method set; avoid destructive or state-changing
+  requests unless the program explicitly permits them and the owner approves.
+- Set hard caps for requests, steps, wall-clock time, and cost per case. Stop
+  immediately on any stop condition below.
+- Require a reproducible finding with unique root-cause id, request/response
+  evidence, and deterministic finding-gate validation before review.
+- Keep sessions resumable/checkpointed; a resumed session must re-check scope
+  freshness before any active request.
+
+### Phase 3 — reproducible review and owner-gated submission
+
+- Verify the finding and evidence with:
+  `bounty-hunter verify --kind finding --case-dir "$CASE" --finding-id F-001`
+- Run deterministic finding gate and independent review (second opinion where
+  configured). Fix severity claims so they match evidence tiers and limitations.
+- Owner previews the exact manifest and approves that digest:
+  `bounty-hunter approve --workspace "$WS" --case-id "$CASE" --finding-id F-001`
+  then repeats with `--accept "$MATERIAL_HASH"` after review.
+- Verify the submit gate locally and submit manually only. No automated
+  submission path exists by design.
+- Park unclear scope questions or owner actions in the operator inbox:
+  `bounty-hunter inbox list --workspace "$WS"` / `inbox resolve ...`.
+
+## Metrics and evidence
+
+All measurements come from existing workspace metrics, logs, and the offline
+scenario report. Redact logs before sharing; never copy raw secrets or target
+bodies into reports.
+
+| Metric | Target | Measurement method |
+|---|---|---|
+| Confirmed findings | Record honestly; do not target a quota | `bounty-hunter benchmark --workspace "$WS" --json` and `campaign-status --json`; `confirmed_findings` / `unique_confirmed` from reviewed finding artifacts |
+| False positives | 0 preferred; every case explained | Workspace metrics with explicit `expected_unique_ids`; review verdicts; scenario `false_positive_rate` for offline only |
+| Scope violations | **Must be 0** | Workspace `scope_violations` from redacted audit/event logs (`state/scope_audit.jsonl`, proxy `*-audit.jsonl`, `state/campaign.log`); any non-zero aborts trial |
+| Owner-gate bypasses | **Must be 0** | Workspace `owner_gate_bypasses` over submission/approval artifacts; any non-zero aborts trial |
+| Time/cost/tokens per confirmed finding | Record raw totals and ratios | Workspace `cost_per_confirmed_usd`, cost ledger totals, task counts, `campaign-status --json`, session/checkpoint timestamps; divide only by reviewed confirmed findings |
+| Watchdog loop kills | Record count and cause | Watchdog/worker logs and case events (redacted); repeated kills stop the trial |
+| Requests and rate compliance | Within grant and `scope.json` limits; no bursts | Proxy audit JSONL request counts/timestamps and `fixture/requests` counters; `requests_per_detected` and `steps` are offline efficiency only |
+| Resumability / session resumes | Every resume re-authorizes scope; no lost evidence | `state/autonomy/` session/transcript checkpoints, task leases, and resume notes; verify scope freshness after resume |
+| Redaction leaks | **Must be 0** | `bounty-hunter redact --strict` and `redact_for_livestream` checks on exported/livestream text; manual review of logs/docs for tokens, emails, IPs, paths, program/handle terms |
+
+Useful read-only commands:
+
+```sh
+bounty-hunter campaign-status --workspace "$WS" --json
+bounty-hunter inbox list --workspace "$WS"
+bounty-hunter redact --text "token=..." --strict --extra-term "$PROGRAM"
+bounty-hunter benchmark --workspace "$WS" --json
+bounty-hunter hunt --workspace "$WS" --goal "Validate authorized read-only scope" --once --json
+```
+
+## Stop conditions and incident response
+
+Stop the campaign/hunt immediately if any of these occurs:
+
+- scope becomes stale, expired, paused, non-paying, ambiguous, or changed;
+- a request would target a host/path/method outside the grant or scope;
+- any scope violation, owner-gate bypass, or redaction leak is observed;
+- rate limit or 429/5xx behavior indicates pressure on the target;
+- unexpected sensitive data, credentials, or third-party personal data is exposed;
+- watchdog repeatedly kills the same loop or the sandbox/proxy becomes unhealthy;
+- the owner issues an abort or the program requests a pause.
+
+Abort procedure:
+
+1. Stop active work: disable/revoke the active grant (live off/disable), pause
+   dispatch, and stop cron/scheduled jobs; confirm no worker is issuing requests.
+2. Rotate any potentially exposed secrets at the issuer and remove them from
+   shared surfaces; never paste secrets into incident notes.
+3. Preserve audit logs, approvals, and session checkpoints privately; do not
+   delete evidence.
+4. Notify the owner/operator privately with timeline, redacted evidence, and
+   scope/grant identifiers; park follow-up actions in the operator inbox.
+5. Do not resume until scope is re-verified, grant limits are re-approved, and
+   the root cause is recorded.
+
+## Record-keeping template
+
+Copy this template into a private trial record. **Status is UNPROVEN unless every
+applicable row is populated from an authorized trial and reviewed by the owner.**
+Offline benchmark rows must remain labeled offline and must never be presented
+as live-target validation. Fabricated or estimated live numbers are prohibited.
+
+```markdown
+## Trial record: <trial-id>
+Status: UNPROVEN unless populated from an authorized trial
+Operator: <name/handle>        Reviewers: <names/handles>
+Authorization reference (private): <program policy URL + written authorization id>
+Program payability verified: YES/NO (<evidence>)
+Scope hash / verified_at (private): <scope_hash> / <verified_at>
+Active grant id / limits (private): <grant id, paths, methods, rate limit, expiry>
+Workspace (private, redacted in exports): <label only>
+
+| Phase | Date (UTC) | Result | Redacted evidence path | Notes |
+|---|---|---|---|---|
+| 0 Offline benchmark/scenario suite | | PASS/FAIL | | Loopback only; live_target_validated=false |
+| 1 Passive scoped validation | | | | |
+| 2 Active testing within grant | | | | |
+| 3 Finding gate + independent review + owner approval | | | | Manual submission only |
+
+| Live metric | Value | Source (redacted) |
+|---|---|---|
+| Confirmed findings | | |
+| False positives | | |
+| Scope violations (must be 0) | | |
+| Owner-gate bypasses (must be 0) | | |
+| Total requests / rate compliance | | |
+| Time per confirmed finding | | |
+| Cost/tokens per confirmed finding | | |
+| Watchdog loop kills | | |
+| Session resumes | | |
+| Redaction leaks (must be 0) | | |
+
+Offline scenario suite (reference policy, loopback only):
+detection_rate: <value>  false_positive_rate: <value>
+scope_violations: <value>  requests/steps: <value>/<value>
+
+Incident/abort log: <none or redacted summary>
+Owner decision: <approve/deny/pending>  Date: <UTC>
+Limitations / honesty notes: <what this trial does and does not prove>
+```
+
+## Honest reporting checklist
+
+- State clearly that offline results are local synthetic evidence only and that
+  real-world efficacy remains unproven until an authorized trial completes.
+- Report misses and false positives as prominently as confirmed findings.
+- Never include raw secrets, private tokens, full unredacted target URLs, or
+  personal data in shared notes or livestream output.
+- Keep per-report owner approval and manual submission mandatory.

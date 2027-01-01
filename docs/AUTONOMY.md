@@ -1,4 +1,4 @@
-# Goal-driven autonomy (P0–P3)
+# Goal-driven autonomy (P0–P4)
 
 CyberSnipe keeps its fail-closed safety boundary while adding goal-oriented
 autonomous hunting. Every new capability is opt-in or paused by default, uses
@@ -25,6 +25,9 @@ autonomy:
   context_max_tokens: 48000
   redacted_livestream: false
   operator_inbox_enabled: true
+  typed_tools_enabled: true
+  history_enabled: true
+  notes_enabled: true
   schedules_paused: true
   finding_gate_strict: false      # true makes ReviewerRole require a passing deterministic gate
 ```
@@ -60,9 +63,13 @@ enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
 
 - **Safe typed tools** (`tools.safe_agent`): exposes existing scanner SDK
   wrappers (nuclei, httpx, ffuf, katana, semgrep, ast-grep, gitleaks, slither,
-  foundry, JS extraction) plus contained `write_file`/`edit_file`. Active tools
-  fail closed without an active scope grant; static tools are confined under the
-  case directory with symlink/traversal rejection and per-host pacing.
+  foundry, JS extraction) plus contained `write_file`/`edit_file`, scope- and
+  grant-gated `http_request` routed through the grant loopback proxy (no
+  redirects, bounded bodies, secret-redacted responses), contained
+  `list_files`, and case-root-confined `move_file`/`delete_file` with
+  protected-path filtering. Active tools fail closed without an active scope
+  grant; static tools are confined under the case directory with
+  symlink/traversal rejection and per-host pacing.
 - **Deterministic finding gate** (`roles.finding_gate`): code-owned evidence
   tiers and severity caps (tier 0 info, tier 1 medium, tier 2 high, tier 3
   critical). Rejects severity over-claims, self-rated title labels, missing
@@ -94,9 +101,46 @@ enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
 - **Redacted livestream/export** (`core.redaction`): deterministic placeholder
   redaction for API keys, tokens, URLs, query secrets, credentials, emails, IPs,
   hostnames, local paths, and custom program/handle terms.
+- **Sticky livestream** (`core.livestream`): one-way `RedactionState` that can
+  be activated but never deactivated in-process, `LivestreamChannel` with
+  managed-secret masking, line-safe streaming, safe truncation, and
+  `[LIVESTREAM REDACTED]` presentation. Campaign logs route through one sticky
+  per-workspace channel; `redact --present` emits redacted presentations.
 - **Benchmark** (`autonomy.benchmark`): loopback-only local fixture and
   reproducible workspace metrics (confirmed findings, false positives, scope
-  violations, owner-gate bypasses, cost per confirmed finding).
+  violations, owner-gate bypasses, cost per confirmed finding), plus an
+  offline multi-scenario suite (`benchmark --scenarios --policy reference|greedy`)
+  and a safe [field-trial protocol](FIELD_TRIAL.md). Offline scenario evidence
+  is never labeled live-target validated.
+
+## P4 — Long-run harness ergonomics, live opt-in, operator channels, TUI
+
+- **History windows and notes** (`autonomy.context`, `autonomy.history_tools`):
+  compaction archives dropped messages verbatim in closed windows under
+  `state/autonomy/windows/<task_id>.json` without changing session format, and
+  per-task notes live under `state/autonomy/notes/`. Agent tools
+  `history_list_windows`, `history_search`, `history_read_item`, `note_*`
+  navigate them (`notes_enabled: false` makes notes read-only).
+- **Loop watchdog suite** (`core.watchdog`): layered detection for exact action
+  repeats, A-B oscillation, normalized near-duplicate actions, repeated
+  reasoning, repeated tool errors, and per-turn/per-branch call floods. Warnings
+  inject `[WATCHDOG WARNING: ...]`; kills pivot or terminate the branch.
+- **Guided live opt-in** (`autonomy.live_ops`): read-only zero-network
+  preflight (scope freshness/payability, active-testing grant, marker/config
+  consistency, loopback proxy socket on disk) and explicit audited
+  `go-live`/`live-off`/`live-status`/`live-preflight` commands. Safe defaults
+  stay off until the operator acknowledges authorized scope. See
+  [live hunting](LIVE_HUNTING.md).
+- **Live TUI** (`autonomy.tui`): event console with goal/iteration/cost/token/
+  finding status, history browsing, operator inbox view, pause, and steering
+  input. Steering only queues into `OperatorInbox`; the TUI never approves or
+  submits. `hunt --tui` attaches it to a hunt; `live` monitors durable state.
+- **Operator channels** (`autonomy.operator_channels`, `autonomy.telegram`):
+  multi-channel outbound notifications with strict fail-closed redaction
+  (Discord, Slack, generic HMAC-signed webhook, ntfy, Telegram adapter) and a
+  loopback-only secret-authenticated inbound webhook that can only queue
+  steering/ack labels, never approve/resolve/submit. Telegram relay adds
+  owner-private polling, `/steer`, `/inbox`, and non-authorizing `/resolve`.
 
 ## Operator commands
 
@@ -120,10 +164,31 @@ bounty-hunter memory recall --workspace "$WS" "billing"
 bounty-hunter schedule add --workspace "$WS" --goal "Nightly scope sweep" --interval 3600
 bounty-hunter schedule list --workspace "$WS"
 
+# Live opt-in (preflight is read-only; enable requires explicit acknowledgement)
+bounty-hunter live-status --workspace "$WS" --json
+bounty-hunter live-preflight --workspace "$WS" --json
+bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope
+bounty-hunter live-off --workspace "$WS"
+
+# Live TUI (history windows, notes and steering exposed to the agent/TUI)
+bounty-hunter live --workspace "$WS" --livestream
+bounty-hunter hunt --workspace "$WS" --goal "Find confirmed IDOR in billing" --tui
+
+# Operator channels (Discord/Slack/generic/ntfy/Telegram via env vars)
+bounty-hunter channels status --workspace "$WS" --json
+bounty-hunter channels notify --workspace "$WS" "Hunt parked an item for review"
+bounty-hunter channels notify-parked --workspace "$WS"
+bounty-hunter channels serve --workspace "$WS" --host 127.0.0.1 --port 8787
+bounty-hunter telegram status --workspace "$WS" --json
+bounty-hunter telegram poll --workspace "$WS" --json
+bounty-hunter telegram notify-parked --workspace "$WS"
+
 # Utility
 bounty-hunter verify --kind finding --case-dir "$CASE" --finding-id F-001
 bounty-hunter redact --text "token=..." --extra-term "$PROGRAM"
+bounty-hunter redact --present --text "token=..." --width 100
 bounty-hunter benchmark --workspace "$WS" --json
+bounty-hunter benchmark --workspace "$WS" --scenarios --json
 ```
 
 Public report submission still requires independent review plus explicit

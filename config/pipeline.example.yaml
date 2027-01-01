@@ -60,6 +60,9 @@ autonomy:
   context_max_tokens: 48000
   redacted_livestream: false
   operator_inbox_enabled: true
+  typed_tools_enabled: true
+  history_enabled: true
+  notes_enabled: true
   schedules_paused: true
   finding_gate_strict: false
 
@@ -102,6 +105,14 @@ budget_tiers:
 watchdog:
   action_loop_warn_repeats: 2
   action_loop_kill_repeats: 3
+  oscillation_cycles: 3
+  near_duplicate_warn_repeats: 3
+  near_duplicate_kill_repeats: 4
+  reasoning_min_chars: 40
+  reasoning_repeat_kill: 3
+  error_loop_kill_repeats: 3
+  max_tool_calls_per_turn: 40
+  max_tool_calls_per_branch: 400
   max_idle_turns: 12
   transient_max_retries: 3
   transient_backoff_base_seconds: 2.0

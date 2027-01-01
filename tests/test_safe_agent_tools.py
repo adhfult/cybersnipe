@@ -40,6 +40,10 @@ EXPECTED_TOOLS = {
     "js_extract",
     "write_file",
     "edit_file",
+    "http_request",
+    "list_files",
+    "move_file",
+    "delete_file",
 }
 
 

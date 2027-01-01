@@ -41,6 +41,7 @@ def _check_path(name: str) -> None:
     if (not parts or rel.is_absolute() or str(rel) != name or not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or any(
             part in EXCLUDED or part.startswith(".") or part.endswith(".") for part in parts)
             or (name not in {FONT, "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "uv.lock",
+                              "CyberSnipe", "CyberSnipe.cmd",
                               "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg",
                               "standalone/start.cmd", "standalone/welcome.html",
                               "tools/verify_case_backup.go", "standalone/native/main.go", "standalone/native/alert_windows.go",
@@ -124,7 +125,7 @@ def export(root, output):
                 for name, data in release_files(root.resolve()):
                     info = tarfile.TarInfo("bounty-pipeline/" + name)
                     info.size = len(data)
-                    info.mode = 0o755 if name.endswith(".sh") else 0o644
+                    info.mode = 0o755 if name.endswith(".sh") or name == "CyberSnipe" else 0o644
                     bundle.addfile(info, io.BytesIO(data))
         os.replace(archive, dest)
     return dest

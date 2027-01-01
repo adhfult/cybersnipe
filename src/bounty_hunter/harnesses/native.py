@@ -24,7 +24,7 @@ from bounty_hunter.harnesses.base import (
 )
 from bounty_hunter.llm.providers.base import BudgetExceededError, LLMError, PermanentLLMError, TransientLLMError
 from bounty_hunter.llm.router import LLMRouter
-from bounty_hunter.llm.types import ChatMessage, ToolCall, ToolDef
+from bounty_hunter.llm.types import ChatMessage, Completion, ToolCall, ToolDef
 from bounty_hunter.sandboxes import create_sandbox
 from bounty_hunter.sandboxes.base import ExecutionSandbox, SandboxSpec
 from bounty_hunter.sandboxes.bwrap import SANDBOX_HELPERS, SandboxPolicyError
@@ -226,6 +226,49 @@ def _default_sandbox_factory(spec: SandboxSpec) -> ExecutionSandbox:
     return create_sandbox(spec, backend="bwrap")
 
 
+def _completion_reasoning_metadata(completion: Any) -> dict[str, Any]:
+    """Return metadata for replaying non-empty model reasoning on next turns."""
+    reasoning = getattr(completion, "reasoning", "")
+    if isinstance(reasoning, str) and reasoning.strip():
+        return {"reasoning_content": reasoning}
+    return {}
+
+
+def _tool_call_arguments_complete(tc: ToolCall) -> bool:
+    """Return False when a tool call appears truncated or has malformed arguments."""
+    if not isinstance(tc.name, str) or not tc.name.strip():
+        return False
+    raw = tc.raw_arguments if isinstance(tc.raw_arguments, str) else ""
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return False
+        if not isinstance(parsed, Mapping):
+            return False
+    if tc.arguments is not None and not isinstance(tc.arguments, Mapping):
+        return False
+    return True
+
+
+_LENGTH_CONTINUATION_PROMPT = (
+    "[CONTINUATION: your previous response was truncated by the output length limit. "
+    "Continue exactly from where you left off without repeating prior content or tool calls. "
+    "If the task is already complete, state the final answer concisely.]"
+)
+
+
+def _truncated_tool_call_prompt(tool_names: Sequence[str]) -> str:
+    safe_names = sorted({str(name or "?")[:64] for name in tool_names})[:8]
+    label = ", ".join(safe_names) if safe_names else "unknown tool"
+    return (
+        "[CONTINUATION: your previous response was truncated mid-tool-call and produced "
+        f"invalid or incomplete JSON arguments for: {label}. Those tool calls were NOT "
+        "executed. Re-emit only complete tool call(s) with valid JSON arguments, or "
+        "continue your response without repeating prior content.]"
+    )
+
+
 class NativeHarness(AgentHarness):
     """Default standalone async Python tool-calling harness over :class:`LLMRouter`."""
 
@@ -290,6 +333,7 @@ class NativeHarness(AgentHarness):
         "max_stagnation": 3,
         "max_no_action": 2,
         "max_unparseable": 2,
+        "max_length_continuations": 2,
         "forced_settlement": True,
         "skills_enabled": False,
         "memory_enabled": False,
@@ -298,6 +342,8 @@ class NativeHarness(AgentHarness):
         "redacted_livestream": False,
         "operator_inbox_enabled": True,
         "typed_tools_enabled": True,
+        "history_enabled": True,
+        "notes_enabled": True,
     }
 
     @staticmethod
@@ -339,6 +385,21 @@ class NativeHarness(AgentHarness):
         if isinstance(meta_cfg, Mapping):
             cfg.update(meta_cfg)
         return cfg
+
+    def _effective_watchdog(self, workspace: Path) -> Watchdog:
+        if self._watchdog is not None:
+            return self._watchdog
+        section: Any = None
+        if (workspace / "config").is_dir():
+            try:
+                from bounty_hunter.core.settings import load_workspace_config
+
+                loaded = load_workspace_config(workspace, allow_example_fallback=False)
+                if isinstance(loaded.pipeline, Mapping):
+                    section = loaded.pipeline.get("watchdog")
+            except Exception:
+                section = None
+        return Watchdog.from_mapping(section if isinstance(section, Mapping) else None)
 
     @staticmethod
     def _skills_catalog(workspace: Path):
@@ -403,6 +464,7 @@ class NativeHarness(AgentHarness):
         autonomy_config: Optional[Mapping[str, Any]] = None,
         task_id: str = "",
         safe_tools: Any = None,
+        history_tools: Any = None,
     ) -> tuple[str, bool, Optional[int]]:
         """Execute a single tool inside sandbox/containment. Returns ``(output, has_progress, err_status)``."""
         args = dict(tc.arguments or {})
@@ -771,6 +833,24 @@ class NativeHarness(AgentHarness):
             if name in typed_names:
                 return await safe_tools.execute(name, args)
 
+        history_enabled = bool(acfg.get("history_enabled", True))
+        notes_enabled = bool(acfg.get("notes_enabled", True))
+        if history_tools is None and (history_enabled or notes_enabled):
+            try:
+                from bounty_hunter.autonomy.history_tools import (
+                    HISTORY_TOOL_DEFINITIONS,
+                    HistoryTools,
+                )
+
+                if name in {d.name for d in HISTORY_TOOL_DEFINITIONS}:
+                    history_tools = HistoryTools(ws, task_id, read_only=not notes_enabled)
+            except Exception:
+                history_tools = None
+        if history_tools is not None:
+            history_names = {getattr(d, "name", "") for d in history_tools.definitions()}
+            if name in history_names:
+                return await history_tools.execute(name, args)
+
         return f"error: unknown tool {name!r}", False, None
 
     async def execute(
@@ -801,7 +881,7 @@ class NativeHarness(AgentHarness):
         bridge = HarnessTelemetryBridge(
             task_id=req.task_id,
             branch_id=req.branch_id,
-            watchdog=self._watchdog or Watchdog(),
+            watchdog=self._effective_watchdog(autonomy_workspace),
             budget_scaler=self._budget_scaler or BudgetScaler(),
             on_event=on_event,
             clock=self._clock,
@@ -890,6 +970,17 @@ class NativeHarness(AgentHarness):
         tier_order = (BudgetTier.TIER_0, BudgetTier.TIER_1, BudgetTier.TIER_2, BudgetTier.TIER_3)
         tool_defs: tuple[ToolDef, ...] = tuple(NATIVE_TOOLS)
         safe_tools: Any = None
+        history_tools: Any = None
+        try:
+            max_length_continuations = int(autonomy_cfg.get("max_length_continuations", 2))
+        except (TypeError, ValueError):
+            max_length_continuations = 2
+        max_length_continuations = max(0, min(max_length_continuations, 16))
+        # Continuations retry the same logical turn (do not consume a new
+        # branch turn). The counter tracks consecutive length-recovery prompts
+        # and resets after any normal non-length response or valid tool turn.
+        length_continuations = 0
+        continuation_pending = False
 
         sandbox = self._sandbox_factory(spec)
         try:
@@ -907,62 +998,78 @@ class NativeHarness(AgentHarness):
                 except Exception:
                     safe_tools = None
                     tool_defs = tuple(NATIVE_TOOLS)
+            if bool(autonomy_cfg.get("history_enabled", True)) or bool(
+                autonomy_cfg.get("notes_enabled", True)
+            ):
+                try:
+                    from bounty_hunter.autonomy.history_tools import HistoryTools
+
+                    history_tools = HistoryTools(
+                        autonomy_workspace,
+                        req.task_id,
+                        read_only=not bool(autonomy_cfg.get("notes_enabled", True)),
+                    )
+                    tool_defs = tool_defs + tuple(history_tools.definitions())
+                except Exception:
+                    history_tools = None
 
             while True:
                 if tier_order.index(bridge.budget.tier) > tier_order.index(highest_tier):
                     highest_tier = bridge.budget.tier
 
-                turn_limit = req.max_turns or self.max_turns_per_branch or bridge.budget.max_turns
-                if branch_turns >= turn_limit:
-                    chk = HypothesisChecklist.from_case_dir(case_dir)
-                    next_br = chk.pivot_branch(
-                        current_branch=current_branch,
-                        outcome="falsified",
-                        summary_lines=[f"Branch {current_branch.branch_id} reached max_turns={turn_limit}"],
-                    )
-                    chk.save(case_dir)
-                    if next_br is None:
-                        return WorkerOutcome(
-                            status="no_finding",
-                            summary=f"Exhausted turn budget across {branches_explored} branch(es)",
-                            final_tier=highest_tier,
-                            turns_used=total_turns,
-                            branches_explored=branches_explored,
-                            watchdog_events=list(bridge.watchdog_events),
-                            cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
-                            total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
+                if not continuation_pending:
+                    turn_limit = req.max_turns or self.max_turns_per_branch or bridge.budget.max_turns
+                    if branch_turns >= turn_limit:
+                        chk = HypothesisChecklist.from_case_dir(case_dir)
+                        next_br = chk.pivot_branch(
+                            current_branch=current_branch,
+                            outcome="falsified",
+                            summary_lines=[f"Branch {current_branch.branch_id} reached max_turns={turn_limit}"],
                         )
-                    branches_explored += 1
-                    current_branch = next_br
-                    branch_turns = 0
-                    seen_reads.clear()
-                    seen_outputs.clear()
-                    warned_keys.clear()
-                    bridge.reset_for_branch(current_branch.branch_id)
-                    if self.context_pruning_on_pivot:
-                        messages = [
-                            sys_msg,
-                            ChatMessage(
-                                role="user",
-                                content=(
-                                    f"Previous branch closed.\nPruned summary:\n{current_branch.pruned_context}\n\n"
-                                    f"Now investigate hypothesis {current_branch.hypothesis_id}: {current_branch.title}"
+                        chk.save(case_dir)
+                        if next_br is None:
+                            return WorkerOutcome(
+                                status="no_finding",
+                                summary=f"Exhausted turn budget across {branches_explored} branch(es)",
+                                final_tier=highest_tier,
+                                turns_used=total_turns,
+                                branches_explored=branches_explored,
+                                watchdog_events=list(bridge.watchdog_events),
+                                cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                                total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
+                            )
+                        branches_explored += 1
+                        current_branch = next_br
+                        branch_turns = 0
+                        seen_reads.clear()
+                        seen_outputs.clear()
+                        warned_keys.clear()
+                        bridge.reset_for_branch(current_branch.branch_id)
+                        if self.context_pruning_on_pivot:
+                            messages = [
+                                sys_msg,
+                                ChatMessage(
+                                    role="user",
+                                    content=(
+                                        f"Previous branch closed.\nPruned summary:\n{current_branch.pruned_context}\n\n"
+                                        f"Now investigate hypothesis {current_branch.hypothesis_id}: {current_branch.title}"
+                                    ),
                                 ),
-                            ),
-                        ]
-                    continue
+                            ]
+                        continue
 
-                total_turns += 1
-                branch_turns += 1
-                await bridge.emit(
-                    HarnessEvent(
-                        kind="turn_start",
-                        task_id=req.task_id,
-                        branch_id=current_branch.branch_id,
-                        turn=total_turns,
-                        budget_tier=bridge.budget.tier,
+                    total_turns += 1
+                    branch_turns += 1
+                    await bridge.emit(
+                        HarnessEvent(
+                            kind="turn_start",
+                            task_id=req.task_id,
+                            branch_id=current_branch.branch_id,
+                            turn=total_turns,
+                            budget_tier=bridge.budget.tier,
+                        )
                     )
-                )
+                continuation_pending = False
 
                 try:
                     completion = await self._router.complete(
@@ -1016,6 +1123,92 @@ class NativeHarness(AgentHarness):
                         error=str(exc),
                     )
 
+                finish_reason = str(getattr(completion, "finish_reason", "") or "").strip().lower()
+                invalid_calls: list[ToolCall] = []
+                if finish_reason == "length" and completion.tool_calls:
+                    invalid_calls = [
+                        tc for tc in completion.tool_calls if not _tool_call_arguments_complete(tc)
+                    ]
+                truncated_output = finish_reason == "length" and (
+                    not completion.tool_calls or bool(invalid_calls)
+                )
+                if truncated_output:
+                    if length_continuations >= max_length_continuations:
+                        if completion.tool_calls and invalid_calls:
+                            exhaust_reason = (
+                                "Model output truncated mid-tool-call (finish_reason=length, invalid "
+                                f"tool arguments); continuation budget exhausted after "
+                                f"{max_length_continuations} attempt(s)"
+                            )
+                        else:
+                            exhaust_reason = (
+                                "Model output truncated (finish_reason=length) with no tool calls; "
+                                f"continuation budget exhausted after {max_length_continuations} attempt(s)"
+                            )
+                        await bridge.emit(
+                            HarnessEvent(
+                                kind="warning",
+                                task_id=req.task_id,
+                                branch_id=current_branch.branch_id,
+                                turn=total_turns,
+                                budget_tier=highest_tier,
+                                message=exhaust_reason,
+                            )
+                        )
+                        return WorkerOutcome(
+                            status="error",
+                            summary=exhaust_reason,
+                            final_tier=highest_tier,
+                            turns_used=total_turns,
+                            branches_explored=branches_explored,
+                            watchdog_events=list(bridge.watchdog_events),
+                            cost_usd=self._router.cost_tracker.get_case_spend(req.case_id) if req.case_id else 0.0,
+                            total_tokens=self._router.cost_tracker.get_case_tokens(req.case_id) if req.case_id else 0,
+                            error=exhaust_reason,
+                        )
+
+                    length_continuations += 1
+                    metadata = _completion_reasoning_metadata(completion)
+                    messages.append(
+                        ChatMessage(
+                            role="assistant",
+                            content=completion.content,
+                            metadata=metadata,
+                        )
+                    )
+                    if completion.tool_calls and invalid_calls:
+                        continuation_prompt = _truncated_tool_call_prompt(
+                            [tc.name for tc in invalid_calls]
+                        )
+                        event_reason = (
+                            "Output truncated mid-tool-call (invalid tool arguments); "
+                            f"requesting continuation {length_continuations}/{max_length_continuations}"
+                        )
+                    else:
+                        continuation_prompt = _LENGTH_CONTINUATION_PROMPT
+                        event_reason = (
+                            "Output truncated (finish_reason=length) with no tool calls; "
+                            f"requesting continuation {length_continuations}/{max_length_continuations}"
+                        )
+                    messages.append(ChatMessage(role="user", content=continuation_prompt))
+                    await bridge.emit(
+                        HarnessEvent(
+                            kind="warning",
+                            task_id=req.task_id,
+                            branch_id=current_branch.branch_id,
+                            turn=total_turns,
+                            budget_tier=highest_tier,
+                            message=event_reason,
+                        )
+                    )
+                    continuation_pending = True
+                    continue
+
+                # Any response that does not request a continuation resets the
+                # consecutive length-recovery budget, including valid tool turns
+                # that arrived with finish_reason="length".
+                length_continuations = 0
+
                 if not completion.tool_calls:
                     await bridge.emit(
                         HarnessEvent(
@@ -1039,7 +1232,12 @@ class NativeHarness(AgentHarness):
                     )
 
                 messages.append(
-                    ChatMessage(role="assistant", content=completion.content, tool_calls=completion.tool_calls)
+                    ChatMessage(
+                        role="assistant",
+                        content=completion.content,
+                        tool_calls=completion.tool_calls,
+                        metadata=_completion_reasoning_metadata(completion),
+                    )
                 )
 
                 branch_killed = False
@@ -1076,6 +1274,7 @@ class NativeHarness(AgentHarness):
                         autonomy_config=autonomy_cfg,
                         task_id=req.task_id,
                         safe_tools=safe_tools,
+                        history_tools=history_tools,
                     )
                     if tier_order.index(bridge.budget.tier) > tier_order.index(highest_tier):
                         highest_tier = bridge.budget.tier
@@ -1114,25 +1313,43 @@ class NativeHarness(AgentHarness):
                     )
 
                 if not branch_killed:
+                    reasoning_text = completion.content if isinstance(completion.content, str) else ""
                     wd_turn = await bridge.observe_turn(
                         has_progress=turn_progress,
                         turn=total_turns,
+                        reasoning=reasoning_text or None,
                     )
                     if wd_turn.action == WatchdogAction.KILL_BRANCH:
                         branch_killed = True
                         kill_reason = wd_turn.reason
+                    elif wd_turn.action == WatchdogAction.WARN:
+                        messages.append(
+                            ChatMessage(
+                                role="user",
+                                content=f"[WATCHDOG WARNING: {wd_turn.reason}. Change approach!]",
+                            )
+                        )
 
                 if session_store is not None:
                     try:
                         from bounty_hunter.autonomy.context import (
                             checkpoint_from_messages,
-                            compact_messages,
+                            compact_to_windows,
                         )
 
                         max_ctx = int(autonomy_cfg.get("context_max_tokens", 48000) or 48000)
-                        compacted = compact_messages(messages, max_ctx, keep_last=6)
+                        compacted_msgs, compacted = compact_to_windows(
+                            autonomy_workspace,
+                            req.task_id,
+                            messages,
+                            max_ctx,
+                            keep_last=6,
+                            turn=total_turns,
+                            branch_id=current_branch.branch_id,
+                            case_id=req.case_id,
+                        )
                         if compacted.compacted:
-                            messages = list(compacted.messages)
+                            messages = list(compacted_msgs)
                         session_store.save_session(
                             req.task_id,
                             checkpoint_from_messages(

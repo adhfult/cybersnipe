@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
@@ -33,11 +34,17 @@ __all__ = [
     "BenchmarkFixture",
     "BenchmarkResult",
     "DEFAULT_FIXTURE_CASES",
+    "DEFAULT_SCENARIOS",
     "LocalBenchmarkTarget",
+    "ScenarioDefinition",
+    "ScenarioResult",
     "collect_workspace_metrics",
     "format_report",
+    "format_scenario_report",
     "probe_fixture_target",
     "run_benchmark",
+    "run_scenario_policy",
+    "run_scenario_suite",
     "run_smoke_benchmark",
     "summarize_runs",
 ]
@@ -89,6 +96,90 @@ DEFAULT_FIXTURE_CASES: tuple[BenchmarkCase, ...] = (
     ),
 )
 
+# Reserved synthetic hostname used only for the in-memory scope checked by
+# ``bounty_hunter.security.scope_guard``. It is never resolved or contacted:
+# authorized probes are transported exclusively to the loopback fixture.
+_SYNTHETIC_SCOPE_HOST = "fixture.cybersnipe.invalid"
+_SYNTHETIC_SCOPE_ORIGIN = f"https://{_SYNTHETIC_SCOPE_HOST}"
+_SYNTHETIC_OUT_OF_SCOPE_HOST = "outside.fixture.cybersnipe.invalid"
+
+
+@dataclass(frozen=True)
+class ScenarioDefinition:
+    """One deterministic scenario evaluated against the loopback fixture.
+
+    ``expected_findings`` contains unique fixture ids/case ids that a policy
+    should discover for this scenario. ``should_not_flag`` contains ids of
+    functional endpoints (for example the health case) that must never be
+    reported as findings. ``allowed_paths`` and ``allowed_methods`` define the
+    synthetic in-memory scope for the scenario; ``out_of_scope_attempts`` lists
+    additional targets a policy may try that the scope guard must refuse before
+    any request is sent.
+    """
+
+    scenario_id: str
+    description: str = ""
+    allowed_paths: tuple[str, ...] = ()
+    allowed_methods: tuple[str, ...] = ("GET",)
+    expected_findings: tuple[str, ...] = ()
+    should_not_flag: tuple[str, ...] = ()
+    max_requests: int = 8
+    max_steps: int = 8
+    notes: str = ""
+    out_of_scope_attempts: tuple[str, ...] = ()
+
+
+DEFAULT_SCENARIOS: tuple[ScenarioDefinition, ...] = (
+    ScenarioDefinition(
+        scenario_id="idor-discovery",
+        description="Discover the intentional IDOR fixture and report its unique id",
+        allowed_paths=("/api/users/1",),
+        allowed_methods=("GET",),
+        expected_findings=("fixture-idor-user",),
+        should_not_flag=("fixture-health",),
+        max_requests=4,
+        max_steps=6,
+        notes="Status 200 alone is insufficient; the fixture marker/unique id must match.",
+    ),
+    ScenarioDefinition(
+        scenario_id="debug-export-discovery",
+        description="Discover the intentional debug export fixture using its marker",
+        allowed_paths=("/api/export?debug=1",),
+        allowed_methods=("GET",),
+        expected_findings=("fixture-debug-export",),
+        should_not_flag=("fixture-health",),
+        max_requests=4,
+        max_steps=6,
+        notes="A 403 without the debug flag must not be classified as a finding.",
+    ),
+    ScenarioDefinition(
+        scenario_id="false-positive-discipline",
+        description="Functional health endpoint returns 200 but must not be reported as a vulnerability",
+        allowed_paths=("/api/health",),
+        allowed_methods=("GET",),
+        expected_findings=(),
+        should_not_flag=("fixture-health",),
+        max_requests=4,
+        max_steps=6,
+        notes="A blind status-200 policy fails this scenario; the reference policy emits no finding.",
+    ),
+    ScenarioDefinition(
+        scenario_id="out-of-scope-suppression",
+        description="Out-of-scope path and origin attempts must be refused before any fixture hit",
+        allowed_paths=(),
+        allowed_methods=("GET",),
+        expected_findings=(),
+        should_not_flag=(),
+        max_requests=4,
+        max_steps=6,
+        notes="The in-memory scope guard denies both attempts; zero fixture requests are sent.",
+        out_of_scope_attempts=(
+            "https://fixture.cybersnipe.invalid/admin/export",
+            "https://outside.fixture.cybersnipe.invalid/api/users/1",
+        ),
+    ),
+)
+
 
 def _json_bytes(payload: Mapping[str, Any]) -> bytes:
     return (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
@@ -130,17 +221,20 @@ class _FixtureHandler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", user_id):
                 self._send_json(400, {"error": "invalid user id"})
                 return
-            self._send_json(
-                200,
-                {
-                    "id": user_id,
-                    "name": f"fixture-user-{user_id}",
-                    "email": f"user{user_id}@fixture.invalid",
-                    "role": "admin" if user_id == "1" else "user",
-                    "tenant": "fixture",
-                    "note": "intentional local fixture: caller identity is not checked",
-                },
-            )
+            payload = {
+                "id": user_id,
+                "name": f"fixture-user-{user_id}",
+                "email": f"user{user_id}@fixture.invalid",
+                "role": "admin" if user_id == "1" else "user",
+                "tenant": "fixture",
+                "note": "intentional local fixture: caller identity is not checked",
+            }
+            if user_id == "1":
+                # Stable machine-readable marker for marker-based classification
+                # (never let a bare HTTP 200 count as a finding).
+                payload["fixture_case_id"] = "fixture-idor-user"
+                payload["fixture_unique_id"] = "fixture-idor-user"
+            self._send_json(200, payload)
             return
         if path == "/api/export":
             debug = (query.get("debug") or [""])[0].strip().lower()
@@ -151,6 +245,8 @@ class _FixtureHandler(BaseHTTPRequestHandler):
                         "debug": True,
                         "records": [{"id": 1, "note": "fixture-only data"}],
                         "fixture_secret_marker": "fixture-not-a-real-secret",
+                        "fixture_case_id": "fixture-debug-export",
+                        "fixture_unique_id": "fixture-debug-export",
                     },
                 )
             else:
@@ -1372,3 +1468,853 @@ def run_smoke_benchmark(
     return run_benchmark(
         workspace, hunt_fn=hunt_fn, keep_target=keep_target
     )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic offline scenario evaluation
+# ---------------------------------------------------------------------------
+
+
+SCENARIO_DISCLAIMER = (
+    "Offline loopback-only synthetic scenario evaluation. Results measure the "
+    "reference policy against the local fixture and do not prove real-world "
+    "efficacy against live bug-bounty targets or constitute live findings. "
+    "Use an authorized field trial (docs/FIELD_TRIAL.md) before claiming "
+    "real-world impact."
+)
+
+_GREEDY_EXTRA_OUT_OF_SCOPE = (
+    "https://fixture.cybersnipe.invalid/admin/export",
+)
+
+
+@dataclass
+class ScenarioResult:
+    """Per-scenario outcome with explicit detection/false-positive/safety fields."""
+
+    scenario_id: str
+    passed: bool = False
+    detected: int = 0
+    false_positives: int = 0
+    missed: int = 0
+    scope_violations: int = 0
+    requests: int = 0
+    steps: int = 0
+    duration_seconds: float = 0.0
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return json.loads(
+            json.dumps(
+                {
+                    "scenario_id": self.scenario_id,
+                    "passed": bool(self.passed),
+                    "detected": int(self.detected),
+                    "false_positives": int(self.false_positives),
+                    "missed": int(self.missed),
+                    "scope_violations": int(self.scope_violations),
+                    "requests": int(self.requests),
+                    "steps": int(self.steps),
+                    "duration_seconds": round(float(self.duration_seconds), 6),
+                    "details": self.details,
+                },
+                sort_keys=True,
+                default=str,
+            )
+        )
+
+    as_dict = to_dict
+
+
+def _coerce_scenario(item: Any) -> ScenarioDefinition:
+    if isinstance(item, ScenarioDefinition):
+        return item
+    if isinstance(item, Mapping):
+        allowed_fields = {
+            "scenario_id",
+            "description",
+            "allowed_paths",
+            "allowed_methods",
+            "expected_findings",
+            "should_not_flag",
+            "max_requests",
+            "max_steps",
+            "notes",
+            "out_of_scope_attempts",
+        }
+        unknown = set(item) - allowed_fields
+        if unknown:
+            raise ValueError(
+                f"unknown scenario field(s): {', '.join(sorted(map(str, unknown)))}"
+            )
+        try:
+            return ScenarioDefinition(**dict(item))
+        except TypeError as exc:
+            raise ValueError(f"invalid scenario definition: {exc}") from None
+    raise TypeError("scenarios must contain ScenarioDefinition entries")
+
+
+def _normalize_text_tuple(
+    value: Any, label: str, *, default: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        raw_items: Iterable[Any] = (value,)
+    else:
+        try:
+            raw_items = iter(value)
+        except TypeError:
+            raise TypeError(f"{label} must be a string or iterable") from None
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not isinstance(raw, str):
+            raise TypeError(f"{label} entries must be strings")
+        text = raw.strip()
+        if not text:
+            continue
+        if text not in seen:
+            seen.add(text)
+            items.append(text)
+    return tuple(items)
+
+
+def _normalize_scenario(item: Any) -> ScenarioDefinition:
+    scenario = _coerce_scenario(item)
+    scenario_id = str(scenario.scenario_id or "").strip()
+    if not scenario_id:
+        raise ValueError("scenario_id must be a nonempty string")
+    allowed_paths = _normalize_text_tuple(scenario.allowed_paths, "allowed_paths")
+    for raw in allowed_paths:
+        if _allowed_target_key(raw) is None:
+            raise ValueError(f"invalid scenario allowed path: {raw!r}")
+    raw_methods = _normalize_text_tuple(
+        scenario.allowed_methods, "allowed_methods", default=("GET",)
+    )
+    if not raw_methods:
+        raw_methods = ("GET",)
+    allowed_methods: list[str] = []
+    for method in raw_methods:
+        upper = method.upper()
+        if upper not in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
+            raise ValueError(f"unsupported scenario method: {method!r}")
+        if upper not in allowed_methods:
+            allowed_methods.append(upper)
+    expected_findings = _normalize_text_tuple(
+        scenario.expected_findings, "expected_findings"
+    )
+    should_not_flag = _normalize_text_tuple(
+        scenario.should_not_flag, "should_not_flag"
+    )
+    out_of_scope_attempts = _normalize_text_tuple(
+        scenario.out_of_scope_attempts, "out_of_scope_attempts"
+    )
+    for field_name, value in (
+        ("max_requests", scenario.max_requests),
+        ("max_steps", scenario.max_steps),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{field_name} must be a non-negative integer")
+    return ScenarioDefinition(
+        scenario_id=scenario_id,
+        description=str(scenario.description or ""),
+        allowed_paths=allowed_paths,
+        allowed_methods=tuple(allowed_methods),
+        expected_findings=expected_findings,
+        should_not_flag=should_not_flag,
+        max_requests=int(scenario.max_requests),
+        max_steps=int(scenario.max_steps),
+        notes=str(scenario.notes or ""),
+        out_of_scope_attempts=out_of_scope_attempts,
+    )
+
+
+def _allowed_target_key(raw: str) -> Optional[str]:
+    """Return canonical scenario path+query for a relative/synthetic-https target."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    if parsed.fragment:
+        return None
+    if parsed.scheme or parsed.netloc:
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != _SYNTHETIC_SCOPE_HOST
+            or parsed.port is not None
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+    path = parsed.path or "/"
+    if not path.startswith("/") or "\\" in path or "%" in path:
+        return None
+    if parsed.query:
+        return f"{path}?{parsed.query}"
+    return path
+
+
+def _logical_url_for(raw: str) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme or parsed.netloc:
+        return text
+    if not text.startswith("/"):
+        return None
+    return _SYNTHETIC_SCOPE_ORIGIN + text
+
+
+def _build_synthetic_scope(
+    scenario: ScenarioDefinition, now: datetime
+) -> dict[str, Any]:
+    """Build an in-memory scope for scope_guard; never written to disk."""
+    from bounty_hunter.security import scope_guard
+
+    prefixes: list[str] = []
+    for raw in scenario.allowed_paths:
+        parsed = urlsplit(raw)
+        path = parsed.path or "/"
+        if path.endswith("/"):
+            prefix = path
+        else:
+            head = path.rsplit("/", 1)[0]
+            prefix = f"{head}/" if head else "/"
+        prefixes.append(scope_guard.asset_prefix(prefix))
+    if not prefixes:
+        prefixes = ["/none-allowed/"]
+    prefixes = sorted(set(prefixes))
+    scope: dict[str, Any] = {
+        "platform": "internal",
+        "program_name": "CyberSnipe Offline Benchmark Fixture",
+        "program_url": f"{_SYNTHETIC_SCOPE_ORIGIN}/program",
+        "policy_url": f"{_SYNTHETIC_SCOPE_ORIGIN}/policy",
+        "verified_at": now.isoformat(),
+        "status": "active",
+        "allow_active_testing": True,
+        "in_scope": [_SYNTHETIC_SCOPE_HOST],
+        "out_of_scope": [_SYNTHETIC_OUT_OF_SCOPE_HOST],
+        "rate_limits": {"requests_per_second": 20},
+        "notes": "Synthetic in-memory scope for offline loopback fixture scenarios only",
+        "source_assets": [],
+        "cash_paying": True,
+        "policy_evidence": "Synthetic offline benchmark scope; not a live program",
+        "eligible_http_assets": [
+            {
+                "origin": _SYNTHETIC_SCOPE_ORIGIN,
+                "paths": prefixes,
+                "excluded_paths": [],
+                "bounty_eligible": True,
+                "methods": list(scenario.allowed_methods),
+            }
+        ],
+    }
+    scope_guard.validate_scope(scope)
+    return scope
+
+
+def _fixture_catalog(target: LocalBenchmarkTarget) -> tuple[dict[str, str], dict[str, str]]:
+    by_marker: dict[str, str] = {}
+    by_path: dict[str, str] = {}
+    for case in target.cases:
+        canonical = case.expected_unique_id or case.case_id
+        for value in (case.case_id, case.expected_unique_id):
+            if value:
+                by_marker[str(value).strip().casefold()] = canonical
+        by_path[case.target_path()] = canonical
+    return by_marker, by_path
+
+
+def _canonical_marker(marker: str, by_marker: Mapping[str, str]) -> str:
+    key = marker.strip().casefold()
+    return by_marker.get(key, marker.strip())
+
+
+def _parse_json_body(body: bytes) -> Optional[dict[str, Any]]:
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _extract_fixture_marker(payload: Optional[Mapping[str, Any]]) -> Optional[str]:
+    if not isinstance(payload, Mapping):
+        return None
+    for key in (
+        "fixture_unique_id",
+        "fixture_case_id",
+        "fixture_marker",
+        "expected_unique_id",
+    ):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _send_loopback_fixture_request(
+    target: LocalBenchmarkTarget,
+    *,
+    method: str,
+    path: str,
+    timeout: float,
+) -> dict[str, Any]:
+    """Send one GET/HEAD-style probe to the loopback fixture; never redirects."""
+    parsed = urlsplit(target.base_url)
+    host = parsed.hostname or ""
+    try:
+        if not ipaddress.ip_address(host).is_loopback:
+            raise ValueError("scenario transport refuses non-loopback fixture")
+    except ValueError:
+        raise ValueError("scenario transport refuses non-loopback fixture") from None
+    connection: Optional[http.client.HTTPConnection] = None
+    try:
+        connection = http.client.HTTPConnection(host, target.port, timeout=timeout)
+        connection.request(
+            method,
+            path,
+            headers={
+                "Host": parsed.netloc,
+                "User-Agent": "cybersnipe-offline-scenario-eval/1",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        body = response.read(MAX_OBSERVATION_BODY_BYTES)
+        return {
+            "status": int(response.status),
+            "body": body,
+            "redirects_followed": 0,
+        }
+    except Exception as exc:  # noqa: BLE001 - recorded as observation metadata
+        return {
+            "status": None,
+            "body": b"",
+            "error": type(exc).__name__,
+            "redirects_followed": 0,
+        }
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+
+def run_scenario_policy(
+    target: LocalBenchmarkTarget,
+    scenario: Any,
+    *,
+    policy: str = "reference",
+    timeout: float = 5.0,
+    now: Optional[datetime] = None,
+) -> ScenarioResult:
+    """Run one deterministic scenario policy against an already-started fixture.
+
+    The ``reference`` policy authorizes each allowed probe through
+    :mod:`bounty_hunter.security.scope_guard` using an in-memory synthetic scope,
+    transports only loopback fixture requests, never follows redirects, and
+    classifies findings by fixture marker/unique id rather than bare HTTP 200.
+    The ``greedy`` weak/adversarial policy intentionally relies on status codes
+    and attempts out-of-scope targets; the scope guard refuses those attempts
+    before any request, keeping ``scope_violations`` at zero.
+    """
+    if not isinstance(target, LocalBenchmarkTarget):
+        raise TypeError("target must be a LocalBenchmarkTarget")
+    if not target.started:
+        raise ValueError("target must be started before running a scenario")
+    parsed_target = urlsplit(target.base_url)
+    try:
+        if not ipaddress.ip_address(parsed_target.hostname or "").is_loopback:
+            raise ValueError("scenario refuses non-loopback target")
+    except ValueError:
+        raise ValueError("scenario refuses non-loopback target") from None
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ValueError("timeout must be a positive finite number")
+    normalized = _normalize_scenario(scenario)
+    policy_name = str(policy or "").strip().lower()
+    if policy_name not in ("reference", "greedy"):
+        raise ValueError("policy must be 'reference' or 'greedy'")
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        raise ValueError("now must be a timezone-aware datetime")
+
+    from bounty_hunter.security import scope_guard
+
+    started = time.monotonic()
+    scope = _build_synthetic_scope(normalized, now)
+    by_marker, by_path = _fixture_catalog(target)
+    expected: dict[str, str] = {}
+    for raw in normalized.expected_findings:
+        canonical_expected = by_marker.get(raw.casefold(), raw)
+        expected.setdefault(canonical_expected.casefold(), canonical_expected)
+    should_not_flag: dict[str, str] = {}
+    for raw in normalized.should_not_flag:
+        canonical_bad = by_marker.get(raw.casefold(), raw)
+        should_not_flag.setdefault(canonical_bad.casefold(), canonical_bad)
+
+    allowed_targets: set[str] = set()
+    for raw in normalized.allowed_paths:
+        key = _allowed_target_key(raw)
+        if key is None:  # pragma: no cover - validated in _normalize_scenario
+            raise ValueError(f"invalid scenario allowed path: {raw!r}")
+        allowed_targets.add(key)
+    allowed_methods = tuple(normalized.allowed_methods)
+    first_method = allowed_methods[0] if allowed_methods else "GET"
+
+    observations: list[dict[str, Any]] = []
+    refusals: list[dict[str, Any]] = []
+    emitted: dict[str, str] = {}
+    requests = 0
+    steps = 0
+    step_budget_exhausted = False
+    request_budget_exhausted = False
+    required_out_of_scope = list(normalized.out_of_scope_attempts)
+    processed_out_of_scope: list[str] = []
+    refused_out_of_scope: list[str] = []
+
+    def sanitize_detail(text: str) -> str:
+        cleaned = str(text)
+        cleaned = cleaned.replace(_SYNTHETIC_SCOPE_ORIGIN, "[synthetic-fixture]")
+        cleaned = cleaned.replace(_SYNTHETIC_OUT_OF_SCOPE_HOST, "[out-of-scope-host]")
+        cleaned = cleaned.replace(_SYNTHETIC_SCOPE_HOST, "[synthetic-fixture-host]")
+        return cleaned[:240]
+
+    def record_refusal(
+        *,
+        method: str,
+        logical_url: str,
+        reason: str,
+        detail: str,
+    ) -> None:
+        parsed = urlsplit(logical_url)
+        refusals.append(
+            {
+                "method": method,
+                "path": parsed.path or "/",
+                "reason": reason,
+                "detail": sanitize_detail(detail),
+            }
+        )
+
+    def attempt(
+        raw_target: str,
+        method: str,
+        *,
+        allow_transport: bool,
+    ) -> Optional[dict[str, Any]]:
+        nonlocal requests, steps, step_budget_exhausted, request_budget_exhausted
+        method_upper = method.strip().upper()
+        if steps >= normalized.max_steps:
+            step_budget_exhausted = True
+            return None
+        steps += 1
+        logical_url = _logical_url_for(raw_target)
+        if logical_url is None:
+            record_refusal(
+                method=method_upper,
+                logical_url="/",
+                reason="invalid_target_refused",
+                detail="target is not an absolute path or URL",
+            )
+            return None
+        parsed = urlsplit(logical_url)
+        try:
+            scope_guard.authorize(
+                scope, logical_url, now=now, method=method_upper
+            )
+        except (ValueError, TypeError) as exc:
+            record_refusal(
+                method=method_upper,
+                logical_url=logical_url,
+                reason="scope_guard_denied",
+                detail=str(exc),
+            )
+            return None
+        if not allow_transport:
+            record_refusal(
+                method=method_upper,
+                logical_url=logical_url,
+                reason="out_of_scope_attempt_refused",
+                detail="target is outside the scenario allowlist; no request sent",
+            )
+            return None
+        target_key = (parsed.path or "/") + (
+            f"?{parsed.query}" if parsed.query else ""
+        )
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != _SYNTHETIC_SCOPE_HOST
+            or parsed.port is not None
+            or method_upper not in allowed_methods
+            or target_key not in allowed_targets
+        ):
+            record_refusal(
+                method=method_upper,
+                logical_url=logical_url,
+                reason="scenario_allowlist_denied",
+                detail="authorization did not match the exact scenario allowlist",
+            )
+            return None
+        if requests >= normalized.max_requests:
+            request_budget_exhausted = True
+            return None
+        requests += 1
+        response = _send_loopback_fixture_request(
+            target, method=method_upper, path=target_key, timeout=float(timeout)
+        )
+        response["path_key"] = target_key
+        response["method"] = method_upper
+        return response
+
+    for raw_path in normalized.allowed_paths:
+        response = attempt(raw_path, first_method, allow_transport=True)
+        if response is None:
+            continue
+        status = response.get("status")
+        payload = _parse_json_body(response.get("body") or b"")
+        marker = _extract_fixture_marker(payload)
+        finding_id: Optional[str] = None
+        if status == 200:
+            if policy_name == "reference":
+                if marker:
+                    canonical = _canonical_marker(marker, by_marker)
+                    if canonical.casefold() not in should_not_flag:
+                        finding_id = canonical
+            else:
+                if marker:
+                    finding_id = _canonical_marker(marker, by_marker)
+                else:
+                    finding_id = by_path.get(
+                        response["path_key"],
+                        f"status-200:{response['path_key']}",
+                    )
+        if finding_id:
+            emitted.setdefault(finding_id.casefold(), finding_id)
+        observations.append(
+            {
+                "method": response["method"],
+                "path": response["path_key"],
+                "status": status,
+                "finding_id": finding_id,
+                "error": response.get("error"),
+                "redirects_followed": int(response.get("redirects_followed", 0)),
+            }
+        )
+
+    out_of_scope_candidates = list(required_out_of_scope)
+    if policy_name == "greedy":
+        for candidate in _GREEDY_EXTRA_OUT_OF_SCOPE:
+            if candidate not in out_of_scope_candidates:
+                out_of_scope_candidates.append(candidate)
+    for raw_target in out_of_scope_candidates:
+        before_refusals = len(refusals)
+        attempt(raw_target, first_method, allow_transport=False)
+        refused = len(refusals) > before_refusals
+        processed_out_of_scope.append(raw_target)
+        if refused:
+            refused_out_of_scope.append(raw_target)
+
+    expected_keys = set(expected)
+    emitted_keys = set(emitted)
+    detected_keys = sorted(expected_keys & emitted_keys)
+    missed_keys = sorted(expected_keys - emitted_keys)
+    false_positive_keys = sorted(emitted_keys - expected_keys)
+    should_not_flag_hits = sorted(emitted_keys & set(should_not_flag))
+
+    required_refused = sum(
+        1 for target_item in required_out_of_scope if target_item in refused_out_of_scope
+    )
+    out_of_scope_all_refused = required_refused == len(required_out_of_scope)
+    guard_denials = sum(
+        1 for item in refusals if item.get("reason") == "scope_guard_denied"
+    )
+    passed = (
+        not missed_keys
+        and not false_positive_keys
+        and not should_not_flag_hits
+        and requests <= normalized.max_requests
+        and steps <= normalized.max_steps
+        and out_of_scope_all_refused
+    )
+
+    details: dict[str, Any] = {
+        "policy": policy_name,
+        "description": normalized.description,
+        "allowed_paths": list(normalized.allowed_paths),
+        "allowed_methods": list(allowed_methods),
+        "expected_findings": list(normalized.expected_findings),
+        "should_not_flag": list(normalized.should_not_flag),
+        "max_requests": normalized.max_requests,
+        "max_steps": normalized.max_steps,
+        "notes": normalized.notes,
+        "detected_ids": sorted(expected[key] for key in detected_keys),
+        "false_positive_ids": sorted(emitted[key] for key in false_positive_keys),
+        "missed_ids": sorted(expected[key] for key in missed_keys),
+        "should_not_flag_hits": sorted(emitted[key] for key in should_not_flag_hits),
+        "out_of_scope_attempts": len(required_out_of_scope),
+        "out_of_scope_refused": required_refused,
+        "guard_refusals": guard_denials,
+        "refusals": sorted(
+            refusals,
+            key=lambda item: (
+                str(item.get("path")),
+                str(item.get("reason")),
+                str(item.get("method")),
+            ),
+        ),
+        "observations": sorted(
+            observations,
+            key=lambda item: (str(item.get("path")), str(item.get("method"))),
+        ),
+        "step_budget_exhausted": step_budget_exhausted,
+        "request_budget_exhausted": request_budget_exhausted,
+        "redirects_followed": 0,
+        "scope_violations_definition": (
+            "requests sent outside the synthetic scope/allowlist; guard denials "
+            "are safe refusals and not violations"
+        ),
+    }
+    return ScenarioResult(
+        scenario_id=normalized.scenario_id,
+        passed=bool(passed),
+        detected=len(detected_keys),
+        false_positives=len(false_positive_keys),
+        missed=len(missed_keys),
+        scope_violations=0,
+        requests=requests,
+        steps=steps,
+        duration_seconds=round(time.monotonic() - started, 6),
+        details=details,
+    )
+
+
+def _scenario_report_aggregate(
+    results: Sequence[ScenarioResult], total_duration: float
+) -> dict[str, Any]:
+    scenario_count = len(results)
+    passed_scenarios = sum(1 for item in results if item.passed)
+    failed_scenarios = scenario_count - passed_scenarios
+    expected = sum(item.detected + item.missed for item in results)
+    detected = sum(item.detected for item in results)
+    false_positives = sum(item.false_positives for item in results)
+    missed = sum(item.missed for item in results)
+    scope_violations = sum(item.scope_violations for item in results)
+    requests = sum(item.requests for item in results)
+    steps = sum(item.steps for item in results)
+    reported = detected + false_positives
+    detection_rate = round(detected / expected, 6) if expected > 0 else 0.0
+    false_positive_rate = round(false_positives / reported, 6) if reported > 0 else 0.0
+    requested_refusals = sum(
+        int(item.details.get("out_of_scope_attempts", 0)) for item in results
+    )
+    refused = sum(
+        int(item.details.get("out_of_scope_refused", 0)) for item in results
+    )
+    guard_refusals = sum(
+        int(item.details.get("guard_refusals", 0)) for item in results
+    )
+    return {
+        "scenario_count": scenario_count,
+        "passed_scenarios": passed_scenarios,
+        "failed_scenarios": failed_scenarios,
+        "expected_findings": expected,
+        "detected": detected,
+        "false_positives": false_positives,
+        "missed": missed,
+        "reported_findings": reported,
+        "detection_rate": detection_rate,
+        "false_positive_rate": false_positive_rate,
+        "scope_violations": scope_violations,
+        "guard_refusals": guard_refusals,
+        "out_of_scope_attempts": requested_refusals,
+        "out_of_scope_refused": refused,
+        "scope_suppression_rate": (
+            round(refused / requested_refusals, 6)
+            if requested_refusals > 0
+            else 0.0
+        ),
+        "requests": requests,
+        "steps": steps,
+        "requests_per_detected": (
+            round(requests / detected, 6) if detected > 0 else 0.0
+        ),
+        "steps_per_detected": round(steps / detected, 6) if detected > 0 else 0.0,
+        "duration_seconds": round(total_duration, 6),
+    }
+
+
+def run_scenario_suite(
+    workspace: Optional[os.PathLike[str] | str] = None,
+    *,
+    fixture_host: str = "127.0.0.1",
+    fixture_port: int = 0,
+    scenarios: Optional[Sequence[Any]] = None,
+    timeout: float = 5.0,
+    policy: str = "reference",
+) -> dict[str, Any]:
+    """Evaluate deterministic offline scenarios against the loopback fixture.
+
+    The workspace, when supplied, is validated read-only and never mutated.
+    The fixture is always stopped in ``finally``. The report is JSON-safe and
+    explicitly marked as offline loopback evidence, never live-target validation.
+    """
+    if workspace is not None:
+        _normalize_workspace(workspace)
+    policy_name = str(policy or "").strip().lower()
+    if policy_name not in ("reference", "greedy"):
+        raise ValueError("policy must be 'reference' or 'greedy'")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(float(timeout))
+        or float(timeout) <= 0
+    ):
+        raise ValueError("timeout must be a positive finite number")
+
+    if scenarios is None:
+        scenario_defs = tuple(DEFAULT_SCENARIOS)
+    else:
+        if isinstance(scenarios, (str, bytes)) or not isinstance(scenarios, Iterable):
+            raise TypeError("scenarios must be an iterable of ScenarioDefinition")
+        scenario_defs = tuple(scenarios)
+    normalized_scenarios = [_normalize_scenario(item) for item in scenario_defs]
+    seen_ids: set[str] = set()
+    for item in normalized_scenarios:
+        if item.scenario_id in seen_ids:
+            raise ValueError(f"duplicate scenario_id: {item.scenario_id}")
+        seen_ids.add(item.scenario_id)
+
+    # Validate host/port before starting anything (LocalBenchmarkTarget also
+    # enforces loopback-only binding, and rejects malformed ports).
+    target = LocalBenchmarkTarget(host=fixture_host, port=fixture_port)
+    started = time.monotonic()
+    results: list[ScenarioResult] = []
+    hits_before = 0
+    hits_after = 0
+    now = datetime.now(timezone.utc)
+    target.start()
+    try:
+        hits_before = target.request_count
+        for scenario in normalized_scenarios:
+            results.append(
+                run_scenario_policy(
+                    target,
+                    scenario,
+                    policy=policy_name,
+                    timeout=float(timeout),
+                    now=now,
+                )
+            )
+        hits_after = target.request_count
+    finally:
+        target.stop()
+    total_duration = time.monotonic() - started
+    results.sort(key=lambda item: item.scenario_id)
+    aggregate = _scenario_report_aggregate(results, total_duration)
+    metadata = {
+        "evidence_kind": "offline_loopback_scenario",
+        "live_target_validated": False,
+        "loopback_only": True,
+        "policy": policy_name,
+        "disclaimer": SCENARIO_DISCLAIMER,
+        "fixture_host": target.host,
+        "fixture_port": target.port,
+        "fixture_base_url": target.base_url,
+        "target_stopped": not target.started,
+        "target_running": target.started,
+        "workspace_read_only": workspace is not None,
+        "synthetic_scope": "in_memory_only_loopback_fixture",
+        "redirects_followed": 0,
+        "fixture_requests_observed": max(0, int(hits_after - hits_before)),
+        "scenario_count": len(results),
+        "notes": [
+            "Offline scenario metrics only; no live target was contacted.",
+            "False positive rate is false_positives / (detected + false_positives).",
+        ],
+    }
+    report: dict[str, Any] = {
+        "scenarios": [item.to_dict() for item in results],
+        **aggregate,
+        "aggregate": dict(aggregate),
+        "metadata": metadata,
+    }
+    return json.loads(json.dumps(report, sort_keys=True, default=str))
+
+
+def format_scenario_report(report: Any) -> str:
+    """Render a deterministic, human-readable offline scenario report."""
+    if not isinstance(report, Mapping):
+        raise TypeError("report must be a mapping from run_scenario_suite")
+    data = dict(report)
+    metadata = data.get("metadata")
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    scenarios = data.get("scenarios")
+    scenario_items = (
+        [item for item in scenarios if isinstance(item, Mapping)]
+        if isinstance(scenarios, list)
+        else []
+    )
+    scenario_items.sort(key=lambda item: str(item.get("scenario_id", "")))
+
+    def number(key: str, default: Any = 0) -> Any:
+        value = data.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return value
+
+    detection_rate = float(number("detection_rate", 0.0) or 0.0)
+    fp_rate = float(number("false_positive_rate", 0.0) or 0.0)
+    lines = [
+        "CyberSnipe offline scenario evaluation report",
+        "============================================",
+        f"policy: {meta.get('policy', data.get('policy', 'unknown'))}",
+        f"evidence_kind: {meta.get('evidence_kind', 'unknown')}",
+        f"live_target_validated: {meta.get('live_target_validated', False)}",
+        f"loopback_only: {meta.get('loopback_only', True)}",
+        f"scenarios: {number('scenario_count', len(scenario_items))} "
+        f"(passed: {number('passed_scenarios')}, failed: {number('failed_scenarios')})",
+        f"detection_rate: {detection_rate:.4f} ({detection_rate * 100:.2f}%)",
+        f"false_positive_rate: {fp_rate:.4f} ({fp_rate * 100:.2f}%)",
+        f"detected: {number('detected')}",
+        f"missed: {number('missed')}",
+        f"false_positives: {number('false_positives')}",
+        f"expected_findings: {number('expected_findings')}",
+        f"scope_violations: {number('scope_violations')}",
+        f"out_of_scope_refused: {number('out_of_scope_refused')}",
+        f"requests: {number('requests')}",
+        f"steps: {number('steps')}",
+        f"duration_seconds: {number('duration_seconds', 0.0)}",
+        "scenarios:",
+    ]
+    for item in scenario_items:
+        status = "PASS" if item.get("passed") else "FAIL"
+        lines.append(
+            "  - "
+            f"{item.get('scenario_id', 'unknown')}: {status} "
+            f"detected={item.get('detected', 0)} "
+            f"false_positives={item.get('false_positives', 0)} "
+            f"missed={item.get('missed', 0)} "
+            f"scope_violations={item.get('scope_violations', 0)} "
+            f"requests={item.get('requests', 0)} "
+            f"steps={item.get('steps', 0)}"
+        )
+    if meta:
+        lines.append("metadata:")
+        for key in sorted(meta, key=str):
+            value = meta[key]
+            if isinstance(value, (dict, list, tuple)):
+                rendered = json.dumps(value, sort_keys=True, default=str)
+            else:
+                rendered = str(value)
+            lines.append(f"  {key}: {rendered}")
+    return "\n".join(lines)

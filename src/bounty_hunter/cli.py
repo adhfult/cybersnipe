@@ -39,6 +39,12 @@ from bounty_hunter.core.orchestrator import Orchestrator, TaskRunner, read_avail
 from bounty_hunter.core.policy import limits
 from bounty_hunter.core.prompts import PromptComposer
 from bounty_hunter.core.settings import default_repo_root
+from bounty_hunter.core.setup_presets import (
+    PresetError,
+    build_preset_plan,
+    build_preset_routing_yaml,
+    preset_ids,
+)
 from bounty_hunter.core.state_machine import StateMachine, recover_dead_workers
 from bounty_hunter.core.store import Store
 from bounty_hunter.core.watchdog import Watchdog
@@ -459,18 +465,71 @@ def _setup_next_steps(ws: Path) -> list[str]:
 
 def _run_setup(args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
+    preset_requested = False
+    preset_id: Optional[str] = None
+    preset_applied = False
+    preset_warnings: list[str] = []
+    preset_model: Optional[str] = None
+    preset_provider: Optional[str] = None
+    preset_base_url: Optional[str] = None
+    discovered_models: list[str] = []
     try:
+        raw_preset = str(getattr(args, "preset", "") or "").strip()
+        raw_model = getattr(args, "model", None)
+        raw_base_url = getattr(args, "base_url", None)
+        discover_local = bool(getattr(args, "discover_local", False))
+        if not raw_preset and (raw_model or raw_base_url or discover_local):
+            raise PresetError(
+                "--model, --base-url, and --discover-local require --preset (choose one of: "
+                + ", ".join(preset_ids())
+                + ")"
+            )
+
         ws = _setup_workspace(getattr(args, "workspace", None))
-        examples = _setup_read_examples()
+        examples = dict(_setup_read_examples())
         prompt_files = _setup_read_prompt_files()
         env_names = _setup_env_names(examples)
-        env_template = _setup_env_template(env_names)
 
         ws_exists = _setup_dir_state(ws, "workspace")
         config_dir = ws / "config"
         prompts_dir = ws / "prompts"
         config_exists = _setup_dir_state(config_dir, "workspace/config")
         prompts_exists = _setup_dir_state(prompts_dir, "workspace/prompts")
+
+        routing_rel = "config/routing.yaml"
+        routing_present = _setup_destination_present(ws / routing_rel, routing_rel)
+        preset_plan: Optional[dict[str, Any]] = None
+        if raw_preset:
+            preset_requested = True
+            preset_plan = build_preset_plan(
+                raw_preset,
+                model=raw_model,
+                base_url=raw_base_url,
+                discover_local=discover_local,
+            )
+            preset_id = str(preset_plan["preset"])
+            preset_model = str(preset_plan["model"])
+            preset_provider = str(preset_plan["provider_name"])
+            preset_base_url = str(preset_plan["base_url"])
+            discovered_models = list(preset_plan.get("discovered_models") or [])
+            if routing_present:
+                preset_warnings = [
+                    (
+                        f"preset {preset_id!r} was not applied because config/routing.yaml already exists; "
+                        "the existing routing file was left unchanged. Edit it directly or use the desktop "
+                        "Setup page to change providers and role assignments."
+                    )
+                ]
+            else:
+                preset_applied = True
+                routing_bytes = build_preset_routing_yaml(examples["routing"][1], preset_plan)
+                examples["routing"] = (examples["routing"][0], routing_bytes)
+                preset_key_env = str(preset_plan.get("api_key_env") or "").strip()
+                if preset_key_env:
+                    env_names = sorted({*env_names, preset_key_env})
+                preset_warnings = list(preset_plan.get("warnings") or [])
+
+        env_template = _setup_env_template(env_names)
 
         planned_files: list[tuple[str, Path, bytes]] = []
         for name in _EXAMPLE_SECTIONS:
@@ -510,7 +569,7 @@ def _run_setup(args: argparse.Namespace) -> int:
                     created.append(rel)
                 else:
                     skipped.append(rel)
-    except _SetupError as exc:
+    except (PresetError, _SetupError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
@@ -529,7 +588,16 @@ def _run_setup(args: argparse.Namespace) -> int:
         "cron_paused": True,
         "allow_active_testing_default": False,
     }
-    next_steps = _setup_next_steps(ws)
+    next_steps = list(_setup_next_steps(ws))
+    if preset_plan is not None and preset_applied:
+        next_steps = list(preset_plan.get("next_steps") or []) + next_steps
+    elif preset_plan is not None and not preset_applied:
+        next_steps = [
+            (
+                "config/routing.yaml already exists and was preserved; edit it directly or use the desktop "
+                "Setup page to change providers, models, and role assignments."
+            )
+        ] + next_steps
     payload = {
         "ok": True,
         "workspace": str(ws),
@@ -540,11 +608,30 @@ def _run_setup(args: argparse.Namespace) -> int:
         "env_example": ".env.example",
         "safe_defaults": safe_defaults,
         "next_steps": next_steps,
+        "preset": preset_id if preset_requested else None,
+        "preset_applied": bool(preset_applied),
+        "preset_model": preset_model if preset_requested else None,
+        "preset_provider": preset_provider if preset_requested else None,
+        "preset_base_url": preset_base_url if preset_requested else None,
+        "preset_warnings": preset_warnings,
+        "discovered_models": discovered_models,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
         print(f"Workspace: {ws}")
+        if preset_requested:
+            if preset_applied and preset_plan is not None:
+                print(
+                    f"Preset: {preset_id} applied (provider {preset_provider}, model {preset_model}, "
+                    f"base_url {preset_base_url})."
+                )
+            else:
+                print(
+                    f"Preset: {preset_id} not applied (config/routing.yaml already exists and was left unchanged)."
+                )
+            for warning in preset_warnings:
+                print(f"Preset warning: {warning}")
         if dry_run:
             print("Dry run: nothing was created or modified.")
         print("Created: " + (", ".join(created) if created else "none"))
@@ -560,6 +647,86 @@ def _run_setup(args: argparse.Namespace) -> int:
         for step in next_steps:
             print(f"  - {step}")
     return 0
+
+
+def _doctor_remediation(name: str, status: str, detail: str) -> str:
+    """Return a plain string next step for every doctor check."""
+    if status == "ok":
+        return "No action needed."
+    if name == "python":
+        return "Install Python 3.11 or newer and rerun ./CyberSnipe doctor."
+    if name == "bwrap":
+        return (
+            "Install bubblewrap (for example `sudo apt install bubblewrap`) and verify "
+            "`bwrap --ro-bind / / --unshare-net true`; on Ubuntu 24.04 add the AppArmor profile "
+            "from docs/SETUP.md."
+        )
+    if name == "lightpanda":
+        return (
+            "Install the Lightpanda browser runtime on PATH or ~/.local/bin (or use the bundled "
+            "desktop runtime) and rerun doctor."
+        )
+    if name == "chromium":
+        return (
+            "Install Chromium or Chrome Headless Shell on PATH (or use the bundled runtime on Windows) "
+            "and rerun doctor."
+        )
+    if name == "ast-grep":
+        return (
+            "Install ast-grep (`npm install -g @ast-grep/cli` or your package manager) and ensure "
+            "`ast-grep` (not Linux `sg`) is on PATH; the Python fallback remains available."
+        )
+    if name == "rg":
+        return "Install ripgrep (`rg`) from your package manager for faster source scanning."
+    if name == "gitleaks":
+        return "Install gitleaks from your package manager or release page to enable optional secret scanning."
+    if name == "semgrep":
+        return "Install semgrep (`pipx install semgrep` or your package manager) for optional static scanning."
+    if name == "foundry":
+        return "Install Foundry (`forge`) from your package manager or foundryup for optional Solidity builds/tests."
+    if name == "ram_budget":
+        return (
+            "Free memory or lower concurrency.max_concurrent_workers / "
+            "concurrency.min_free_ram_mb_per_worker in config/pipeline.yaml, then rerun doctor."
+        )
+    if name == "workspace_and_proxy":
+        if "should be 0o700" in detail:
+            match = re.search(r"proxy dir (.*) mode 0o[0-7]+ should be 0o700", detail)
+            target = match.group(1) if match else "the workspace proxy directory"
+            return f"Restrict the private proxy directory: chmod 700 {target}"
+        if "not initialized" in detail:
+            return "Create or initialize the workspace with ./CyberSnipe setup --workspace <workspace>."
+        return "Check workspace and state/researcher-proxies permissions, then rerun doctor."
+    if name == "llama_cpp":
+        return (
+            "Start llama.cpp llama-server (or another local OpenAI-compatible server) with a healthy "
+            "/health endpoint, or pass --llama-url <url>; no API key is required for local endpoints."
+        )
+    if name == "cli_entrypoint":
+        return (
+            "Use ./CyberSnipe directly, or run `pip install -e .` so `bounty-hunter` is available on "
+            "PATH or ~/.local/bin before enabling systemd."
+        )
+    if name == "prompt_overlays":
+        return (
+            "Check config/prompts/ and workspace prompts/ for unreadable, missing, or symlinked overlay "
+            "files, then rerun doctor."
+        )
+    if name.startswith("config:"):
+        if "expects env var" in detail:
+            match = re.search(r"expects env var ([A-Za-z_][A-Za-z0-9_]*)", detail)
+            env_name = match.group(1) if match else "the named variable"
+            return (
+                f"Set {env_name} in the workspace .env (mode 0600) or export it in your shell; "
+                ".env.example lists variable names only, never values."
+            )
+        if "failed to parse" in detail:
+            return "Repair the malformed workspace configuration file, then rerun ./CyberSnipe doctor."
+        return (
+            "Review the reported workspace configuration, update config/*.yaml or the desktop Setup "
+            "page, then rerun ./CyberSnipe doctor."
+        )
+    return "Review the check detail, resolve the issue, and rerun ./CyberSnipe doctor."
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
@@ -695,6 +862,13 @@ def _run_doctor(args: argparse.Namespace) -> int:
         }
     )
 
+    for check in checks:
+        check["remediation"] = _doctor_remediation(
+            str(check["name"]),
+            str(check["status"]),
+            str(check.get("detail") or ""),
+        )
+
     has_fail = any(c["status"] == "fail" for c in checks)
     payload = {"ok": not has_fail, "workspace": str(ws), "checks": checks}
     if args.json:
@@ -702,6 +876,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
     else:
         for c in checks:
             print(f"[{c['status'].upper():4s}] {c['name']}: {c['detail']}")
+            if c["status"] in ("warn", "fail"):
+                print(f"    -> fix: {c['remediation']}")
     return 1 if has_fail else 0
 
 
@@ -1496,6 +1672,248 @@ def _run_inbox(args: argparse.Namespace) -> int:
     return 1
 
 
+def _telegram_extra_channels(ws: Path) -> list[Any]:
+    """Build an adapter channel for Telegram when its env vars are configured."""
+    env = os.environ
+    configured = any(
+        env.get(key)
+        for key in (
+            "CYBERSNIPE_TELEGRAM_BOT_TOKEN",
+            "CYBERSNIPE_TELEGRAM_OWNER_CHAT_ID",
+            "CYBERSNIPE_TELEGRAM_OWNER_CHAT_IDS",
+        )
+    )
+    if not configured:
+        return []
+    from bounty_hunter.autonomy.operator_channels import TelegramTransport
+    from bounty_hunter.autonomy.telegram import TelegramConfig, TelegramSteeringBridge
+
+    cfg = TelegramConfig.from_env()
+    bridge = TelegramSteeringBridge(ws, cfg)
+    return [
+        TelegramTransport(
+            lambda text, _meta: {"ok": bridge.notify_text(text)},
+            name="telegram",
+        )
+    ]
+
+
+def _build_operator_hub(ws: Path):
+    from bounty_hunter.autonomy.operator_channels import OperatorChannelHub
+
+    return OperatorChannelHub.from_env(
+        ws,
+        extra_channels=_telegram_extra_channels(ws),
+    )
+
+
+def _run_channels(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    sub = getattr(args, "channels_command", None)
+    try:
+        from bounty_hunter.autonomy.operator_channels import (
+            ChannelError,
+            InboundWebhookServer,
+        )
+
+        if sub == "status":
+            hub = _build_operator_hub(ws)
+            payload = hub.describe()
+            if args.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                channels = payload.get("channels") or []
+                if not channels:
+                    print("Operator channels: none configured (set CYBERSNIPE_OPERATOR_* env vars).")
+                else:
+                    print("Operator channels:")
+                    for item in channels:
+                        print(f"- {item.get('name')} ({item.get('kind')})")
+                inbox = payload.get("inbox") or {}
+                print(
+                    f"Inbox open={inbox.get('open', 0)} resolved={inbox.get('resolved', 0)} "
+                    f"pending_steering={inbox.get('pending_steering', 0)}"
+                )
+            return 0
+        if sub == "notify":
+            hub = _build_operator_hub(ws)
+            result = hub.notify(
+                args.text,
+                kind=args.kind,
+                dedupe_key=getattr(args, "dedupe_key", None),
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(
+                    f"Notified: sent={result.get('sent', 0)} failed={result.get('failed', 0)}"
+                    + (f" error={result.get('error')}" if result.get("error") else "")
+                )
+            return 0 if result.get("ok") else 1
+        if sub == "notify-parked":
+            hub = _build_operator_hub(ws)
+            result = hub.notify_parked_items(
+                limit=int(getattr(args, "limit", 5) or 5),
+                include_resolved=bool(getattr(args, "include_resolved", False)),
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(
+                    f"Notified parked items: notified={result.get('notified', 0)} "
+                    f"sent={result.get('sent', 0)} failed={result.get('failed', 0)}"
+                )
+            return 0 if result.get("ok", True) else 1
+        if sub == "serve":
+            env_name = getattr(args, "secret_env", None) or "CYBERSNIPE_OPERATOR_INBOUND_SECRET"
+            secret = os.environ.get(env_name, "")
+            if not secret.strip():
+                payload = {
+                    "ok": False,
+                    "error": "missing_secret",
+                    "message": f"set {env_name} before starting the inbound webhook server",
+                }
+                if args.json:
+                    print(json.dumps(payload, indent=2))
+                else:
+                    print(payload["message"], file=sys.stderr)
+                return 1
+            hub = _build_operator_hub(ws)
+            server = InboundWebhookServer(
+                ws,
+                host=getattr(args, "host", "127.0.0.1") or "127.0.0.1",
+                port=int(getattr(args, "port", 0) or 0),
+                path=getattr(args, "path", "/steer") or "/steer",
+                shared_secret=secret,
+                hub=hub,
+                actor=getattr(args, "actor", "webhook") or "webhook",
+            )
+            server.start()
+            info = {"ok": True, "url": server.url, "loopback_only": True}
+            if args.json:
+                print(json.dumps(info, indent=2), flush=True)
+            else:
+                print(f"Inbound operator webhook listening on {server.url} (loopback only).", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.stop()
+            return 0
+    except ChannelError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": "channel_error", "message": str(exc)}))
+        else:
+            print(f"Channels error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Channels error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _run_telegram(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    sub = getattr(args, "telegram_command", None)
+    try:
+        from bounty_hunter.autonomy.telegram import (
+            TelegramConfig,
+            TelegramSteeringBridge,
+        )
+
+        if sub == "status":
+            env = os.environ
+            configured = any(
+                env.get(key)
+                for key in (
+                    "CYBERSNIPE_TELEGRAM_BOT_TOKEN",
+                    "CYBERSNIPE_TELEGRAM_OWNER_CHAT_ID",
+                    "CYBERSNIPE_TELEGRAM_OWNER_CHAT_IDS",
+                )
+            )
+            payload: dict[str, Any] = {"configured": configured}
+            if configured:
+                cfg = TelegramConfig.from_env()
+                payload.update(
+                    {
+                        "api_base": cfg.api_base,
+                        "owner_count": len(cfg.owner_chat_ids),
+                        "timeout": cfg.timeout,
+                    }
+                )
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                if not configured:
+                    print("Telegram: not configured (set CYBERSNIPE_TELEGRAM_* env vars).")
+                else:
+                    print(
+                        f"Telegram: configured owners={payload.get('owner_count')} "
+                        f"api_base={payload.get('api_base')}"
+                    )
+            return 0
+        cfg = TelegramConfig.from_env()
+        bridge = TelegramSteeringBridge(ws, cfg)
+        if sub == "poll":
+            result = bridge.poll_once(
+                timeout=float(getattr(args, "timeout", 0) or 0),
+                discard_backlog=bool(getattr(args, "discard_backlog", False)),
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(
+                    f"Telegram poll: ok={result.get('ok')} processed={result.get('processed', 0)} "
+                    f"ignored={result.get('ignored', 0)} replies={result.get('replies', 0)} "
+                    f"offset={result.get('offset', 0)}"
+                )
+            return 0 if result.get("ok") else 1
+        if sub == "run":
+            iterations = getattr(args, "iterations", None)
+            if getattr(args, "once", False) and iterations is None:
+                iterations = 1
+            result = bridge.run(
+                iterations=iterations,
+                interval=float(getattr(args, "interval", 0) or 0),
+                timeout=float(getattr(args, "timeout", 0) or 0),
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(
+                    f"Telegram relay stopped ({result.get('stopped')}): polls={result.get('polls', 0)} "
+                    f"processed={result.get('processed', 0)} errors={result.get('errors', 0)}"
+                )
+            return 0 if result.get("ok") else 1
+        if sub == "notify":
+            ok = bridge.notify_text(args.text)
+            result = {"ok": bool(ok), "redacted": True}
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print("Telegram notification sent." if ok else "Telegram notification failed.")
+            return 0 if ok else 1
+        if sub == "notify-parked":
+            sent = bridge.notify_parked(limit=int(getattr(args, "limit", 5) or 5))
+            result = {"ok": True, "sent": sent, "redacted": True}
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"Telegram parked notifications sent: {sent}")
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Telegram error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _autonomy_payload(value: Any) -> Any:
     if value is None:
         return None
@@ -1786,18 +2204,302 @@ def _run_schedule(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_live(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    cmd = getattr(args, "command", "")
+    try:
+        from bounty_hunter.autonomy import live_ops
+
+        if cmd == "live-status":
+            payload = live_ops.live_status(ws)
+            if args.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                pre = payload.get("preflight") or {}
+                print(
+                    f"Live hunting: {'ENABLED' if payload.get('enabled') else 'disabled'} "
+                    f"(dispatch_gate={payload.get('dispatch_gate')})"
+                )
+                print(
+                    f"Preflight ready={pre.get('ready')} blockers={pre.get('blockers')} "
+                    f"warnings={pre.get('warnings')}"
+                )
+                if payload.get("last_action"):
+                    print(f"Last action: {payload.get('last_action')} at {payload.get('last_action_at')}")
+            return 0 if payload.get("ok", True) else 1
+        if cmd == "live-off":
+            payload = live_ops.disable_live_hunting(ws, now=getattr(args, "now", None))
+            if args.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print(
+                    "Live hunting disabled; safe defaults restored."
+                    if payload.get("ok")
+                    else f"Live disable failed: {payload.get('error')}"
+                )
+            return 0 if payload.get("ok") else 1
+        if cmd == "live-preflight":
+            report = live_ops.live_preflight(
+                ws,
+                now=getattr(args, "now", None),
+                scope_path=getattr(args, "scope_path", None),
+                grant_path=getattr(args, "grant_path", None),
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), indent=2, default=str))
+            else:
+                print(live_ops.format_preflight(report))
+            return 0 if report.ready else 1
+        if cmd == "live-guide":
+            guide = live_ops.readiness_guide(
+                ws,
+                now=getattr(args, "now", None),
+                scope_path=getattr(args, "scope_path", None),
+                grant_path=getattr(args, "grant_path", None),
+                active_testing=bool(getattr(args, "active_testing", False)),
+            )
+            if args.json:
+                print(json.dumps(guide, indent=2, default=str))
+            else:
+                print(
+                    live_ops.format_readiness_guide(
+                        ws,
+                        now=getattr(args, "now", None),
+                        scope_path=getattr(args, "scope_path", None),
+                        grant_path=getattr(args, "grant_path", None),
+                        active_testing=bool(getattr(args, "active_testing", False)),
+                    )
+                )
+            return 0 if guide.get("ready") else 1
+        if cmd == "go-live":
+            payload = live_ops.enable_live_hunting(
+                ws,
+                acknowledge_authorized_scope=bool(
+                    getattr(args, "acknowledge_authorized_scope", False)
+                ),
+                allow_active_testing=bool(getattr(args, "active_testing", False)),
+                unpause_cron=bool(getattr(args, "unpause_cron", False)),
+                now=getattr(args, "now", None),
+                scope_path=getattr(args, "scope_path", None),
+                grant_path=getattr(args, "grant_path", None),
+            )
+            if args.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                if payload.get("ok"):
+                    print(
+                        f"Live hunting enabled (dispatch={payload.get('dispatch_enabled')} "
+                        f"active_testing={payload.get('allow_active_testing_default')} "
+                        f"cron_paused={payload.get('cron_paused')})."
+                    )
+                    if payload.get("unpause_cron_requested"):
+                        print("Cron jobs were explicitly unpaused as requested.")
+                else:
+                    print(f"Live enable blocked: {payload.get('error')}", file=sys.stderr)
+                    pre = payload.get("preflight") or {}
+                    for blocker in pre.get("blockers") or []:
+                        print(f"- {blocker}", file=sys.stderr)
+            return 0 if payload.get("ok") else 1
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Live command error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _tui_history_provider(ws: Path, model: Any) -> dict[str, Any]:
+    """Adapter over autonomy.context history windows for the live TUI."""
+    from bounty_hunter.autonomy import context as ctx
+
+    def _resolve_task_id(task_id: Any = None) -> str:
+        candidate = str(task_id or getattr(model, "task", "") or "").strip()
+        if candidate:
+            try:
+                return ctx.validate_task_id(candidate)
+            except Exception:
+                pass
+        try:
+            windows_dir = ws / "state" / "autonomy" / "windows"
+            if windows_dir.is_dir() and not windows_dir.is_symlink():
+                candidates = []
+                for item in windows_dir.iterdir():
+                    if item.suffix != ".json" or item.is_symlink() or not item.is_file():
+                        continue
+                    try:
+                        valid = ctx.validate_task_id(item.stem)
+                    except Exception:
+                        continue
+                    candidates.append((item.stat().st_mtime_ns, valid))
+                if candidates:
+                    candidates.sort(reverse=True)
+                    return candidates[0][1]
+        except Exception:
+            pass
+        return "default"
+
+    def list_windows(workspace: Any, task_id: Any = None, **_kwargs: Any) -> Any:
+        return ctx.list_history_windows(workspace, _resolve_task_id(task_id))
+
+    def search(
+        workspace: Any,
+        query: str,
+        *,
+        task_id: Any = None,
+        window_id: Any = None,
+        limit: int = 20,
+        **_kwargs: Any,
+    ) -> Any:
+        return ctx.search_history(
+            workspace,
+            _resolve_task_id(task_id),
+            query,
+            window_id=int(window_id) if window_id is not None else None,
+            limit=int(limit or 20),
+        )
+
+    def read(
+        workspace: Any,
+        window_id: Any,
+        item: Any = None,
+        offset: int = 0,
+        *,
+        task_id: Any = None,
+        **_kwargs: Any,
+    ) -> Any:
+        return ctx.read_history_item(
+            workspace,
+            _resolve_task_id(task_id),
+            int(window_id),
+            int(item or 0),
+            offset=int(offset or 0),
+        )
+
+    return {"list": list_windows, "search": search, "read": read}
+
+
+def _run_live_console(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    try:
+        from bounty_hunter.autonomy.tui import (
+            LiveTuiModel,
+            WorkspaceEventSource,
+            run_live_tui,
+        )
+
+        model = LiveTuiModel(
+            ws,
+            livestream=bool(getattr(args, "livestream", False)),
+        )
+        model.history_provider = _tui_history_provider(ws, model)
+        source = WorkspaceEventSource(ws)
+        max_frames = getattr(args, "max_frames", None)
+        if getattr(args, "once", False) and max_frames is None:
+            max_frames = 1
+        result_model = run_live_tui(
+            model,
+            source,
+            max_frames=max_frames,
+            poll_interval=float(getattr(args, "poll_interval", 0.05) or 0.0),
+            width=int(getattr(args, "width", 100) or 100),
+        )
+        if args.json:
+            payload = {
+                "ok": True,
+                "status": result_model.status,
+                "iteration": result_model.iteration,
+                "turn": result_model.turn,
+                "findings_count": result_model.findings_count,
+                "redaction_active": result_model.redaction_active,
+            }
+            print(json.dumps(payload, indent=2))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Live TUI error: {exc}", file=sys.stderr)
+        return 1
+
+
 def _run_hunt(args: argparse.Namespace) -> int:
     ws = _default_workspace(getattr(args, "workspace", None))
     try:
         from bounty_hunter.autonomy.hunt_runtime import format_goal_outcome, run_hunt
 
+        if getattr(args, "livestream", False):
+            os.environ["BOUNTY_REDACTED_LIVESTREAM"] = "1"
         max_iterations = getattr(args, "max_iterations", None)
         if getattr(args, "once", False) and max_iterations is None:
             max_iterations = 1
         kwargs: dict[str, Any] = {}
         if getattr(args, "fixtures_dir", None):
             kwargs["fixtures_dir"] = args.fixtures_dir
-        outcome = run_hunt(ws, args.goal, max_iterations=max_iterations, **kwargs)
+
+        if bool(getattr(args, "tui", False)):
+            import threading
+
+            from bounty_hunter.autonomy.tui import (
+                LiveTuiModel,
+                WorkspaceEventSource,
+                run_live_tui,
+            )
+
+            outcome_holder: dict[str, Any] = {}
+            done = threading.Event()
+
+            def _worker() -> None:
+                try:
+                    outcome_holder["outcome"] = run_hunt(
+                        ws, args.goal, max_iterations=max_iterations, **kwargs
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    outcome_holder["error"] = exc
+                finally:
+                    done.set()
+
+            class _HuntSource:
+                def __init__(self, workspace: Path) -> None:
+                    self._inner = WorkspaceEventSource(workspace)
+                    self._done_polled = False
+                    self.closed = False
+
+                def poll(self) -> list[Any]:
+                    events = self._inner.poll()
+                    if done.is_set() and not self._done_polled:
+                        self._done_polled = True
+                        extra = self._inner.poll()
+                        if extra:
+                            events = list(events) + list(extra)
+                        self.closed = True
+                    return events
+
+                def close(self) -> None:
+                    self.closed = True
+                    self._inner.close()
+
+            model = LiveTuiModel(
+                ws,
+                livestream=bool(getattr(args, "livestream", False)),
+            )
+            model.history_provider = _tui_history_provider(ws, model)
+            source = _HuntSource(ws)
+            thread = threading.Thread(target=_worker, daemon=True)
+            thread.start()
+            try:
+                run_live_tui(
+                    model,
+                    source,
+                    poll_interval=float(getattr(args, "poll_interval", 0.05) or 0.05),
+                )
+            finally:
+                thread.join()
+            if "error" in outcome_holder:
+                raise outcome_holder["error"]
+            outcome = outcome_holder.get("outcome")
+        else:
+            outcome = run_hunt(ws, args.goal, max_iterations=max_iterations, **kwargs)
         status = str(getattr(outcome, "status", "") or "")
         if args.json:
             print(json.dumps(_autonomy_payload(outcome), indent=2, default=str))
@@ -1810,6 +2512,7 @@ def _run_hunt(args: argparse.Namespace) -> int:
         else:
             print(f"Hunt error: {exc}", file=sys.stderr)
         return 1
+
 
 
 def _run_redact(args: argparse.Namespace) -> int:
@@ -1829,6 +2532,36 @@ def _run_redact(args: argparse.Namespace) -> int:
         else:
             raise ValueError("provide --text or --file")
         extra_terms = list(getattr(args, "extra_term", None) or [])
+        if bool(getattr(args, "present", False)):
+            from bounty_hunter.core.livestream import LivestreamChannel
+
+            channel = LivestreamChannel(
+                extra_terms=extra_terms,
+                active=True,
+                strict=True,
+            )
+            rendered = channel.present(
+                text,
+                width=getattr(args, "width", None),
+                height=getattr(args, "height", None),
+                header=True,
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "redacted": rendered,
+                            "livestream": True,
+                            "active": True,
+                            "sticky_locked": True,
+                            "report": channel.report().to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(rendered)
+            return 0
         redactor = Redactor(extra_terms=extra_terms, strict=bool(getattr(args, "strict", False)))
         redacted, report = redactor.redact_text_with_report(text)
         if args.json:
@@ -1849,6 +2582,17 @@ def _run_benchmark(args: argparse.Namespace) -> int:
     try:
         from bounty_hunter.autonomy import benchmark as bench_module
 
+        if bool(getattr(args, "scenarios", False)):
+            report = bench_module.run_scenario_suite(
+                ws,
+                fixture_port=int(getattr(args, "fixture_port", 0) or 0),
+                policy=str(getattr(args, "policy", "reference") or "reference"),
+            )
+            if args.json:
+                print(json.dumps(_autonomy_payload(report), indent=2, default=str))
+            else:
+                print(bench_module.format_scenario_report(report))
+            return 0 if report.get("ok", True) else 1
         report = bench_module.run_benchmark(
             ws,
             fixture_port=int(getattr(args, "fixture_port", 0) or 0),
@@ -1882,6 +2626,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--workspace", help="Workspace root override")
     p_setup.add_argument("--dry-run", action="store_true")
     p_setup.add_argument("--json", action="store_true")
+    p_setup.add_argument(
+        "--preset",
+        metavar="ID",
+        help=(
+            "Opt-in provider/role preset for a fresh workspace (never overwrites config/routing.yaml): "
+            + ", ".join(preset_ids())
+        ),
+    )
+    p_setup.add_argument(
+        "--model",
+        help="Provider model ID for --preset; omit only with --discover-local for a loopback endpoint",
+    )
+    p_setup.add_argument(
+        "--base-url",
+        help="Override preset base URL (required for --preset custom); --discover-local requires loopback",
+    )
+    p_setup.add_argument(
+        "--discover-local",
+        action="store_true",
+        help=(
+            "Discover a model from an explicitly requested loopback OpenAI-compatible endpoint "
+            "(default http://127.0.0.1:8080/v1); writes nothing on failure"
+        ),
+    )
 
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")
     p_doc.add_argument("--workspace", help="Workspace root override")
@@ -2023,6 +2791,127 @@ def build_parser() -> argparse.ArgumentParser:
     p_isummary.add_argument("--workspace", help="Workspace root override")
     p_isummary.add_argument("--json", action="store_true")
 
+    p_channels = sub.add_parser(
+        "channels",
+        help="Multi-channel operator notifications and authenticated loopback webhook steering (never approvals)",
+    )
+    p_channels.add_argument("--workspace", help="Workspace root override")
+    p_channels.add_argument("--json", action="store_true")
+    p_channels_sub = p_channels.add_subparsers(dest="channels_command")
+
+    def _channel_sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        subp = p_channels_sub.add_parser(name, help=help_text)
+        subp.add_argument("--workspace", help="Workspace root override", default=argparse.SUPPRESS)
+        subp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return subp
+
+    _channel_sub("status", "Show configured channels and inbox summary")
+    p_cnotify = _channel_sub("notify", "Send a redacted notification to all configured channels")
+    p_cnotify.add_argument("text")
+    p_cnotify.add_argument("--kind", default="info")
+    p_cnotify.add_argument("--dedupe-key")
+    p_cparked = _channel_sub("notify-parked", "Notify owners about new or changed parked items")
+    p_cparked.add_argument("--limit", type=int, default=5)
+    p_cparked.add_argument("--include-resolved", action="store_true")
+    p_cserve = _channel_sub(
+        "serve",
+        "Run the loopback-only authenticated inbound steering webhook receiver",
+    )
+    p_cserve.add_argument("--host", default="127.0.0.1")
+    p_cserve.add_argument("--port", type=int, default=8787)
+    p_cserve.add_argument("--path", default="/steer")
+    p_cserve.add_argument("--actor", default="webhook")
+    p_cserve.add_argument(
+        "--secret-env",
+        default="CYBERSNIPE_OPERATOR_INBOUND_SECRET",
+        help="Environment variable holding the inbound webhook shared secret",
+    )
+
+    p_telegram = sub.add_parser(
+        "telegram",
+        help="Telegram operator steering relay (strict redaction; never approvals/submission)",
+    )
+    p_telegram.add_argument("--workspace", help="Workspace root override")
+    p_telegram.add_argument("--json", action="store_true")
+    p_telegram_sub = p_telegram.add_subparsers(dest="telegram_command")
+
+    def _telegram_sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        subp = p_telegram_sub.add_parser(name, help=help_text)
+        subp.add_argument("--workspace", help="Workspace root override", default=argparse.SUPPRESS)
+        subp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return subp
+
+    _telegram_sub("status", "Show whether Telegram operator env vars are configured")
+    p_tpoll = _telegram_sub("poll", "Poll Telegram once and queue owner steering")
+    p_tpoll.add_argument("--timeout", type=float, default=0.0)
+    p_tpoll.add_argument("--discard-backlog", action="store_true")
+    p_trun = _telegram_sub("run", "Run the Telegram steering relay loop")
+    p_trun.add_argument("--iterations", type=int)
+    p_trun.add_argument("--once", action="store_true")
+    p_trun.add_argument("--interval", type=float, default=5.0)
+    p_trun.add_argument("--timeout", type=float, default=0.0)
+    p_tnotify = _telegram_sub("notify", "Send a strict-redacted Telegram notification")
+    p_tnotify.add_argument("text")
+    p_tparked = _telegram_sub("notify-parked", "Notify owners about open parked items")
+    p_tparked.add_argument("--limit", type=int, default=5)
+
+    p_golive = sub.add_parser(
+        "go-live",
+        help="Explicitly enable live hunting after read-only preflight and scope acknowledgement",
+    )
+    p_golive.add_argument("--workspace", help="Workspace root override")
+    p_golive.add_argument(
+        "--acknowledge-authorized-scope",
+        action="store_true",
+        help="Confirm written authorization exists for every live target",
+    )
+    p_golive.add_argument("--active-testing", action="store_true")
+    p_golive.add_argument("--unpause-cron", action="store_true")
+    p_golive.add_argument("--scope-path")
+    p_golive.add_argument("--grant-path")
+    p_golive.add_argument("--now")
+    p_golive.add_argument("--json", action="store_true")
+
+    p_livestatus = sub.add_parser(
+        "live-status",
+        help="Read-only live-hunting status and preflight summary",
+    )
+    p_livestatus.add_argument("--workspace", help="Workspace root override")
+    p_livestatus.add_argument("--json", action="store_true")
+
+    p_liveoff = sub.add_parser(
+        "live-off",
+        help="Revoke live hunting: restore safe defaults and remove the dispatch marker",
+    )
+    p_liveoff.add_argument("--workspace", help="Workspace root override")
+    p_liveoff.add_argument("--now")
+    p_liveoff.add_argument("--json", action="store_true")
+
+    p_livepre = sub.add_parser(
+        "live-preflight",
+        help="Run the read-only, zero-network live-hunting preflight",
+    )
+    p_livepre.add_argument("--workspace", help="Workspace root override")
+    p_livepre.add_argument("--scope-path")
+    p_livepre.add_argument("--grant-path")
+    p_livepre.add_argument("--now")
+    p_livepre.add_argument("--json", action="store_true")
+
+    p_liveguide = sub.add_parser(
+        "live-guide",
+        help="Show read-only, zero-network live-hunting readiness steps and required approval",
+    )
+    p_liveguide.add_argument("--workspace", help="Workspace root override")
+    p_liveguide.add_argument("--scope-path")
+    p_liveguide.add_argument("--grant-path")
+    p_liveguide.add_argument(
+        "--active-testing",
+        action="store_true",
+        help="Check readiness as if active testing were requested (requires owner-approved grant)",
+    )
+    p_liveguide.add_argument("--now")
+    p_liveguide.add_argument("--json", action="store_true")
+
     p_skills = sub.add_parser("skills", help="List or show methodology skill runbooks (untrusted reference data)")
     p_skills_sub = p_skills.add_subparsers(dest="skills_command")
     p_slist = p_skills_sub.add_parser("list", help="List available skill runbooks")
@@ -2098,18 +2987,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_hunt.add_argument("--once", action="store_true", help="Run at most one goal iteration")
     p_hunt.add_argument("--fixtures-dir")
     p_hunt.add_argument("--workspace", help="Workspace root override")
+    p_hunt.add_argument("--tui", action="store_true", help="Attach the live operator TUI while the hunt runs")
+    p_hunt.add_argument("--livestream", action="store_true", help="Enable sticky fail-closed livestream redaction")
     p_hunt.add_argument("--json", action="store_true")
+
+    p_live = sub.add_parser(
+        "live",
+        help="Live operator TUI console for goal hunts (events, history, steering, pause)",
+    )
+    p_live.add_argument("--workspace", help="Workspace root override")
+    p_live.add_argument("--livestream", action="store_true", help="Enable sticky fail-closed livestream redaction")
+    p_live.add_argument("--max-frames", type=int, default=None, help="Stop after N TUI frames")
+    p_live.add_argument("--once", action="store_true", help="Render one frame and exit")
+    p_live.add_argument("--poll-interval", type=float, default=0.05)
+    p_live.add_argument("--width", type=int, default=100)
+    p_live.add_argument("--json", action="store_true")
 
     p_redact = sub.add_parser("redact", help="Redact secrets, hosts, paths, and custom terms from text")
     p_redact.add_argument("--text")
     p_redact.add_argument("--file")
     p_redact.add_argument("--strict", action="store_true", help="Livestream fail-closed redaction mode")
+    p_redact.add_argument("--present", action="store_true", help="Sticky livestream presentation mode")
+    p_redact.add_argument("--width", type=int, default=None)
+    p_redact.add_argument("--height", type=int, default=None)
     p_redact.add_argument("--extra-term", action="append", default=[])
     p_redact.add_argument("--json", action="store_true")
 
     p_bench = sub.add_parser("benchmark", help="Offline workspace metrics and loopback benchmark")
     p_bench.add_argument("--workspace", help="Workspace root override")
     p_bench.add_argument("--fixture-port", type=int, default=0)
+    p_bench.add_argument(
+        "--scenarios",
+        action="store_true",
+        help="Run the offline multi-scenario efficacy suite (loopback only; never live-target validated)",
+    )
+    p_bench.add_argument(
+        "--policy",
+        choices=("reference", "greedy"),
+        default="reference",
+        help="Scenario policy to evaluate (greedy demonstrates weaker classification metrics)",
+    )
     p_bench.add_argument("--json", action="store_true")
 
     return parser
@@ -2170,6 +3087,14 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "inbox_command", None) is None:
             parser.parse_args(["inbox", "--help"])
         return _run_inbox(args)
+    if cmd == "channels":
+        if getattr(args, "channels_command", None) is None:
+            parser.parse_args(["channels", "--help"])
+        return _run_channels(args)
+    if cmd == "telegram":
+        if getattr(args, "telegram_command", None) is None:
+            parser.parse_args(["telegram", "--help"])
+        return _run_telegram(args)
     if cmd == "skills":
         if getattr(args, "skills_command", None) is None:
             parser.parse_args(["skills", "--help"])
@@ -2182,6 +3107,10 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "schedule_command", None) is None:
             parser.parse_args(["schedule", "--help"])
         return _run_schedule(args)
+    if cmd in ("go-live", "live-status", "live-off", "live-preflight", "live-guide"):
+        return _run_live(args)
+    if cmd == "live":
+        return _run_live_console(args)
     if cmd == "hunt":
         return _run_hunt(args)
     if cmd == "redact":

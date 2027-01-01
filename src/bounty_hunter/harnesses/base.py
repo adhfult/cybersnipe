@@ -184,6 +184,7 @@ class HarnessTelemetryBridge:
             elapsed_seconds=self.elapsed_seconds(),
             allocated_seconds=float(self.budget.allocated_seconds),
             advance_idle=advance_idle,
+            turn=turn if turn else None,
         )
         self.watchdog_events.append(ev)
         await self.emit(
@@ -208,6 +209,7 @@ class HarnessTelemetryBridge:
         *,
         has_progress: bool = False,
         turn: int = 0,
+        reasoning: Optional[str] = None,
     ) -> WatchdogEvent:
         ev = self.watchdog.record_turn(
             self.task_id,
@@ -215,6 +217,7 @@ class HarnessTelemetryBridge:
             has_progress=has_progress,
             elapsed_seconds=self.elapsed_seconds(),
             allocated_seconds=float(self.budget.allocated_seconds),
+            reasoning=reasoning,
         )
         self.watchdog_events.append(ev)
         if ev.action != WatchdogAction.ALLOW:
@@ -225,6 +228,33 @@ class HarnessTelemetryBridge:
                     branch_id=self.branch_id,
                     turn=turn,
                     has_progress=has_progress,
+                    watchdog_event=ev,
+                    budget_tier=self.budget.tier,
+                    message=ev.reason,
+                )
+            )
+        return ev
+
+    async def observe_reasoning(
+        self,
+        reasoning: str,
+        *,
+        turn: int = 0,
+    ) -> WatchdogEvent:
+        ev = self.watchdog.record_reasoning(
+            self.task_id,
+            self.branch_id,
+            reasoning,
+            turn=turn if turn else None,
+        )
+        self.watchdog_events.append(ev)
+        if ev.action != WatchdogAction.ALLOW:
+            await self.emit(
+                HarnessEvent(
+                    kind="watchdog",
+                    task_id=self.task_id,
+                    branch_id=self.branch_id,
+                    turn=turn,
                     watchdog_event=ev,
                     budget_tier=self.budget.tier,
                     message=ev.reason,

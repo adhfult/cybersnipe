@@ -258,6 +258,58 @@ def safe_json_loads(raw: Any) -> dict[str, Any]:
         return {}
 
 
+_REASONING_TEXT_KEYS = (
+    "text",
+    "reasoning_content",
+    "reasoning",
+    "content",
+    "thinking",
+    "thought",
+    "summary",
+)
+
+
+def reasoning_to_text(value: Any, *, depth: int = 0) -> str:
+    """Extract plausible reasoning text from provider-specific string/mapping/list fields.
+
+    Local OpenAI-compatible servers disagree on whether reasoning is emitted as
+    ``message.reasoning_content`` (string), ``message.reasoning`` (string), or
+    richer mapping/list shapes.  Only text-like values are accepted; everything
+    else is ignored rather than stringified into noisy JSON blobs.
+    """
+    if depth > 6:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        for key in _REASONING_TEXT_KEYS:
+            if key in value:
+                text = reasoning_to_text(value[key], depth=depth + 1)
+                if text:
+                    return text
+        return ""
+    if isinstance(value, (list, tuple)):
+        parts: list[str] = []
+        for item in value:
+            text = reasoning_to_text(item, depth=depth + 1)
+            if text:
+                parts.append(text)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def message_reasoning_metadata(msg: ChatMessage) -> str:
+    """Return replayable reasoning text stored on an assistant message, if any."""
+    if msg.role != "assistant" or not isinstance(msg.metadata, Mapping):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        if key in msg.metadata:
+            text = reasoning_to_text(msg.metadata.get(key))
+            if text:
+                return text
+    return ""
+
+
 def messages_to_openai_dicts(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
     """Convert normalized ``ChatMessage`` objects into OpenAI-compatible wire dicts."""
     converted: list[dict[str, Any]] = []
@@ -279,6 +331,9 @@ def messages_to_openai_dicts(messages: Sequence[ChatMessage]) -> list[dict[str, 
                 }
                 for tc in msg.tool_calls
             ]
+        reasoning = message_reasoning_metadata(msg)
+        if reasoning:
+            entry["reasoning_content"] = reasoning
         converted.append(entry)
     return converted
 
