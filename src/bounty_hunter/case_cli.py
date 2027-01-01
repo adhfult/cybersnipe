@@ -18,6 +18,10 @@ def parser(prog):
     )
     commands = root.add_subparsers(dest="command", required=True)
     sample = commands.add_parser("sample", help="try a comparison with built-in example data")
+    browse = commands.add_parser("browse", help="explore a case or project in a read-only terminal")
+    source = browse.add_mutually_exclusive_group(required=True)
+    source.add_argument("file", type=Path, nargs="?", help="one case or project JSON file")
+    source.add_argument("--demo", action="store_true", help="browse three built-in examples in memory")
     compare = commands.add_parser("compare", help="compare name = value files or flat JSON objects")
     compare.add_argument("expected", type=Path, help="baseline text file")
     compare.add_argument("observed", type=Path, help="actual values, one per line")
@@ -88,6 +92,91 @@ def _save(args, content):
     return 0
 
 
+_PAGE_SIZE = 10
+_BROWSE_HELP = (
+    "Number shows differences and values. h NUMBER shows recorded states.\n"
+    "/text searches titles, scopes and tags. / clears the search.\n"
+    "n next page, p previous page, l list, ? help, q quit. Press Enter after each."
+)
+
+
+def _case_page(selection, offset):
+    if not selection:
+        print("No cases matched. Type / to clear the search.")
+        return
+    end = min(offset + _PAGE_SIZE, len(selection))
+    print(f"Cases {offset + 1}-{end} of {len(selection)}")
+    for number, entry in selection[offset:end]:
+        fields = entry["fields"]
+        state, _ = assess(fields)
+        print(f"{number:>3}  {state:<18}  {fields['title']}")
+
+
+def _case_detail(entry, history):
+    fields = entry["fields"]
+    print(f"{fields['title']}  /  {fields['scope']}")
+    if entry["tags"]:
+        print("Tags  " + ", ".join(entry["tags"]))
+    if history:
+        runs = timeline(entry)
+        if not runs:
+            print("No recorded comparisons.")
+        for index, run in enumerate(runs):
+            summary = f"Fields changed {len(run['changes'])}" if index else "First comparison"
+            print(f"{run['time']}  {run['state']}  {summary}")
+    else:
+        state, rows = assess(fields)
+        _print(dict(title="Current comparison", state=state, fields=rows))
+
+
+def _browse(args):
+    if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout)):
+        raise ValueError("Browse needs an interactive terminal. Use check or history for redirected output.")
+    entries = ([dict(fields=fields, tags=[], history=[]) for fields in SAMPLES]
+               if args.demo else load_entries(args.file))
+    # Keep case numbers stable across searches, including projects with duplicate titles.
+    cases = [(str(i), entry) for i, entry in enumerate(entries, 1)]
+    selection, offset = cases, 0
+    print("Local cases (read-only)")
+    print(_BROWSE_HELP)
+    _case_page(selection, offset)
+    while True:
+        try:
+            command = input("Cases (? help) > ").strip().casefold()
+        except EOFError:
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        if command == "q":
+            return 0
+        if command == "?":
+            print(_BROWSE_HELP)
+            continue
+        if command.startswith("/"):
+            selection = [(key, item) for key, item in cases if matches(item, command[1:])]
+            offset = 0
+        elif command == "n":
+            if offset + _PAGE_SIZE >= len(selection):
+                print("No next page.")
+                continue
+            offset += _PAGE_SIZE
+        elif command == "p":
+            if not offset:
+                print("No previous page.")
+                continue
+            offset -= _PAGE_SIZE
+        elif command != "l":
+            history = command.startswith("h ")
+            number = command[2:].strip() if history else command
+            entry = dict(selection).get(number)
+            if entry is None:
+                print("Choose a listed case number or type ? for help.")
+            else:
+                _case_detail(entry, history)
+            continue
+        _case_page(selection, offset)
+
+
 def _batch(args):
     selected, results = [], []
     for path in args.files:
@@ -149,6 +238,8 @@ def _display(args, results):
 def main(argv=None, *, prog="cybersnipe-cases"):
     args = parser(prog).parse_args(argv)
     try:
+        if args.command == "browse":
+            return _browse(args)
         if args.command == "feedback":
             return _save(args, feedback_text(args.area, args.steps, args.expected, args.actual))
         if args.command == "template":

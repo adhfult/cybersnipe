@@ -20,7 +20,8 @@ class Cases:
         self.filter = tk.StringVar(app.root, "All states")
         self.active = None
         self.unsaved = set()
-        self.notice = "Use New case to enter values by hand or Open to review a saved case."
+        self._resetting = False
+        self.notice = "Start with Try examples, enter your own values in New case or open a saved project."
 
     @cached_property
     def book(self):
@@ -32,14 +33,20 @@ class Cases:
             self.book.db.close()
 
     def reset_filter(self):
-        self.query.set("")
-        self.filter.set("All states")
+        # The caller redraws the queue. The old search must not select a
+        # different case during an import or edit.
+        self._resetting = True
+        try:
+            self.query.set("")
+            self.filter.set("All states")
+        finally:
+            self._resetting = False
 
     def examples(self):
         for sample in SAMPLES:
             self.book.save(sample)
         self.active = self.book.ids[0]
-        self.notice = "Choose Compare pending to review all three examples."
+        self.notice = "Choose Compare pending, then check what changed in Retention review."
         self.ui.draw()
 
     def run(self):
@@ -59,7 +66,7 @@ class Cases:
         counts = Counter(self.book.run(key) for key in self.pending)
         self.project_dirty = True
         self.reset_filter()
-        self.notice = "  ·  ".join(f"{state} ({count})" for state, count in counts.items())
+        self.notice = "  ·  ".join(f"{self.status_label(state)} ({count})" for state, count in counts.items())
         self.ui.draw()
 
     def review(self, accept):
@@ -83,7 +90,7 @@ class Cases:
         messagebox.showerror(title, detail, parent=self.ui.root)
 
     def load(self):
-        paths = filedialog.askopenfilenames(title="Add cases or projects to this session",
+        paths = filedialog.askopenfilenames(title="Open cases or projects",
                                             filetypes=[("CyberSnipe files", "*.json")])
         if not paths:
             return
@@ -91,14 +98,26 @@ class Cases:
         try:
             for path in paths:
                 entries.extend(load_entries(Path(path)))
-                if len(self.book.ids) + len(entries) > MAX_CASES:
+                if len(entries) > MAX_CASES:
                     raise ValueError(f"Open up to {MAX_CASES} cases in a session.")
+            previous = len(self.book.ids)
+            # Reopen an unchanged saved list without duplicating it. Never
+            # replace unsaved work or carry session-only decisions across.
+            reopen = (len(paths) == 1 and not self.unsaved and not self.project_dirty
+                      and len(entries) == previous and all(
+                          entry == self.book.entry(key) for entry, key in zip(entries, self.book.ids)))
+            if not reopen and previous + len(entries) > MAX_CASES:
+                raise ValueError(f"Open up to {MAX_CASES} cases in a session.")
+            self.active = self.book.import_entries(entries)
         except (OSError, ValueError) as error:
             self._file_problem("No cases opened", error)
             return
-        self.active = self.book.import_entries(entries)
+        if reopen:
+            del self.book.ids[:previous]
         self.reset_filter()
-        self.notice = f"Added {len(entries)} cases. Compare the inputs to review them again."
+        verb = "Reopened" if reopen else "Added" if previous else "Opened"
+        hint = "Choose History for saved comparisons." if entries[0]["history"] else "Compare the inputs to review them."
+        self.notice = f"{verb} {len(entries)} {'case' if len(entries) == 1 else 'cases'}. {hint}"
         self.ui.draw()
 
     def save_collection(self, template=False):
@@ -240,7 +259,7 @@ class Cases:
                           highlightbackground=ui.edge, highlightcolor=ui.blue)
         search.pack(fill="x", ipady=6)
         states = ttk.Combobox(left, textvariable=self.filter, state="readonly", values=(
-            "All states", "Ready", "In review", "Needs evidence", "Matched", "Needs impact",
+            "All states", "Ready", self.status_label("In review"), "Needs evidence", "Matched", "Needs impact",
             "Changes requested", "Draft ready", "Extra observations"))
         states.pack(fill="x", pady=(8, 14))
         summary = ui.label(left, "", 12, ui.muted)
@@ -259,7 +278,7 @@ class Cases:
         view = tk.Frame(body, bg=ui.page)
         view.pack(fill="both", expand=True)
         records = [self.book.db.get_case(key) for key in self.book.ids]
-        visible = []
+        visible = self.visible = []
         displayed = object()
 
         def display():
@@ -277,12 +296,14 @@ class Cases:
                 ui.label(view, "No matches. Clear the search or change the filter.", 14, ui.muted).pack(pady=30)
 
         def refresh(_=None):
+            if self._resetting:
+                return
             visible.clear()
             self.pending = []
             state, query = self.filter.get(), self.query.get()
             titles = []
             for case in records:
-                if state not in ("All states", case.status) or not matches(case.metadata, query):
+                if state not in ("All states", self.status_label(case.status)) or not matches(case.metadata, query):
                     continue
                 key = case.case_id
                 visible.append(key)
@@ -313,10 +334,16 @@ class Cases:
                 self.active = visible[selected[0]]
                 display()
 
-        search.bind("<KeyRelease>", refresh)
+        # Include mouse paste and clear actions without rebuilding on every arrow key.
+        token = self.query.trace_add("write", lambda *_: refresh())
+        search.bind("<Destroy>", lambda _: self.query.trace_remove("write", token))
         states.bind("<<ComboboxSelected>>", refresh)
         queue.bind("<<ListboxSelect>>", choose)
         refresh()
+
+    @staticmethod
+    def status_label(state):
+        return "Ready for review" if state == "In review" else state
 
     def status_color(self, state):
         if state in ("Matched", "Draft ready"):
@@ -333,7 +360,7 @@ class Cases:
         card.pack(fill="both", expand=True)
         title = tk.Frame(card, bg=ui.card)
         title.pack(fill="x")
-        status = "Ready for review" if case.status == "In review" else case.status
+        status = self.status_label(case.status)
         badge = ui.surface.card(title, ui.soft, radius=10, padx=12, pady=5)
         badge.pack(side="right")
         ui.label(badge, status, 12, self.status_color(case.status), "bold").pack()
@@ -369,10 +396,17 @@ class Cases:
         if case.status == "Draft ready":
             text.insert("end", self.book.report(self.active))
         else:
-            blocks = [("Expected", fields["expected"]), ("Observed", fields["observed"])] if case.status == "Ready" else [
-                ("Comparison result", "\n".join(self.book.evidence(self.active)))]
+            if case.status == "Ready":
+                blocks = [("Expected", fields["expected"]), ("Observed", fields["observed"])]
+            else:
+                rows = self.book.describe(fields)
+                differences = [line for status, line in rows if status != "Matched"]
+                matched = [line for status, line in rows if status == "Matched"]
+                blocks = [("What needs attention", "\n".join(differences))] if differences else []
+                if matched:
+                    blocks.append(("What matched", "\n".join(matched)))
             if fields["impact"]:
-                blocks.append(("Why it matters", fields["impact"]))
+                blocks.insert(2 if case.status == "Ready" else 1, ("Why it matters", fields["impact"]))
             if case.metadata["notes"]:
                 blocks.append(("Review notes", case.metadata["notes"]))
             for heading, content in blocks:

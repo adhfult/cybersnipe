@@ -686,6 +686,7 @@ class Desktop:
         text.insert("end", content)
         text.configure(state="disabled")
         window.bind("<Escape>", lambda _: window.destroy())
+        text.focus_set()
 
     def notices(self):
         content = "".join(

@@ -71,6 +71,18 @@ def _actions(ui):
     elif ui.mode == "demo":
         yield "Home", "", "navigate", lambda: ui.navigate("home")
         yield "Open Cases", "", "navigate", lambda: ui.navigate("cases")
+    if (ui._drawn_page if ui.mode == "live" else ui.view) == "cases":
+        cases = ui.cases
+        yield "Open case or project", "", "files import", cases.load
+        if cases.active is None:
+            yield "Try examples", "", "cases demo", cases.examples
+        else:
+            multiple = len(cases.book.ids) > 1
+            if multiple and cases.pending:
+                yield "Compare pending", "", "cases visible", cases.run_pending
+            if not multiple or cases.visible:
+                yield "Show case history", "", "comparisons", cases.history
+            yield ("Save all cases" if multiple else "Save with history"), "", "project", cases.save_collection
     yield "Switch to " + ("dark" if ui.light else "light") + " mode", "", "theme", ui.switch
     yield "Preview diagnostics", "", "performance report", lambda: ui.about(diagnostics=True)
     yield "About & Feedback", "", "version bug", ui.about

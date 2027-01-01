@@ -189,12 +189,18 @@ or authorize external work.
 1. Choose **Guide → Try guided case**. This fictional account has email
    alerts turned off. Choose **Next**, then **Compare** to see the result.
    **New case** starts with blank fields. **Back** keeps your edits.
-2. **Open** adds saved cases or projects to the current queue. **Choose files**
+2. **Open** adds saved cases or projects to the current queue. Reopening one
+   file that exactly matches the entire saved list reloads it without duplicates.
+   Any unsaved work keeps the original list in place and adds the imported cases.
+   **Choose files**
    compares a baseline and an observation file. In an existing queue the
    same action is **Compare files**.
 3. When you have multiple cases, search titles, scope and tags or filter by status. **Compare pending**
    handles visible ready cases only. **History** compares consecutive
-   snapshots, including missing and extra fields.
+   snapshots, including missing and extra fields. On the Cases page, use
+   **Commands** to search for **Try examples**, **Compare pending**,
+   **Show case history**, **Save all cases** or **Open case or project**.
+   The list reflects the current selection and filter.
 4. Save as a new file before closing. All exports are plaintext. Use only
    sanitized data. Reopening or editing a case always requires fresh review.
 
@@ -211,6 +217,9 @@ and limited to 12 per case, up to 32 characters each. **Try examples** loads
 three optional cases. [Walk through them](#try-the-case-workflow).
 
 ### Compare from the terminal
+
+For paging, keyboard search and read-only history, see
+[Browse offline in a terminal](TERMINAL.md).
 
 Use the path to the beta launcher in place of `CyberSnipe`. In a Python
 installation of this project, replace `CyberSnipe cases` with `cybersnipe-cases`.

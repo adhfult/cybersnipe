@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Reopen an unchanged saved case list without duplicating it. Show differences
+  before matching fields and make case actions searchable in Commands.
+- Add read-only terminal browsers for local projects and workspace health.
+- Check first-session usability on three hosted operating systems and document
+  the Linux screen-reader limitation. Add a voluntary, local study summary.
+
 - Add searchable desktop commands, a keyboard shortcut reference, high contrast,
   adjustable text and control sizes, and reduced motion.
 - Cover the workspace with fictional data for screen sharing. Confirm before

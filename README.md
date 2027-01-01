@@ -60,14 +60,20 @@ separately. Read the [recovery guide](docs/ASSURANCE.md#restore-quarantine) firs
 
 If you have a test build, choose a new private workspace. Open **Cases**,
 select **Try examples**, then **Compare pending**. In **Retention review**,
-check why 45 days differs from the expected 30. Save the project to a new
-file, reopen it and check **History**. No API key, model or external account
+check why 45 days differs from the expected 30. Choose **Save all cases**,
+pick a new filename, then **Open** that file and check **History**.
+No API key, model or external account
 is needed for this exercise.
 
 Use **Commands** (**Menu** in the compact sidebar) or **Ctrl+K** on Windows
 and Linux, **Cmd+K** on macOS. Search for **Appearance**, **Privacy** or
 **Diagnostics**. The [desktop guide](docs/STANDALONE.md#desktop-controls)
 covers keyboard shortcuts and display settings.
+
+**Screen readers** · The Linux desktop currently exposes no controls to Orca
+in our test environment. NVDA and VoiceOver checks are pending. See the
+[accessibility results](docs/DESKTOP_ACCESSIBILITY.md) and the
+[keyboard-driven terminal views](docs/TERMINAL.md).
 
 ### Try an offline case
 
@@ -83,6 +89,10 @@ PYTHONPATH=src python3 -m bounty_hunter.case_cli check example.json --json
 Look for `"summary": {"In review": 1}`. The check reads the saved case without
 submitting anything. Keep files containing your own observations outside the
 repository.
+
+For a read-only interactive tour, run
+`PYTHONPATH=src python3 -m bounty_hunter.case_cli browse --demo`.
+Type `1` for the retention example, `/backup` to filter or `q` to quit.
 
 ## Desktop tour
 
@@ -146,7 +156,8 @@ plain-text JSON file. Neither action submits an issue.
 | Check or recover a workspace | [Health and diagnostics](docs/MAINTENANCE.md#health-and-diagnostics) · [Backups and migration](docs/MAINTENANCE.md#backups-and-migration) |
 | Assess the security model | [Threat model](docs/THREAT_MODEL.md) · [Owner review](docs/ASSURANCE.md#owner-review) · [Independent review](docs/REVIEW.md) |
 | Verify a build or develop offline | [Release checks](docs/RELEASE.md) · [Offline development](docs/OFFLINE.md) · [Changelog](CHANGELOG.md) |
-| Evaluate desktop responsiveness | [Measurements and limits](docs/DESKTOP_PERFORMANCE.md) · [Toolkit comparison](docs/DESKTOP_PERFORMANCE.md#toolkit-comparison) |
+| Evaluate the desktop beta | [Measurements and limits](docs/DESKTOP_PERFORMANCE.md) · [Accessibility](docs/DESKTOP_ACCESSIBILITY.md) · [First-session study](docs/BETA_STUDY.md) |
+| Browse local cases or workspace health | [Interactive terminal](docs/TERMINAL.md) |
 | Contribute | [Contributing](CONTRIBUTING.md) |
 
 ## License
