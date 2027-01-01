@@ -53,13 +53,13 @@ def motion_enabled():
     return True
 
 
-def typography(root):
+def typography(root, size=14):
     available = {name.casefold(): name for name in font.families(root)}
     options = ("Segoe UI Variable Text", "Segoe UI", "Geist", "Inter", "SF Pro Text", "Helvetica Neue", "DejaVu Sans")
     family = next((available[name.casefold()] for name in options if name.casefold() in available),
                   font.nametofont("TkDefaultFont").actual("family"))
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
-        font.nametofont(name).configure(family=family, size=-14)
+        font.nametofont(name, root=root).configure(family=family, size=-size)
     return family
 
 
@@ -90,6 +90,17 @@ def theme(ui):
         ui.fg, ui.muted, ui.green, ui.blue = "#f1f7fd", "#a7bbcd", "#63e6b8", "#79dcec"
         ui.amber, ui.red, ui.chip = "#ffcd8a", "#ff9faa", "#183b40"
         ui.accent, ui.active_text, ui.hover = "#64e6c6", "#082922", "#97f5d9"
+    if getattr(ui, "contrast", False):
+        if ui.light:
+            ui.page, ui.rail, ui.card, ui.soft, ui.edge = "#ffffff", "#ffffff", "#ffffff", "#edf1fa", "#8292a2"
+            ui.fg, ui.muted, ui.green, ui.blue = "#000000", "#182436", "#005133", "#003d89"
+            ui.amber, ui.red, ui.chip = "#753700", "#99001d", "#dbeafa"
+            ui.accent, ui.active_text, ui.hover = "#00356b", "#ffffff", "#00172e"
+        else:
+            ui.page, ui.rail, ui.card, ui.soft, ui.edge = "#000000", "#000000", "#090e17", "#182432", "#64768a"
+            ui.fg, ui.muted, ui.green, ui.blue = "#ffffff", "#e3edff", "#70ffc6", "#8ff5ff"
+            ui.amber, ui.red, ui.chip = "#ffe46b", "#ffb9be", "#14354c"
+            ui.accent, ui.active_text, ui.hover = "#90f5ff", "#000000", "#ffffff"
     style = ui.style
     style.configure("TCombobox", padding=5, arrowsize=12, foreground=ui.fg, arrowcolor=ui.muted,
                     background=ui.soft, bordercolor=ui.edge, lightcolor=ui.soft, darkcolor=ui.soft)
@@ -184,19 +195,19 @@ class Pill(tk.Label):
 
     def __init__(self, ui, parent, title, action, primary=False, enabled=True, compact=False):
         if not hasattr(ui, "button_font"):
-            ui.button_font = font.Font(root=ui.root, family=ui.family, size=-13, weight="bold")
+            ui.button_font = font.Font(root=ui.root, family=ui.family, size=-ui.px(13), weight="bold")
         self.face = ui.button_font
         self.outer = parent.cget("background")
         neutral = ui.card if self.outer == ui.soft or (ui.light and self.outer == ui.page) else ui.soft
         self.base = ui.accent if primary and enabled else neutral
         self.hover = ui.hover if primary else ui.edge
         self.motion = ui.motion
-        self.height = 34 if compact else 38
+        self.height = (34 if compact else 38) + 2 * (ui.px(13) - 13)
         self.value = self.velocity = self.target = 0.0
         self.job = None
         self.pressed = False
         self.action = action
-        self.pad = 22 if compact else 28
+        self.pad = 22 if compact or ui.scale > 100 else 28
         width = max(self.height, self.face.measure(title) + self.pad)
         self._appearance = width, self.base, 1
         self.photo = _photo(parent, _pill, width, self.height, self.outer, self.base, 1)
@@ -539,7 +550,7 @@ class NavItem(tk.Canvas):
         self.configure(height=height)
         self.itemconfigure(self.island, image=image)
         self.coords(self.title, width // 2 if compact else 55, height - 16 if compact else height // 2)
-        self.itemconfigure(self.title, font=(ui.family, -12 if compact else -14, "bold"),
+        self.itemconfigure(self.title, font=(ui.family, -ui.px(12 if compact else 14), "bold"),
                            anchor="center" if compact else "w")
         left, top, right, bottom = self.bbox("icon")
         self.move("icon", (width // 2 if compact else 32) - (left + right) // 2,
@@ -559,11 +570,13 @@ class Navigation(tk.Frame):
         brand_row.pack(pady=(20, 24))
         ui.label(brand_row, "", image=ui.logo).pack(side="left")
         self.wordmark = ui.label(brand_row, "CyberSnipe", 19, weight="bold")
-        ui.label(self, "Beta  ·  " + version, 12, ui.muted).pack(side="bottom", pady=(0, 19))
+        ui.label(self, "Beta" if version == "beta" else "Beta  ·  " + version, 12, ui.muted).pack(side="bottom", pady=(0, 19))
         self.tabs = {key: NavItem(self, key, label, icon, i)
                      for i, (key, label, icon) in enumerate(_SECTIONS)}
         self.guide = ui.button(self, "Setup guide", ui.guide, side=None)
         self.guide.pack(side="bottom", fill="x", padx=10, pady=(0, 12))
+        self.commands = ui.button(self, ui.command_label, ui.commands, side=None)
+        self.commands.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
         self.current = self.tabs[ui.page_name]
         self.position = self.current.index
         self.velocity = 0
@@ -584,14 +597,16 @@ class Navigation(tk.Frame):
         if self.compact == compact:
             return
         self.compact = compact
-        size, self.step = (94, 64) if compact else (188, 50)
+        size, self.step = (self.ui.px(94), 64) if compact else (self.ui.px(188), 50)
         self.configure(width=size)
         if compact:
             self.wordmark.pack_forget()
             self.guide.configure(text="Guide")
+            self.commands.configure(text="Menu")
         else:
             self.wordmark.pack(side="left", padx=(10, 0))
             self.guide.configure(text="Setup guide")
+            self.commands.configure(text=self.ui.command_label)
         width = size - 1
         self.image = _photo(self, _pill, width - 20, self.step - 6, self.ui.rail, self.ui.chip, 0)
         for tab in self.tabs.values():
@@ -676,6 +691,7 @@ def stats(ui, parent, items, refs=None):
 # One circuit combines a near pass, a bank and a more distant return.
 _CIRCUIT = 8.0
 _FLIGHT_MS = 33
+_FLIGHT_IDLE = 10
 
 
 def _pose(phase, cover, left, right, height):
@@ -735,6 +751,7 @@ class _Flight:
         if not ui.motion:
             return
         canvas.configure(takefocus=True, cursor="hand2")
+        self.active_until = time.monotonic() + _FLIGHT_IDLE
         self.disc = canvas.create_oval(0, 0, 0, 0, fill="#101c34", outline="#779bb2", state="hidden")
         self.control = canvas.create_polygon(0, 0, 0, 0, 0, 0, fill="#ffffff", outline="", state="hidden")
         for event in ("<Button-1>", "<space>", "<Return>"):
@@ -747,6 +764,27 @@ class _Flight:
         canvas.bind("<Visibility>", self.visibility)
         canvas.bind("<Unmap>", self.stop)
         canvas.bind("<Destroy>", self.stop, add="+")
+        # One input hook per window. Parked pages never receive the events.
+        window = canvas.winfo_toplevel()
+        if not hasattr(window, "_flight"):
+            window._flight = None
+
+            def wake(_):
+                flight = window._flight
+                if flight is not None:
+                    flight.active_until = time.monotonic() + _FLIGHT_IDLE
+                    if flight.job is None:
+                        flight.resume()
+
+            for key in ("<Motion>", "<KeyPress>", "<ButtonPress>"):
+                window.bind(key, wake, add="+")
+
+        def detach(_):
+            if window._flight is self:
+                window._flight = None
+
+        canvas.bind("<Unmap>", detach, add="+")
+        canvas.bind("<Destroy>", detach, add="+")
         # Tk keeps children of a scrolled window mapped outside the viewport.
         parent = canvas.master
         if isinstance(parent.master, tk.Canvas):
@@ -788,6 +826,7 @@ class _Flight:
         if not self.bounds:
             return
         self.canvas.focus_set()
+        self.active_until = time.monotonic() + _FLIGHT_IDLE
         self.ui.flight_paused = not getattr(self.ui, "flight_paused", False)
         self.hint(True)
         if self.ui.flight_paused:
@@ -824,7 +863,9 @@ class _Flight:
         if (self.ui.motion and self.bounds and not self.clipped and not self.obscured
                 and self.job is None and not getattr(self.ui, "flight_paused", False)
                 and self.canvas.winfo_viewable()):
+            self.canvas.winfo_toplevel()._flight = self
             self.last = time.monotonic()
+            self.active_until = self.last + _FLIGHT_IDLE
             self.job = self.canvas.after(_FLIGHT_MS, self.tick)
 
     def tick(self):
@@ -832,6 +873,8 @@ class _Flight:
         if not self.canvas.winfo_viewable() or getattr(self.ui, "flight_paused", False):
             return
         now = time.monotonic()
+        if now > self.active_until:
+            return
         elapsed = min(.1, now - self.last)
         self.last = now
         self.ui.flight_time = (getattr(self.ui, "flight_time", 0) + elapsed) % _CIRCUIT
@@ -845,7 +888,7 @@ class _Flight:
 
 
 def _cover(ui, parent):
-    width, height = 360, 404
+    width, height = (300 if ui.scale > 100 else 360), 404
     art = tk.Canvas(parent, width=width, height=height, bg="#101c34", bd=0, highlightthickness=0)
     art.pack(side="left")
     for radius, color in [(219, "#12223f"), (173, "#142948"), (129, "#143353"), (90, "#163e5b")]:
@@ -876,6 +919,7 @@ def onboarding(ui):
     top.pack(fill="x", padx=30, pady=(22, 0))
     brand(ui, top)
     ui.button(top, "About & Feedback", ui.about)
+    ui.button(top, ui.command_label, ui.commands)
     ui.button(top, "Setup guide", ui.guide)
     ui.button(top, "Dark mode" if ui.light else "Light mode", ui.switch)
     center = tk.Frame(ui.panel, bg=ui.page)
@@ -901,7 +945,7 @@ def onboarding(ui):
     if ui._onboarding_error:
         ui.label(content, ui._onboarding_error, 13, ui.red, wraplength=390, justify="left").pack(anchor="w", pady=(10, 0))
     ui.button(content, "Create workspace", ui._initialize_current, True, side=None).pack(fill="x", pady=(24, 9))
-    ui.label(content, "Existing files are kept. Nothing starts automatically.", 13, ui.muted).pack()
+    ui.label(content, "Existing files are kept. Nothing starts automatically.", 13, ui.muted, wraplength=405).pack()
 
 
 def help_window(ui, topics):

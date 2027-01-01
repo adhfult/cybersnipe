@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add searchable desktop commands, a keyboard shortcut reference, high contrast,
+  adjustable text and control sizes, and reduced motion.
+- Cover the workspace with fictional data for screen sharing. Confirm before
+  revealing it again.
+- Preview, edit, copy or save feedback locally with optional diagnostic details.
+  The public issue form opens without any report content.
+- Add desktop timing and resource measurements, optional interrupted-session
+  detection and an isolated toolkit comparison. Reuse unchanged Health summaries
+  and suspend bird animation after ten seconds of inactivity.
+
 - Identify LLM HTTP requests as `CyberSnipe/<version>` by default instead of
   relying on Python's `urllib`/`httpx` User-Agent, which Cloudflare-fronted
   providers such as OpenCode Go reject with Error 1010. Caller-supplied

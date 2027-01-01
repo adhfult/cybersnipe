@@ -20,7 +20,7 @@ class Sheet:
         win.transient(ui.root)
         width = min(648, win.winfo_screenwidth() - 36)
         height = min(height, win.winfo_screenheight() - 108)
-        win.minsize(min(width, 390), min(height, 310))
+        win.minsize(min(width, max(390, ui.px(330))), min(height, 310))
         x = max(0, min(ui.root.winfo_rootx() + (ui.root.winfo_width()-width)//2, win.winfo_screenwidth()-width))
         y = max(30, min(ui.root.winfo_rooty() + (ui.root.winfo_height()-height)//2, win.winfo_screenheight()-height-50))
         win.geometry(f"{width}x{height}+{x}+{y}")
@@ -69,7 +69,7 @@ class Sheet:
         ui = self.ui
         row = tk.Frame(self.body, bg=ui.soft, padx=8, pady=6)
         row.pack(fill="x", pady=(0, 9))
-        style = dict(font=(ui.family, -14), fg=ui.fg, bg=ui.soft, insertbackground=ui.fg,
+        style = dict(font=(ui.family, -ui.px(14)), fg=ui.fg, bg=ui.soft, insertbackground=ui.fg,
                      relief="flat", highlightthickness=1, highlightbackground=ui.soft,
                      highlightcolor=ui.blue, width=1)
         if lines == 1:
@@ -240,7 +240,7 @@ def guide(cases):
         if index == 0:
             sheet.action("Try guided case", demo, True)
         sheet.action("Close", sheet.win.destroy)
-        sheet.action("Feedback", lambda: feedback(ui, sheet)).pack(side="left", padx=0)
+        sheet.action("Feedback", lambda: feedback(ui, sheet, ui.support_report())).pack(side="left", padx=0)
 
     show(0)
 
@@ -264,21 +264,28 @@ def about(ui, report, *, show_diagnostics=False):
         sheet.text("Setup edits stay in memory until you save them. A crash or forced exit can lose unsaved work.")
         sheet.text("Local exports are plain text. Check each file before sharing it.")
         sheet.text("Reporting a problem", accent=True)
-        sheet.text("Write a report in Feedback. You can also save a separate diagnostic summary. Nothing is sent automatically.")
+        sheet.text("Describe a problem in Feedback. Preview the exact text before copying or saving it. Nothing is sent automatically.")
         sheet.action("Done", sheet.win.destroy, True)
 
     def diagnostics():
         nav("Diagnostics")
         sheet.text("Diagnostic summary", title=True)
-        sheet.text("This is the entire export. It excludes paths, credentials, logs and case contents. "
+        metrics = _measurements(ui)
+        readings = [f"{label}  {metrics[key]:g}{unit}" for key, label, unit in (
+            ("startup_ms", "Startup", " ms"), ("navigation_p95_ms", "Navigation p95", " ms"),
+            ("stall_count", "UI stalls", ""),
+        ) if key in metrics]
+        if readings:
+            sheet.text("    ·    ".join(readings), accent=True)
+        if metrics.get("previous_interruption"):
+            sheet.text("The previous monitored session ended without a clean exit. Check unsaved work.")
+        sheet.text("The default export includes build details, theme and configuration counts. "
                    "A null count means no reading is available.")
-        text = json.dumps(report, indent=2)
-        sheet.text(text)
-        sheet.action("Save diagnostics", lambda: _save_report(sheet, "diagnostics", text), True)
-        sheet.action("Close", sheet.win.destroy)
+        _preview(sheet, "diagnostics", report, {"performance": metrics} if metrics else {},
+                 "Include session performance")
 
     def form():
-        feedback(ui, sheet)
+        feedback(ui, sheet, report)
 
     if show_diagnostics:
         diagnostics()
@@ -300,31 +307,124 @@ def _save_report(sheet, name, text):
     sheet.win.destroy()
 
 
-def feedback(ui, sheet):
-    sheet.clear()
-    ui.label(sheet.nav, "BETA FEEDBACK", 12, ui.blue, "bold").pack(anchor="w")
-    sheet.text("What happened?", title=True)
-    sheet.text("Export only the four answers below. Remove sensitive details. Nothing is sent automatically.")
-    area = ttk.Combobox(sheet.body, state="readonly", values=AREAS)
-    area.current(0)
-    area.pack(fill="x", pady=(2, 10))
-    entries = [sheet.field(caption, lines=2) for caption in ("Steps to repeat", "Expected result", "Actual result")]
+def _measurements(ui):
+    performance = getattr(ui, "performance", None)
+    if performance is None:
+        return {}
+    from performance import METRIC_KEYS
 
-    def export():
+    snapshot = performance.snapshot()
+    return {key: snapshot[key] for key in METRIC_KEYS
+            if type(snapshot.get(key)) in (int, float) and 0 <= snapshot[key] < 1e12}
+
+
+def _open_bug_form(sheet):
+    import webbrowser
+
+    url = "https://github.com/adhfult/cybersnipe/issues/new?template=bug_report.yml"
+    try:
+        if webbrowser.open_new_tab(url):
+            return
+    except (OSError, webbrowser.Error):
+        pass
+    messagebox.showerror("Browser unavailable", f"Open this public form manually. Your report stays here.\n\n{url}",
+                         parent=sheet.win)
+
+
+def _preview(sheet, name, data, optional, caption, *, edit=None):
+    """Freeze what the user reviews so copy and save always match the displayed snapshot."""
+    ui = sheet.ui
+    include = tk.BooleanVar(sheet.win, False)
+    text = ""
+
+    def render():
+        nonlocal text
+        payload = data | optional if include.get() else data
+        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        preview.configure(state="normal")
+        preview.delete("1.0", "end")
+        preview.insert("1.0", text)
+        preview.configure(state="disabled")
+        preview.yview_moveto(0)
+        copy_button.configure(text="Copy")
+
+    def copy():
         try:
-            text = feedback_text(area.get(), *(w.get("1.0", "end-1c") for w in entries))
+            sheet.win.clipboard_clear()
+            sheet.win.clipboard_append(text)
+        except tk.TclError:
+            messagebox.showerror("Clipboard unavailable", "Save a local file instead.", parent=sheet.win)
+            return
+        copy_button.configure(text="Copied")
+
+    if optional:
+        tk.Checkbutton(sheet.body, variable=include, command=render, text=caption, font=(ui.family, -ui.px(13)),
+                       fg=ui.fg, bg=ui.card, activebackground=ui.card, activeforeground=ui.blue,
+                       selectcolor=ui.soft, highlightbackground=ui.card, highlightcolor=ui.accent,
+                       takefocus=True).pack(anchor="w", pady=(0, 5))
+    preview = sheet.field("Exact export", lines=8 if edit else 10)
+    preview.configure(exportselection=False, undo=False, takefocus=True)
+    if edit:
+        sheet.text("Invited testers can use the link in their invitation. The public GitHub form opens "
+                   "blank. Only paste fictional examples. Anyone can read submitted issues.")
+        ui.button(sheet.body, "Open public bug form", lambda: _open_bug_form(sheet), side="top")
+    save = sheet.action("Save " + name, lambda: _save_report(sheet, name, text), True)
+    copy_button = sheet.action("Copy", copy)
+    if edit:
+        sheet.action("Edit", edit)
+    else:
+        sheet.action("Close", sheet.win.destroy)
+    render()
+    save.focus_set()
+
+
+def feedback(ui, sheet, report):
+    area = tk.StringVar(sheet.win, AREAS[0])
+    values = ["", "", ""]
+    entries = []
+
+    def answers():
+        return [w.get("1.0", "end-1c") for w in entries] if entries else values
+
+    def edit():
+        sheet.clear()
+        ui.label(sheet.nav, "BETA FEEDBACK     /     1 OF 2", 12, ui.blue, "bold").pack(anchor="w")
+        sheet.text("What happened?", title=True)
+        sheet.text("Use fictional examples. Leave out paths, keys, logs and personal details.")
+        sheet.text("Area", accent=True)
+        field = ttk.Combobox(sheet.body, textvariable=area, state="readonly", values=AREAS)
+        field.pack(fill="x", pady=(2, 10))
+        entries[:] = [sheet.field(label, value, lines=2) for label, value in
+                      zip(("Steps to repeat", "Expected result", "Actual result"), values)]
+        sheet.action("Preview", review, True)
+        sheet.action("Cancel", cancel)
+        field.focus_set()
+
+    def review():
+        values[:] = answers()
+        try:
+            data = json.loads(feedback_text(area.get(), *values))
         except ValueError as error:
             messagebox.showerror("Check feedback", str(error), parent=sheet.win)
             return
-        _save_report(sheet, "feedback", text)
+        entries.clear()
+        sheet.clear()
+        ui.label(sheet.nav, "BETA FEEDBACK     /     2 OF 2", 12, ui.blue, "bold").pack(anchor="w")
+        sheet.text("Review before sharing", title=True)
+        sheet.text("Copy writes to your system clipboard. Saving creates a local file. Neither sends a report.")
+        diagnostics = dict(report)
+        metrics = _measurements(ui)
+        if metrics:
+            diagnostics["performance"] = metrics
+        _preview(sheet, "feedback", data, {"diagnostics": diagnostics},
+                 "Include diagnostics and performance", edit=edit)
 
     def cancel(*_):
-        if any(w.get("1.0", "end-1c").strip() for w in entries) and not messagebox.askyesno(
+        if any(value.strip() for value in answers()) and not messagebox.askyesno(
                 "Discard feedback?", "Close without saving your feedback?", default="no", parent=sheet.win):
             return
         sheet.win.destroy()
 
     sheet.win.protocol("WM_DELETE_WINDOW", cancel)
     sheet.win.bind("<Escape>", cancel)
-    sheet.action("Save feedback", export, True)
-    sheet.action("Cancel", cancel)
+    edit()
