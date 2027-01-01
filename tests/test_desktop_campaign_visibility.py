@@ -392,7 +392,7 @@ def test_autonomy_page_renders_phase_counts_rejections_and_failed_tasks(tmp_path
     monkeypatch.setattr(workspace_ui, "workspace_status", lambda _: status)
     monkeypatch.setattr(workspace_ui, "workspace_initialized", lambda _: True)
     monkeypatch.setattr(desktop.Desktop, "_schedule_refresh", lambda self: None)
-    monkeypatch.setattr(desktop.Desktop, "_queue_snapshot", lambda self: None)
+    monkeypatch.setattr(desktop.Desktop, "_queue_snapshot", lambda self, delay=50: None)
     monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
     errors = []
     root.report_callback_exception = lambda *args: errors.append(args)

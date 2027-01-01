@@ -164,7 +164,7 @@ class Cases:
         body.columnconfigure((0, 1), weight=1, uniform="welcome")
 
         def column(index, heading, symbol, caption, hint):
-            card = ui.card_frame(body, padx=20, pady=16)
+            card = ui.card_frame(body, padx=20, pady=12)
             card.grid(row=0, column=index, sticky="nsew", padx=(0, 7) if index == 0 else (7, 0))
             ui.surface.heading(ui, card, heading, symbol)
             ui.label(card, caption, 14, ui.muted, wraplength=330, justify="left").pack(anchor="w")
@@ -173,20 +173,20 @@ class Cases:
             ui.label(card, hint, 13, ui.muted, wraplength=340, justify="left").pack(
                 side="bottom", anchor="w", pady=(0, 10))
             panel = ui.surface.card(card, ui.page, radius=12, padx=14, pady=8)
-            panel.pack(fill="both", expand=True, pady=10)
+            panel.pack(fill="both", expand=True, pady=6)
             return panel, footer
 
         def example(panel, label, color, index):
             if index:
                 tk.Frame(panel, height=1, bg=ui.edge).pack(fill="x")
             row = tk.Frame(panel, bg=ui.page)
-            row.pack(fill="x", pady=3, expand=True)
+            row.pack(fill="x", pady=1, expand=True)
             ui.label(row, label, 12, color, "bold").pack(anchor="w", pady=(0, 3))
             return row
 
         files, buttons = column(0, "Compare two files", "folder",
-                                "Choose the expected values first, then the values you observed.",
-                                "Use flat JSON files or plain text files with one name = value pair per line.")
+                                "Select expected, then observed values.",
+                                "Use flat JSON or text with one name = value pair per line.")
         for i, (label, value, ink) in enumerate((("Expected", "On", ui.green), ("Observed", "Off", ui.amber))):
             row = example(files, label, ui.muted, i)
             ui.label(row, value, 14, ink, "bold").pack(side="right")
@@ -195,12 +195,12 @@ class Cases:
         ui.button(buttons, "Try examples", self.examples, side="left")
 
         terminal, note = column(1, "From the terminal", "report",
-                                "Create a sample case, then check it from your terminal.",
-                                "Use your launcher’s filename in place of CyberSnipe. Open example.json to review it here.")
+                                "Check a sample case from the command line.",
+                                "Replace CyberSnipe with your launcher name.")
         for i, (label, cmd) in enumerate((("Create", "sample -o example.json"), ("Check", "check example.json --json"))):
             row = example(terminal, label, ui.blue, i)
-            line = ui.label(row, f"CyberSnipe cases {cmd}", wraplength=330, justify="left")
-            line.configure(font=(ui.mono, -12))
+            line = ui.label(row, f"CyberSnipe cases {cmd}", wraplength=315, justify="left")
+            line.configure(font=(ui.mono, -ui.px(12)))
             line.pack(anchor="w")
         ui.label(note, "See Guide for more commands.", 13, ui.muted).pack(anchor="w", pady=11)
 
@@ -236,7 +236,7 @@ class Cases:
         left.pack(side="left", fill="y", padx=(0, 14))
         ui.label(left, "Search title, scope or tags", 13, ui.muted).pack(anchor="w", pady=(0, 4))
         search = tk.Entry(left, textvariable=self.query, bg=ui.soft, fg=ui.fg, insertbackground=ui.fg,
-                          font=(ui.family, -14), relief="flat", highlightthickness=1,
+                          font=(ui.family, -ui.px(14)), relief="flat", highlightthickness=1,
                           highlightbackground=ui.edge, highlightcolor=ui.blue)
         search.pack(fill="x", ipady=6)
         states = ttk.Combobox(left, textvariable=self.filter, state="readonly", values=(
@@ -250,7 +250,7 @@ class Cases:
         listing.pack(fill="both", expand=True)
         queue = tk.Listbox(listing, width=1, height=1, selectbackground=ui.chip, selectforeground=ui.blue,
                            exportselection=False, fg=ui.fg, bg=ui.card, activestyle="none",
-                           font=(ui.family, -15), borderwidth=0, selectborderwidth=0,
+                           font=(ui.family, -ui.px(15)), borderwidth=0, selectborderwidth=0,
                            highlightthickness=1, highlightbackground=ui.card, highlightcolor=ui.blue)
         scroll = ttk.Scrollbar(listing, command=queue.yview)
         scroll.pack(side="right", fill="y")
@@ -357,13 +357,13 @@ class Cases:
         ui.button(actions, "Save inputs", self.write)
         inset = ui.surface.card(card, ui.page, radius=12, padx=14, pady=12)
         inset.pack(fill="both", expand=True)
-        text = tk.Text(inset, bg=ui.page, fg=ui.fg, font=(ui.family, -14), wrap="word", width=1, height=1,
+        text = tk.Text(inset, bg=ui.page, fg=ui.fg, font=(ui.family, -ui.px(14)), wrap="word", width=1, height=1,
                        borderwidth=0, highlightthickness=0, spacing3=4)
         bar = ttk.Scrollbar(inset, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
-        text.tag_configure("section", foreground=ui.blue, font=(ui.family, -13, "bold"))
+        text.tag_configure("section", foreground=ui.blue, font=(ui.family, -ui.px(13), "bold"))
         if case.metadata["tags"]:
             text.insert("end", "Tags   ·   " + ", ".join(case.metadata["tags"]) + "\n\n", "section")
         if case.status == "Draft ready":

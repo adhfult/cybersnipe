@@ -319,7 +319,7 @@ def app_files(files):
         if name.startswith("src/"):
             app[name] = data
     for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py", "surface.py",
-                 "workspace_ui.py", "autonomy_view.py"):
+                 "desktop_controls.py", "performance.py", "workspace_ui.py", "autonomy_view.py"):
         app[name] = files[NATIVE + name]
     app["notices/CyberSnipe.txt"] = files["LICENSE"]
     app["notices/Geist.txt"] = files["src/bounty_hunter/Geist-OFL.md"]

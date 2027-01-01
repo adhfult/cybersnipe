@@ -9,6 +9,8 @@ import re
 import sys
 import time
 
+_DESKTOP_START = time.perf_counter()
+
 tk = filedialog = font = messagebox = simpledialog = ttk = None
 
 ROOT = Path(__file__).resolve().parent
@@ -46,7 +48,7 @@ GUIDE = (
     ("Tools", "Find your way around", (
         ("Health", "View diagnostics for the selected workspace. The Maintenance page opens locally in your browser."),
         ("Cases", "Choose Guide for an offline example. Save your changes before closing."),
-        ("Shortcuts", "Tab moves between controls. Enter selects, F5 refreshes status and Escape closes this guide."),
+        ("Shortcuts", "Use Commands for search, privacy and display settings. Tab moves, Enter selects and Escape closes this guide."),
     )),
 )
 
@@ -186,7 +188,10 @@ def _default_api_key_env(workspace_ui=None, provider_name=""):
 
 def _version():
     try:
-        from workspace_care import __version__
+        try:
+            from workspace_care import __version__
+        except ImportError:
+            from bounty_hunter import __version__
         return str(__version__)
     except Exception:
         return "beta"
@@ -197,7 +202,8 @@ def _build_id():
     import hashlib
     digest = hashlib.sha256()
     try:
-        for file in ("desktop.py", "surface.py", "case_dialogs.py", "case_view.py", "casebook.py"):
+        for file in ("desktop.py", "surface.py", "case_dialogs.py", "case_view.py", "casebook.py",
+                     "desktop_controls.py", "performance.py"):
             digest.update((ROOT / file).read_bytes())
     except OSError:
         return "unavailable"
@@ -397,9 +403,19 @@ class Desktop:
 
     def __init__(self, root, workspace, mode=None):
         _load_tk()
+        import desktop_controls
         import surface
+        from performance import Performance
         self.surface = surface
-        self.motion = surface.motion_enabled()
+        self.performance = Performance(root, _DESKTOP_START)
+        display = desktop_controls.preferences() if mode != "demo" else {}
+        self.check_shutdown = display.get("check_shutdown", False)
+        if self.check_shutdown:
+            self.performance.session.start()
+        self.scale = display.get("scale", 100)
+        self.contrast = display.get("contrast", False)
+        self.reduce_motion = display.get("reduce_motion", False)
+        self.motion = not self.reduce_motion and surface.motion_enabled()
         self.scroll = surface.Scroll(root, self.motion)
         self._draft = surface.FormDraft()
         self.style = ttk.Style(root)
@@ -427,8 +443,8 @@ class Desktop:
         self.server = None
         self.health_failed = False
         self.view = "home"
-        self.light = False
-        self.family = surface.typography(root)
+        self.light = display.get("light", False)
+        self.family = surface.typography(root, self.px(14))
         try:
             self.mono = font.nametofont("TkFixedFont").actual("family")
         except Exception:
@@ -452,13 +468,13 @@ class Desktop:
             pass
         self.panel = tk.Frame(root)
         self.panel.pack(fill="both", expand=True)
-        root.bind("<F5>", lambda _: self.refresh())
-        root.bind("<Control-r>", lambda _: self.refresh())
+        desktop_controls.install(self)
         self.page_name = "autonomy"
         self._drawn_page = None
         self._header = self._toolbar = self._footer = self._header_key = None
         self._offsets = {}
         self._empty_views = {}
+        self._health_canvas = None
         self._theme_light = None
         self._scroll_offset = 0
         self.status = {}
@@ -493,6 +509,7 @@ class Desktop:
         # A toplevel binding also receives every child destruction during navigation.
         self.panel.bind("<Destroy>", lambda _: self._on_destroy(), add="+")
         self.draw()
+        self.performance.ready()
         if self.mode == "live":
             if self._drawn_page != "welcome":
                 self._queue_snapshot(delay=self.surface.FRAME_MS)
@@ -523,7 +540,11 @@ class Desktop:
     def _on_destroy(self, event=None):
         if event is not None and getattr(event, "widget", None) is not self.root:
             return
+        if self.destroyed:
+            return
         self.destroyed = True
+        if hasattr(self, "performance"):
+            self.performance.close()
         self._draft.detach()
         self._draft.edits.clear()
         for callback in (self._auto_refresh_id, self._poll_id, self._navigation_id):
@@ -553,6 +574,13 @@ class Desktop:
         except Exception:
             pass
 
+    def px(self, size):
+        return round(size * getattr(self, "scale", 100) / 100)
+
+    def commands(self):
+        from desktop_controls import palette
+        palette(self)
+
     def _apply_theme(self):
         if self._theme_light != self.light:
             self.surface.theme(self)
@@ -579,6 +607,10 @@ class Desktop:
 
     def refresh(self):
         if getattr(self, "mode", "demo") == "live":
+            if getattr(self, "_drawn_page", None) == "health":
+                # A manual refresh must not block Tk on a disk read.
+                self._queue_snapshot(delay=0)
+                return
             self._sync_threads()
             self._fetch_status()
             self.draw()
@@ -646,7 +678,7 @@ class Desktop:
         window.title(title)
         window.geometry(f"{min(710, window.winfo_screenwidth()-48)}x{min(510, window.winfo_screenheight()-110)}")
         text = tk.Text(window, wrap="word", padx=18, pady=14, width=1, height=1,
-                       bg=self.card, fg=self.fg, borderwidth=0, font=(self.family, -13))
+                       bg=self.card, fg=self.fg, borderwidth=0, font=(self.family, -self.px(13)))
         bar = ttk.Scrollbar(window, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
@@ -666,15 +698,18 @@ class Desktop:
         from case_dialogs import guide
         guide(self.cases)
 
+    def support_report(self):
+        return support_report(self.status, self.light)
+
     def about(self, *, diagnostics=False):
         from case_dialogs import about
-        about(self, support_report(self.status, self.light), show_diagnostics=diagnostics)
+        about(self, self.support_report(), show_diagnostics=diagnostics)
 
     def guide(self):
         self.surface.help_window(self, GUIDE)
 
     def label(self, parent, text, size=13, color=None, weight="normal", **kw):
-        size = max(12, size)
+        size = self.px(max(12, size))
         return tk.Label(parent, text=text, font=(self.family, -size, weight), fg=color or self.fg,
                         bg=parent.cget("background"), borderwidth=0, padx=0, pady=0, **kw)
 
@@ -690,6 +725,7 @@ class Desktop:
     # ------------------------------------------------------------------
 
     def navigate(self, view):
+        self.performance.navigating()
         self.view = view
         if view == "health":
             self.refresh()
@@ -703,7 +739,7 @@ class Desktop:
         hero.create_text(26, 46, text="Desktop tools", anchor="w", fill="#f3f7ff",
                          font=(self.family, -29, "bold"))
         hero.create_text(27, 94, text="Choose a local tool. Opening this screen starts no jobs.",
-                         anchor="w", fill="#c9d8ef", font=(self.family, -14))
+                         anchor="w", fill="#c9d8ef", font=(self.family, -self.px(14)))
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=22, pady=18)
         body.columnconfigure((0, 1), weight=1, uniform="tools")
@@ -734,10 +770,13 @@ class Desktop:
                    13, self.muted).pack(anchor="w", padx=24, pady=(0, 16))
 
     def draw(self):
+        started = time.perf_counter()
         if self.mode == "demo":
             self._draw_demo()
-            return
-        self._draw_live()
+        else:
+            self._draw_live()
+        if hasattr(self, "performance"):
+            self.performance.rendered(started)
 
     def _draw_demo(self):
         for child in self.panel.winfo_children():
@@ -747,6 +786,7 @@ class Desktop:
         top = tk.Frame(self.panel, bg=self.page)
         top.pack(fill="x", padx=22, pady=12)
         self.surface.brand(self, top)
+        self.button(top, self.command_label, self.commands)
         self.button(top, "About & Feedback", self.about)
         self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
         if self.view == "home":
@@ -826,7 +866,7 @@ class Desktop:
         self.label(card, "Latest 100 in this session  ·  Local time", 12, self.muted).pack(anchor="w", pady=(3, 9))
         rows = tk.Listbox(card, height=1, bg=self.card, borderwidth=0, highlightthickness=0,
                           selectbackground=self.soft, selectforeground=self.fg, activestyle="none",
-                          fg=self.fg, font=(self.family, -14), exportselection=False)
+                          fg=self.fg, font=(self.family, -self.px(14)), exportselection=False)
         bar = ttk.Scrollbar(card, command=rows.yview)
         rows.configure(yscrollcommand=bar.set)
         for run in self.runs:
@@ -996,15 +1036,15 @@ class Desktop:
         elif self.page_name == "health":
             # Changes to activity logs and task lists do not change the Health page.
             stable["campaign"] = {"running": campaign.get("running")}
+            report = status.get("diagnostics")
+            if isinstance(report, dict):
+                for key in ("configuration", "database"):
+                    if isinstance(report.get(key), dict):
+                        stable["report_" + key] = {k: report[key].get(k) for k in ("failures", "warnings", "state")}
+            stable["empty_providers"] = status.get("providers") == []
             for field in ("log_tail", "recent_tasks", "tasks_by_status", "findings", "roles",
                           "tasks_total", "cases_total", "leads_total", "programs_total",
                           "programs_cash_paying", "last_cycle"):
-                stable.pop(field, None)
-        elif self.page_name == "findings":
-            # Findings only shows the findings list; campaign activity updates stay in place.
-            stable["campaign"] = {"running": campaign.get("running")}
-            for field in ("log_tail", "recent_tasks", "tasks_by_status", "tasks_total",
-                          "last_cycle", "dispatch_marker"):
                 stable.pop(field, None)
         try:
             return json.dumps(stable, sort_keys=True, default=str)
@@ -1054,7 +1094,7 @@ class Desktop:
 
     def _modal_open(self):
         try:
-            return self.root.grab_current() is not None
+            return getattr(self, "privacy_screen", None) is not None or self.root.grab_current() is not None
         except Exception:
             return False
 
@@ -1111,8 +1151,16 @@ class Desktop:
         if header_key != self._header_key or page == "welcome":
             self._header = self._toolbar = self._footer = None
             self._empty_views.clear()
-        # Only static landing views can be parked. Never retain editors, results or controls
-        # that depend on a status snapshot once their page is left.
+            self._health_canvas = None
+        # Park only static landing views and read-only Health summaries. Never park
+        # editors, findings, or diagnostic details. Validate Health before remapping.
+        if self._health_canvas and page == "health":
+            if not self.status or self._health_canvas.signature != self._status_signature():
+                self._health_canvas = None
+                self._empty_views.pop("health", None)
+        if canvas and canvas is self._health_canvas:
+            self.scroll.cancel()
+            self.scroll.canvas = None
         if ((page == "cases" and self.cases.active is not None)
                 or (page == "findings" and self.status.get("findings"))):
             self._empty_views.pop(page, None)
@@ -1176,6 +1224,12 @@ class Desktop:
         elif self.page_name == "setup":
             self._page_setup(self.status)
         elif self.page_name == "health":
+            if self._health_canvas:
+                self.scroll.canvas = self._health_canvas
+                self._health_canvas.master.pack(fill="both", expand=True, padx=(22, 0), pady=(0, 8))
+                self._scroll_offset = 0
+                self._last_status_sig = self._health_canvas.signature
+                return
             self._page_health(self.status)
         else:
             self.page_name = "autonomy"
@@ -1203,6 +1257,8 @@ class Desktop:
     def _show_page(self, name):
         if self._drawn_page == name:
             return
+        if hasattr(self, "performance"):
+            self.performance.navigating()
         self._revision += 1
         self.page_name = name
         if name in ("autonomy", "findings", "health"):
@@ -1809,7 +1865,7 @@ class Desktop:
         log_wrap = tk.Frame(log_card, bg=self.card)
         log_wrap.pack(fill="both", expand=True)
         log = tk.Text(log_wrap, height=9, width=1, bg=self.soft, fg=self.fg, insertbackground=self.fg,
-                      borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -13),
+                      borderwidth=0, highlightthickness=0, wrap="word", font=(self.mono, -self.px(13)),
                       padx=14, pady=12)
         bar = ttk.Scrollbar(log_wrap, command=log.yview)
         log.configure(yscrollcommand=bar.set)
@@ -1832,7 +1888,7 @@ class Desktop:
         summary_label.pack(anchor="w")
         tasks_text = tk.Text(tasks_card, height=9, width=56, bg=self.soft, fg=self.fg,
                              borderwidth=0, highlightthickness=0, wrap="word",
-                             font=(self.mono, -10), padx=6, pady=5)
+                             font=(self.mono, -self.px(11)), padx=6, pady=5)
         rows = self._autonomy_activity_rows(status)
         tasks_text.insert("1.0", "\n".join(rows))
         tasks_text.configure(state="disabled")
@@ -1990,7 +2046,7 @@ class Desktop:
         list_wrap.pack(fill="both", expand=True)
         listing = tk.Listbox(list_wrap, width=33, height=18, selectbackground=self.chip, selectforeground=self.blue,
                              exportselection=False, fg=self.fg, bg=self.card, activestyle="none",
-                             font=(self.family, -13), borderwidth=0, highlightthickness=1,
+                             font=(self.family, -self.px(13)), borderwidth=0, highlightthickness=1,
                              highlightbackground=self.card, highlightcolor=self.blue)
         scroll = ttk.Scrollbar(list_wrap, command=listing.yview)
         listing.configure(yscrollcommand=scroll.set)
@@ -2106,7 +2162,7 @@ class Desktop:
     def _entry(self, parent, value="", width=24, show=None):
         entry = tk.Entry(parent, width=width, bg=self.soft, fg=self.fg, insertbackground=self.fg,
                          relief="flat", highlightthickness=1, highlightbackground=self.edge,
-                         highlightcolor=self.blue, font=(self.family, -12))
+                         highlightcolor=self.blue, font=(self.family, -self.px(12)))
         if value:
             entry.insert(0, str(value))
         if show:
@@ -2117,7 +2173,7 @@ class Desktop:
         return tk.Checkbutton(parent, text=text, variable=variable, bg=parent.cget("background"), fg=self.fg,
                               activebackground=parent.cget("background"), activeforeground=self.fg,
                               selectcolor=self.card, highlightthickness=1, highlightcolor=self.accent,
-                              highlightbackground=parent.cget("background"), font=(self.family, -12),
+                              highlightbackground=parent.cget("background"), font=(self.family, -self.px(12)),
                               anchor="w", justify="left", wraplength=wraplength)
 
     def _page_setup(self, status):
@@ -2227,7 +2283,7 @@ class Desktop:
             type_entry = self._entry(grid, provider.get("type") or "", width=11)
             family_entry = self._entry(grid, provider.get("family") or "", width=11)
             env_entry = ttk.Combobox(grid, values=env_suggestions,
-                                     state="normal", width=16, font=(self.family, -12))
+                                     state="normal", width=16, font=(self.family, -self.px(12)))
             env_entry.set(str(provider.get("api_key_env") or ""))
             key_entry = self._entry(grid, "", width=16, show="*")
             self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
@@ -2296,7 +2352,7 @@ class Desktop:
             if current_provider and current_provider not in choices:
                 choices.append(current_provider)
             combo = ttk.Combobox(grid, textvariable=provider_var, values=choices,
-                                 state="readonly", width=24, font=(self.family, -12))
+                                 state="readonly", width=24, font=(self.family, -self.px(12)))
             model_entry = self._entry(grid, role.get("model") or "", width=30)
             self._field_label(grid, "Provider").grid(row=0, column=0, sticky="w", padx=(0, 10))
             self._field_label(grid, "Model").grid(row=0, column=1, sticky="w")
@@ -2660,7 +2716,7 @@ class Desktop:
         self._field_label(dialog, "Provider preset").pack(anchor="w", pady=(0, 1))
         preset_var = tk.StringVar(value=preset_labels[0] if preset_labels else "")
         preset_combo = ttk.Combobox(dialog, textvariable=preset_var, values=preset_labels,
-                                    state="readonly", width=44, font=(self.family, -12))
+                                    state="readonly", width=44, font=(self.family, -self.px(12)))
         preset_combo.pack(fill="x")
         desc_label = self.label(dialog, "", 11, self.muted, justify="left", wraplength=520)
         desc_label.pack(anchor="w", pady=(2, 4))
@@ -2674,7 +2730,7 @@ class Desktop:
         self._field_label(dialog, "Type").pack(anchor="w", pady=(6, 1))
         type_var = tk.StringVar(value="")
         type_combo = ttk.Combobox(dialog, textvariable=type_var, values=list(_PROVIDER_TYPES),
-                                  state="normal", width=44, font=(self.family, -12))
+                                  state="normal", width=44, font=(self.family, -self.px(12)))
         type_combo.pack(fill="x")
         fields["type"] = type_combo
 
@@ -2691,7 +2747,7 @@ class Desktop:
         self._field_label(dialog, "API key env var (optional)").pack(anchor="w", pady=(6, 1))
         env_var = tk.StringVar(value="")
         env_combo = ttk.Combobox(dialog, textvariable=env_var, values=env_suggestions,
-                                 state="normal", width=44, font=(self.family, -12))
+                                 state="normal", width=44, font=(self.family, -self.px(12)))
         env_combo.pack(fill="x")
         fields["api_key_env"] = env_combo
 
@@ -3009,6 +3065,12 @@ class Desktop:
                     lines.extend(["", "Unset integration variables", *map(str, missing_env)])
                 messagebox.showinfo("Integration details", "\n".join(lines), parent=self.root)
             self.button(diag_card, "Integration details", show_details, side=None).pack(anchor="w", pady=(8, 0))
+        if not (status.get("error") or diagnostics_rows or integration or missing_env):
+            signature = self._status_signature()
+            if signature is not None:
+                self._health_canvas = inner.master
+                self._health_canvas.signature = signature
+                self._empty_views["health"] = inner.master.master
         if status.get("error"):
             self.label(diag_card, "Status unavailable. Check workspace access and refresh.", 13, self.amber,
                        justify="left", wraplength=355).pack(anchor="w", pady=(8, 0))

@@ -1291,11 +1291,12 @@ def test_app_files_includes_native_ui_and_case_sources_excludes_cli_and_adapters
                  "vendor/yaml/LICENSE.md", "standalone/native/desktop.py",
                  "standalone/native/case_view.py", "standalone/native/casebook.py",
                  "standalone/native/case_dialogs.py", "standalone/native/surface.py",
+                 "standalone/native/desktop_controls.py", "standalone/native/performance.py",
                  "standalone/native/workspace_ui.py", "standalone/native/autonomy_view.py"):
         files[name] = (ROOT / name).read_bytes()
     app = app_files(files)
     for name in ("desktop.py", "case_view.py", "casebook.py", "case_dialogs.py", "surface.py",
-                 "workspace_ui.py", "autonomy_view.py"):
+                 "desktop_controls.py", "performance.py", "workspace_ui.py", "autonomy_view.py"):
         assert name in app
     cases = case_sources(files)
     assert {"case_view.py", "casebook.py", "surface.py"} <= cases.keys()

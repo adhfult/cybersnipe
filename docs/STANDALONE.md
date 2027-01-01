@@ -2,7 +2,7 @@
 
 ## Desktop beta
 
-The desktop beta is a distributable, full-feature beta. By default it opens a
+Desktop builds are invite-only during the beta. By default the app opens a
 real workspace (default `~/bounty-workspace`; the selected workspace is saved
 in `~/.cybersnipe/workspace.json`) with onboarding to create or select one. It
 bundles Python, SQLite, Tk, fonts, PyYAML and the full CyberSnipe application
@@ -18,8 +18,33 @@ or local server/AI model to use the local dashboard and sample workflow.
 
 **Setup guide** has three short sections covering the workspace, privacy and
 desktop tools. Use Tab and Enter to navigate and Escape to close the guide.
-The desktop follows the Windows animation setting. On any platform,
-`CYBERSNIPE_REDUCED_MOTION=1` disables animated transitions.
+Open **Commands** on the welcome screen or sidebar (**Menu** at compact
+widths). Type to filter, use the arrow keys to select an item and press
+Enter to choose it. Escape returns focus to the previous control. Search
+for **shortcuts** to see the keyboard reference.
+
+| Action in the main window | Windows and Linux | macOS |
+| --- | --- | --- |
+| Search commands | Ctrl+K | Cmd+K |
+| Appearance and accessibility | Ctrl+, | Cmd+, |
+| Hide workspace | Ctrl+Shift+P | Cmd+Shift+P |
+| Setup guide | F1 | F1 |
+| Refresh | F5 | F5 |
+
+**Appearance & accessibility** offers three text and control sizes, light
+and dark themes, high contrast and reduced motion. Apply saves these choices
+locally in `~/.cybersnipe/appearance.json` in a regular desktop session.
+The toolbar theme button changes only the current session. Windows animation
+preferences and `CYBERSNIPE_REDUCED_MOTION=1` take precedence. The bird rests
+after ten seconds of inactivity and resumes on input. Click the animation or
+focus it and press Space to pause it until you explicitly resume it.
+
+**Privacy mode** replaces the main panel with a fictional comparison. Close
+other CyberSnipe windows first. Check the privacy banner before sharing.
+**Reveal workspace** asks for confirmation and returns to the previous page.
+This covers only the main window, leaves background work running and does
+not protect other apps, notifications, the clipboard or files. The cover
+ends when you close the app. It is a presentation feature, not a screen lock.
 
 The window uses CyberSnipe’s name and icon. On Windows it registers a dedicated
 taskbar identity before opening the first window. The bundled Python runtime
@@ -41,13 +66,21 @@ exact report before you save it. It contains those details, the theme and
 configuration failure and warning counts. A null count is unavailable.
 It omits logs, paths, credentials, case data and free-form feedback.
 
-**Feedback** saves only the area and your three answers. Remove private
-information from your text. Both exports are local, unencrypted JSON files.
-Choose a new filename each time. Nothing is sent automatically.
+**Feedback** previews the area and your three answers. Use **Edit** to
+correct your text. Remove identifying details before sharing. You can
+include diagnostics and session measurements by checking the box. The
+[measurement guide](DESKTOP_PERFORMANCE.md) explains the fields and optional
+interruption check. Copying places the exact preview on the system clipboard.
+Saving creates an unencrypted JSON file. Choose a new filename each time.
+
+Invited testers should use their private feedback link. **Open public bug
+form** launches a blank GitHub form in your browser without adding any
+report content to the URL. Review what you paste before you submit it.
+Use the [security policy](../SECURITY.md) for sensitive reports.
 
 ### Product workflow
 
-1. Download the beta for your platform from the table below and open it.
+1. If you have an invited beta build, check its version and verification instructions before opening it.
 2. On first run, create or select a workspace. The default is
    `~/bounty-workspace`; the preference is persisted in
    `~/.cybersnipe/workspace.json`.
@@ -72,7 +105,7 @@ Choose a new filename each time. Nothing is sent automatically.
 
 ### Offline case review
 
-Choose **Open cases** on the desktop home screen. **Home** returns to the tool chooser without closing the project.
+Choose **Cases** in the sidebar. In the offline demo, choose **Open cases** on the home screen. **Home** returns to the tool chooser without closing the project.
 This workspace compares values supplied by a tester. It runs locally and does
 not make model calls, contact targets or grant approval to submit anything.
 
@@ -343,7 +376,7 @@ the missing pinned refs, so the rejection is visible in the cycle report and
 
 ### Downloads
 
-Required artifacts in `dist/desktop-full/`:
+These filenames describe planned artifacts in `dist/desktop-full/`. They do not indicate public availability.
 
 ```text
 CyberSnipe-Beta-Windows-x64.exe
@@ -354,7 +387,7 @@ CyberSnipe-Beta-Linux-x64.tar.gz
 SHA256SUMS
 ```
 
-| Computer | Download | Start |
+| Computer | Expected filename | Start |
 | --- | --- | --- |
 | Windows 10/11, Intel or AMD | `CyberSnipe-Beta-Windows-x64.exe` | Double-click the file |
 | Windows on ARM | `CyberSnipe-Beta-Windows-ARM64.exe` | Double-click the file |
