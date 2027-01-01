@@ -37,8 +37,6 @@ class Sheet:
         self.panel = canvas.create_window(0, 0, window=self.body, anchor="nw")
         canvas.bind("<Configure>", self.resize)
         self.body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        for key, amount in (("<Prior>", -1), ("<Next>", 1)):
-            win.bind(key, lambda _, n=amount: canvas.yview_scroll(n, "pages"))
         self.scroll = ui.surface.Scroll(win, ui.motion)
         self.scroll.attach(canvas)
         win.bind("<Escape>", lambda _: win.destroy())

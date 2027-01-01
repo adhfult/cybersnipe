@@ -20,7 +20,7 @@ class Cases:
         self.filter = tk.StringVar(app.root, "All states")
         self.active = None
         self.unsaved = set()
-        self.notice = "Choose Guide for a fictional example or New case to start with your own values."
+        self.notice = "Use New case to enter values by hand or Open to review a saved case."
 
     @cached_property
     def book(self):
@@ -162,39 +162,56 @@ class Cases:
         ui = self.ui
         body.rowconfigure(0, weight=1)
         body.columnconfigure((0, 1), weight=1, uniform="welcome")
-        for column, heading, caption in (
-            (0, "Compare two files", "Choose expected and observed values. Use flat JSON or one name = value per line in text files."),
-            (1, "From the terminal", "Try the CLI with a sample. Open the saved JSON here to review it or check it again in a script."),
-        ):
-            card = ui.card_frame(body, padx=22, pady=22)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0, 7) if column == 0 else (7, 0))
-            ui.label(card, heading, 19, weight="bold").pack(anchor="w")
-            ui.label(card, caption, 14, ui.muted, wraplength=350, justify="left").pack(anchor="w", pady=(8, 16))
-            panel = tk.Frame(card, bg=ui.soft, padx=12, pady=12)
-            panel.pack(fill="x")
-            if column == 0:
-                for label, value in (("Expected", "email alerts = On"), ("Observed", "email alerts = Off")):
-                    row = tk.Frame(panel, bg=ui.soft)
-                    row.pack(fill="x", pady=3)
-                    ui.label(row, label, 13, ui.blue, "bold", width=11, anchor="w").pack(side="left")
-                    ui.label(row, value, 14).pack(side="left")
-                buttons = tk.Frame(card, bg=ui.card)
-                buttons.pack(fill="x", pady=18)
-                ui.button(buttons, "Choose files", self.compare_files, True).pack(side="left", padx=(0, 8))
-                ui.button(buttons, "Try examples", self.examples).pack(side="left", padx=0)
-            else:
-                for cmd in ("sample -o example.json", "check example.json --json"):
-                    ui.label(panel, f"CyberSnipe cases {cmd}", 13, ui.blue).pack(anchor="w", pady=3)
-                ui.label(card, "Use your launcher's filename in place of CyberSnipe. See Guide for more commands.",
-                         13, ui.muted, wraplength=340, justify="left").pack(anchor="w", pady=18)
+
+        def column(index, heading, symbol, caption, hint):
+            card = ui.card_frame(body, padx=20, pady=16)
+            card.grid(row=0, column=index, sticky="nsew", padx=(0, 7) if index == 0 else (7, 0))
+            ui.surface.heading(ui, card, heading, symbol)
+            ui.label(card, caption, 14, ui.muted, wraplength=330, justify="left").pack(anchor="w")
+            footer = tk.Frame(card, bg=ui.card)
+            footer.pack(side="bottom", fill="x")
+            ui.label(card, hint, 13, ui.muted, wraplength=340, justify="left").pack(
+                side="bottom", anchor="w", pady=(0, 10))
+            panel = ui.surface.card(card, ui.page, radius=12, padx=14, pady=8)
+            panel.pack(fill="both", expand=True, pady=10)
+            return panel, footer
+
+        def example(panel, label, color, index):
+            if index:
+                tk.Frame(panel, height=1, bg=ui.edge).pack(fill="x")
+            row = tk.Frame(panel, bg=ui.page)
+            row.pack(fill="x", pady=3, expand=True)
+            ui.label(row, label, 12, color, "bold").pack(anchor="w", pady=(0, 3))
+            return row
+
+        files, buttons = column(0, "Compare two files", "folder",
+                                "Choose the expected values first, then the values you observed.",
+                                "Use flat JSON files or plain text files with one name = value pair per line.")
+        for i, (label, value, ink) in enumerate((("Expected", "On", ui.green), ("Observed", "Off", ui.amber))):
+            row = example(files, label, ui.muted, i)
+            ui.label(row, value, 14, ink, "bold").pack(side="right")
+            ui.label(row, "Email alerts", 14).pack(side="left")
+        ui.button(buttons, "Choose files", self.compare_files, True, side="left", padx=0)
+        ui.button(buttons, "Try examples", self.examples, side="left")
+
+        terminal, note = column(1, "From the terminal", "report",
+                                "Create a sample case, then check it from your terminal.",
+                                "Use your launcher’s filename in place of CyberSnipe. Open example.json to review it here.")
+        for i, (label, cmd) in enumerate((("Create", "sample -o example.json"), ("Check", "check example.json --json"))):
+            row = example(terminal, label, ui.blue, i)
+            line = ui.label(row, f"CyberSnipe cases {cmd}", wraplength=330, justify="left")
+            line.configure(font=(ui.mono, -12))
+            line.pack(anchor="w")
+        ui.label(note, "See Guide for more commands.", 13, ui.muted).pack(anchor="w", pady=11)
 
     def draw(self, top):
         ui = self.ui
         ui.button(top, "New case", lambda: editor(self), True)
         ui.button(top, "Open", self.load)
         if self.active is None:
-            ui.surface.landscape(ui, ui.panel, "Compare two sets of values",
-                                 "A case records what you expected, what you saw and why it matters.",
+            ui.label(top, "Offline cases", 21, weight="bold").pack(side="left")
+            ui.surface.landscape(ui, top.master, "Compare two sets of values",
+                                 "Record what you expected, what you saw and why it matters.",
                                  height=104).pack(fill="x", padx=22)
         else:
             single = len(self.book.ids) == 1
@@ -205,8 +222,8 @@ class Cases:
                 if self.project_dirty or self.unsaved:
                     message = "Unsaved changes" if self.unsaved else "History not saved"
                     ui.label(top, message, 13, ui.amber).pack(side="left", padx=14)
-        ui.label(ui.panel, self.notice, 13, ui.muted, wraplength=810, justify="left").pack(side="bottom", anchor="w", padx=24, pady=(0, 15))
-        body = tk.Frame(ui.panel, bg=ui.page)
+        ui.label(top.master, self.notice, 13, ui.muted, wraplength=810, justify="left").pack(side="bottom", anchor="w", padx=24, pady=(0, 15))
+        body = tk.Frame(top.master, bg=ui.page)
         body.pack(fill="both", expand=True, padx=22, pady=16)
         if self.active is None:
             self.welcome(body)
@@ -214,25 +231,27 @@ class Cases:
         if len(self.book.ids) == 1:
             self.details(body)
             return
-        left = ui.card_frame(body, width=278, padx=12, pady=14)
+        left = ui.card_frame(body, width=236, padx=14, pady=16)
         left.pack_propagate(False)
         left.pack(side="left", fill="y", padx=(0, 14))
         ui.label(left, "Search title, scope or tags", 13, ui.muted).pack(anchor="w", pady=(0, 4))
         search = tk.Entry(left, textvariable=self.query, bg=ui.soft, fg=ui.fg, insertbackground=ui.fg,
-                          font=(ui.family, -14), relief="flat")
-        search.pack(fill="x", ipady=4)
+                          font=(ui.family, -14), relief="flat", highlightthickness=1,
+                          highlightbackground=ui.edge, highlightcolor=ui.blue)
+        search.pack(fill="x", ipady=6)
         states = ttk.Combobox(left, textvariable=self.filter, state="readonly", values=(
             "All states", "Ready", "In review", "Needs evidence", "Matched", "Needs impact",
             "Changes requested", "Draft ready", "Extra observations"))
-        states.pack(fill="x", pady=7)
+        states.pack(fill="x", pady=(8, 14))
         summary = ui.label(left, "", 12, ui.muted)
         summary.pack(side="bottom", anchor="w", pady=(6, 0))
-        compare = ui.button(left, "Compare pending", self.run_pending)
+        compare = ui.button(left, "Compare pending", self.run_pending, side=None)
         listing = tk.Frame(left, bg=ui.card)
         listing.pack(fill="both", expand=True)
-        queue = tk.Listbox(listing, width=1, height=1, selectbackground=ui.soft, selectforeground=ui.blue,
+        queue = tk.Listbox(listing, width=1, height=1, selectbackground=ui.chip, selectforeground=ui.blue,
                            exportselection=False, fg=ui.fg, bg=ui.card, activestyle="none",
-                           font=(ui.family, -14), borderwidth=0, highlightthickness=0)
+                           font=(ui.family, -15), borderwidth=0, selectborderwidth=0,
+                           highlightthickness=1, highlightbackground=ui.card, highlightcolor=ui.blue)
         scroll = ttk.Scrollbar(listing, command=queue.yview)
         scroll.pack(side="right", fill="y")
         queue.configure(yscrollcommand=scroll.set)
@@ -241,8 +260,15 @@ class Cases:
         view.pack(fill="both", expand=True)
         records = [self.book.db.get_case(key) for key in self.book.ids]
         visible = []
+        displayed = object()
 
         def display():
+            nonlocal displayed
+            # Filtering often keeps the same case. Preserve its scroll position and selection.
+            key = self.active if visible else None
+            if key == displayed:
+                return
+            displayed = key
             for child in view.winfo_children():
                 child.destroy()
             if visible:
@@ -252,17 +278,21 @@ class Cases:
 
         def refresh(_=None):
             visible.clear()
-            queue.delete(0, "end")
             self.pending = []
+            state, query = self.filter.get(), self.query.get()
+            titles = []
             for case in records:
-                if self.filter.get() not in ("All states", case.status) or not matches(case.metadata, self.query.get()):
+                if state not in ("All states", case.status) or not matches(case.metadata, query):
                     continue
                 key = case.case_id
                 visible.append(key)
                 if case.status == "Ready":
                     self.pending.append(key)
                 title = case.metadata["fields"]["title"]
-                queue.insert("end", title if len(title) <= 30 else title[:29] + "…")
+                titles.append(title if len(title) <= 23 else title[:22] + "…")
+            queue.delete(0, "end")
+            if titles:
+                queue.insert("end", *titles)
             compare.pack_forget()
             if self.pending:
                 compare.configure(text=f"Compare pending ({len(self.pending)})")
@@ -292,7 +322,7 @@ class Cases:
         if state in ("Matched", "Draft ready"):
             return self.ui.green
         if state in ("Needs evidence", "Needs impact", "Changes requested", "Extra observations"):
-            return "#995000" if self.ui.light else "#ffbf77"
+            return self.ui.amber
         return self.ui.blue
 
     def details(self, parent):
@@ -304,14 +334,16 @@ class Cases:
         title = tk.Frame(card, bg=ui.card)
         title.pack(fill="x")
         status = "Ready for review" if case.status == "In review" else case.status
-        ui.label(title, status, 13, self.status_color(case.status), "bold").pack(side="right")
-        ui.label(title, fields["title"], 18, weight="bold").pack(side="left", padx=(0, 8))
-        ui.label(card, "Scope   ·   " + fields["scope"], 13, ui.muted).pack(anchor="w", pady=(4, 6))
+        badge = ui.surface.card(title, ui.soft, radius=10, padx=12, pady=5)
+        badge.pack(side="right")
+        ui.label(badge, status, 12, self.status_color(case.status), "bold").pack()
+        ui.label(title, fields["title"], 20, weight="bold", anchor="w").pack(side="left", padx=(0, 8))
+        ui.label(card, "Scope   ·   " + fields["scope"], 13, ui.muted).pack(anchor="w", pady=(4, 12))
         tools = tk.Frame(card, bg=ui.card)
-        tools.pack(fill="x", pady=(0, 8))
+        tools.pack(fill="x", pady=(0, 12))
         for name, action in (("History", self.history), ("Save template", lambda: self.save_collection(True)),
                              ("Compare files", self.compare_files)):
-            ui.button(tools, name, action).pack(side="left", padx=(0, 6))
+            ui.button(tools, name, action, side="left", padx=(0, 6))
         actions = tk.Frame(card, bg=ui.card)
         actions.pack(fill="x", side="bottom", pady=(12, 0))
         if case.status == "In review":
@@ -323,9 +355,11 @@ class Cases:
             ui.button(actions, "Run comparison", self.run, True)
         ui.button(actions, "Edit", lambda: editor(self, fields, editing=True))
         ui.button(actions, "Save inputs", self.write)
-        text = tk.Text(card, bg=ui.card, fg=ui.fg, font=(ui.family, -14), wrap="word", width=1, height=1,
-                       borderwidth=0, highlightthickness=0, spacing3=3)
-        bar = ttk.Scrollbar(card, command=text.yview)
+        inset = ui.surface.card(card, ui.page, radius=12, padx=14, pady=12)
+        inset.pack(fill="both", expand=True)
+        text = tk.Text(inset, bg=ui.page, fg=ui.fg, font=(ui.family, -14), wrap="word", width=1, height=1,
+                       borderwidth=0, highlightthickness=0, spacing3=4)
+        bar = ttk.Scrollbar(inset, command=text.yview)
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)

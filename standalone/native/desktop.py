@@ -1,6 +1,7 @@
 """A local-only desktop session for the standalone private beta."""
 
 from datetime import datetime, timezone
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -396,7 +397,6 @@ class Desktop:
 
     def __init__(self, root, workspace, mode=None):
         _load_tk()
-        from case_view import Cases
         import surface
         self.surface = surface
         self.motion = surface.motion_enabled()
@@ -438,6 +438,7 @@ class Desktop:
         root.tk.call("tk", "appname", "CyberSnipe")
         width = min(1152, root.winfo_screenwidth() - 32)
         height = min(790, root.winfo_screenheight() - 84)
+        self.initial_width = width
         root.geometry(f"{width}x{height}")
         root.minsize(min(width, 960), min(height, 630))
         self.icon = self._image("icon.png")
@@ -445,7 +446,6 @@ class Desktop:
             self.logo = self.icon.subsample(2)
         except Exception:
             self.logo = self.icon
-        self.scene = self._image("scene.png")
         try:
             surface.window_icon(root, self.icon)
         except tk.TclError:
@@ -454,10 +454,11 @@ class Desktop:
         self.panel.pack(fill="both", expand=True)
         root.bind("<F5>", lambda _: self.refresh())
         root.bind("<Control-r>", lambda _: self.refresh())
-        self.cases = Cases(self)
         self.page_name = "autonomy"
         self._drawn_page = None
-        self._header = self._header_key = None
+        self._header = self._toolbar = self._footer = self._header_key = None
+        self._offsets = {}
+        self._empty_views = {}
         self._theme_light = None
         self._scroll_offset = 0
         self.status = {}
@@ -488,18 +489,23 @@ class Desktop:
         self._setup_lane_vars = {}
         self._setup_platform_vars = {}
         self.note = None
-        if self.mode == "live":
-            self.cases.visible = False
         root.protocol("WM_DELETE_WINDOW", self.close)
         # A toplevel binding also receives every child destruction during navigation.
         self.panel.bind("<Destroy>", lambda _: self._on_destroy(), add="+")
-        if self.mode == "demo":
-            self.draw()
-        else:
-            self.draw()
+        self.draw()
+        if self.mode == "live":
             if self._drawn_page != "welcome":
-                self._queue_snapshot()
+                self._queue_snapshot(delay=self.surface.FRAME_MS)
             self._schedule_refresh()
+
+    @cached_property
+    def cases(self):
+        from case_view import Cases
+        return Cases(self)
+
+    @cached_property
+    def scene(self):
+        return self._image("scene.png")
 
     def _image(self, name):
         try:
@@ -861,7 +867,7 @@ class Desktop:
         self.status = self._read_status(self.workspace)
         return self.status
 
-    def _queue_snapshot(self):
+    def _queue_snapshot(self, delay=50):
         """Let Tk finish the first paint and coalesce rapid tab switches."""
         if self._navigation_id is not None:
             self.root.after_cancel(self._navigation_id)
@@ -872,7 +878,7 @@ class Desktop:
             if revision == self._revision and self.page_name in ("autonomy", "findings", "health"):
                 self._request_snapshot()
 
-        self._navigation_id = self.root.after(50, begin)
+        self._navigation_id = self.root.after(delay, begin)
 
     def _request_snapshot(self):
         """One outstanding read at most. Only the Tk thread handles UI state."""
@@ -922,7 +928,7 @@ class Desktop:
                     self.draw()
 
         threading.Thread(target=read, name="desktop-status", daemon=True).start()
-        self._poll_id = self.root.after(32, collect)
+        self._poll_id = self.root.after(16, collect)
 
     def _status_signature(self):
         status = self.status if isinstance(self.status, dict) else {}
@@ -985,8 +991,10 @@ class Desktop:
             },
             "log_tail": status.get("log_tail"),
         }
-        if self.page_name == "health":
-            # Changes to activity logs, phases and task lists do not change the Health page.
+        if self.page_name == "findings":
+            stable = {"findings": stable["findings"], "initialized": stable["initialized"]}
+        elif self.page_name == "health":
+            # Changes to activity logs and task lists do not change the Health page.
             stable["campaign"] = {"running": campaign.get("running")}
             for field in ("log_tail", "recent_tasks", "tasks_by_status", "findings", "roles",
                           "tasks_total", "cases_total", "leads_total", "programs_total",
@@ -1092,46 +1100,75 @@ class Desktop:
         page = self.page_name if self._initialized() else "welcome"
         previous_page = self._drawn_page
         self.entering_page = page != previous_page
-        self._scroll_offset = canvas.canvasy(0) if canvas and not self.entering_page else 0
+        header_key = self.workspace, self.light
+        if self._header_key and self._header_key[0] != self.workspace:
+            self._offsets.clear()
+        elif canvas and previous_page:
+            self._offsets[previous_page] = canvas.canvasy(0)
+        self._scroll_offset = self._offsets.get(page, 0)
         self._drawn_page = page
         self._draft.detach()
-        header_key = (self.workspace, self.light, bool(self._draft.edits) and page != "setup")
         if header_key != self._header_key or page == "welcome":
-            self._header = None
+            self._header = self._toolbar = self._footer = None
+            self._empty_views.clear()
+        # Only static landing views can be parked. Never retain editors, results or controls
+        # that depend on a status snapshot once their page is left.
+        if ((page == "cases" and self.cases.active is not None)
+                or (page == "findings" and self.status.get("findings"))):
+            self._empty_views.pop(page, None)
         for child in self.panel.winfo_children():
-            if child is not self._header:
+            if child in self._empty_views.values():
+                child.pack_forget()
+            elif child not in (self._header, self._toolbar, self._footer):
                 child.destroy()
-        self.note = None
         self._autonomy_widgets = None
         self._autonomy_structure_key = None
         self._apply_theme()
-        self.panel.configure(bg=self.page)
+        if self._header is None:
+            self.panel.configure(bg=self.page)
+            self.note = None
         if page == "welcome":
             self._draw_onboarding()
-            try:
-                self._last_status_sig = self._status_signature()
-            except Exception:
-                pass
+            self._last_status_sig = None
             return
         if self._header is None:
-            self._header = self._live_header()
+            self._header = self.surface.Navigation(self, _version())
+            self._tabs = self._header.tabs
             self._header_key = header_key
+            self._toolbar = self._live_toolbar()
+            self._footer = self._live_footer()
         elif self.entering_page:
-            self._tabs[previous_page].select(self, False)
-            self._tabs[page].select(self, True)
-        if self.page_name == "cases":
-            self.cases.visible = True
-            actions = tk.Frame(self.panel, bg=self.page)
+            self._header.select(page)
+        if self.entering_page or not self._breadcrumb["text"]:
+            self._breadcrumb.configure(text=page.capitalize())
+        self._unsaved.configure(text="Unsaved Setup edits" if self._draft.edits and page != "setup" else "")
+        if page == "cases":
+            self._footer.pack_forget()
+            if page in self._empty_views:
+                self._empty_views[page].pack(fill="both", expand=True)
+                return
+            body = tk.Frame(self.panel, bg=self.page)
+            body.pack(fill="both", expand=True)
+            if self.cases.active is None:
+                self._empty_views[page] = body
+            actions = tk.Frame(body, bg=self.page)
             actions.pack(fill="x", padx=22, pady=(0, 8))
             self.button(actions, "Guide", self.quick_start)
             self.cases.draw(actions)
             return
-        self.cases.visible = False
-        self._live_footer()
+        if not self._footer.winfo_manager():
+            self._footer.pack(side="bottom", fill="x", padx=22, pady=(6, 10))
+        if page == "health":
+            self._footer_links.pack_forget()
+        elif not self._footer_links.winfo_manager():
+            self._footer_links.pack(side="right", before=self.note)
         if not self.status and self.page_name != "setup":
-            inner = self._scrollable_page()
-            self.surface.landscape(self, inner, "Checking workspace…",
-                                   "You can open Setup or Cases while checks finish.").pack(fill="x")
+            # Keep the placeholder light enough to paint before the first snapshot arrives.
+            loading = tk.Frame(self.panel, bg=self.page)
+            loading.pack(fill="x", padx=28, pady=24)
+            self.label(loading, "Checking workspace…", 24, weight="bold").pack(anchor="w")
+            self.label(loading, "You can open Setup or Cases while checks finish.", 14,
+                       self.muted).pack(anchor="w", pady=(8, 0))
             self._last_status_sig = None
             return
         if self.page_name == "findings":
@@ -1148,41 +1185,26 @@ class Desktop:
         except Exception:
             self._last_status_sig = None
 
-    def _live_header(self):
-        header = tk.Frame(self.panel, bg=self.page)
-        header.pack(fill="x")
-        top = tk.Frame(header, bg=self.page)
-        top.pack(fill="x", padx=22, pady=(12, 4))
-        self.surface.brand(self, top)
-        self.button(top, "Setup guide", self.guide)
-        self.button(top, "Refresh", self.refresh)
-        self.button(top, "Dark mode" if self.light else "Light mode", self.switch)
+    def _live_toolbar(self):
+        row = tk.Frame(self.panel, bg=self.page)
+        row.pack(fill="x", padx=22, pady=(13, 13))
+        self.button(row, "About & Feedback", self.about)
+        self.button(row, "Refresh", self.refresh)
+        self.button(row, "Dark mode" if self.light else "Light mode", self.switch)
         name = self.workspace.name or str(self.workspace)
-        self.label(top, "  /   " + (name if len(name) <= 26 else name[:24] + "…"), 13,
-                   self.muted).pack(side="left", padx=10)
-        nav = tk.Frame(header, bg=self.page)
-        nav.pack(fill="x", padx=22, pady=(6, 12))
-        self._tabs = {}
-        for key, title in (("autonomy", "Autonomy"), ("findings", "Findings"), ("setup", "Setup"),
-                           ("health", "Health"), ("cases", "Cases")):
-            self._tabs[key] = self._nav_item(nav, key, title)
-        self.button(nav, "About & Feedback", self.about)
-        if self._draft.edits and self.page_name != "setup":
-            self.label(nav, "Unsaved Setup edits", 13, self.amber).pack(side="right", padx=8)
-        return header
-
-    def _nav_item(self, parent, key, title):
-        item = self.surface.Pill(self, parent, title, lambda: self._show_page(key),
-                                 self.page_name == key, compact=True)
-        item.pack(side="left", padx=(0, 7))
-        return item
+        self.label(row, name if len(name) <= 22 else name[:20] + "…", 14, self.muted).pack(side="left")
+        self.label(row, " / ", 14, self.muted).pack(side="left", padx=6)
+        self._breadcrumb = self.label(row, "", 14, weight="bold")
+        self._breadcrumb.pack(side="left")
+        self._unsaved = self.label(row, "", 12, self.amber)
+        self._unsaved.pack(side="right", padx=(0, 6))
+        return row
 
     def _show_page(self, name):
         if self._drawn_page == name:
             return
         self._revision += 1
         self.page_name = name
-        self.cases.visible = name == "cases"
         if name in ("autonomy", "findings", "health"):
             self._sync_threads()
         if name == "autonomy" and self.status.get("ready"):
@@ -1194,14 +1216,13 @@ class Desktop:
 
     def _live_footer(self):
         footer = tk.Frame(self.panel, bg=self.page)
-        footer.pack(side="bottom", fill="x", padx=22, pady=(6, 10))
-        if self.page_name != "health":
-            self.button(footer, "Licenses", self.notices)
-            self.button(footer, "Maintenance page", self.browser)
-        self.note = self.label(footer, self._note_text or "Public submission always requires your approval.", 12, self.muted)
-        self.label(footer, "v" + _version(), 12, self.muted).pack(side="right")
-        self.note.configure(wraplength=560, justify="left")
+        self._footer_links = tk.Frame(footer, bg=self.page)
+        self.button(self._footer_links, "Licenses", self.notices)
+        self.button(self._footer_links, "Maintenance page", self.browser)
+        self.note = self.label(footer, self._note_text or "Public submission always requires your approval.",
+                               12, self.muted, wraplength=505, justify="left")
         self.note.pack(side="left")
+        return footer
 
     def _draw_onboarding(self):
         self.surface.onboarding(self)
@@ -1236,16 +1257,13 @@ class Desktop:
             self._draft.detach()
             self._draft.edits.clear()
             try:
-                book = self.cases.__dict__.get("book")
-                if book is not None:
-                    book.db.close()
+                cases = self.__dict__.pop("cases", None)
+                if cases is not None:
+                    cases.close()
             except Exception:
                 pass
             previous_page = getattr(self, "page_name", "autonomy")
             self.workspace = target
-            from case_view import Cases
-            self.cases = Cases(self)
-            self.cases.visible = False
             self.page_name = "setup" if previous_page == "setup" else "autonomy"
             self.selected_finding = None
             self.status = {}
@@ -1544,12 +1562,12 @@ class Desktop:
         else:
             self.label(message, "Campaign requirements", 16, self.amber, "bold").pack(anchor="w")
             for line in readiness.get("blockers", []):
-                self.label(message, "• " + line, 13, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
+                self.label(message, "• " + line, 13, self.muted, justify="left", wraplength=620).pack(anchor="w", pady=(2, 0))
             self.button(banner, "Open Setup", lambda: self._show_page("setup"), True)
             self.label(message, "You can use Cases offline without any API keys.", 12,
                        self.muted).pack(anchor="w", pady=(5, 0))
         for line in readiness.get("notes", []):
-            self.label(message, line, 11, self.muted, justify="left", wraplength=710).pack(anchor="w", pady=(2, 0))
+            self.label(message, line, 11, self.muted, justify="left", wraplength=620).pack(anchor="w", pady=(2, 0))
 
     def _autonomy_metric_items(self, status):
         status = status if isinstance(status, dict) else {}
@@ -1810,7 +1828,7 @@ class Desktop:
         counts = autonomy_view.task_counts(status)
         summary = autonomy_view.task_summary(status)
         color = self.amber if counts.get("failed") or counts.get("blocked") else self.muted
-        summary_label = self.label(tasks_card, summary, 12, color, wraplength=310, justify="left")
+        summary_label = self.label(tasks_card, summary, 12, color, wraplength=267, justify="left")
         summary_label.pack(anchor="w")
         tasks_text = tk.Text(tasks_card, height=9, width=56, bg=self.soft, fg=self.fg,
                              borderwidth=0, highlightthickness=0, wrap="word",
@@ -1939,9 +1957,13 @@ class Desktop:
         status = status if isinstance(status, dict) else {}
         findings = [item for item in (status.get("findings") if isinstance(status.get("findings"), list) else [])
                     if isinstance(item, dict)]
+        if not findings and "findings" in self._empty_views:
+            self._empty_views["findings"].pack(fill="both", expand=True, padx=22, pady=(0, 8))
+            return
         body = tk.Frame(self.panel, bg=self.page)
         body.pack(fill="both", expand=True, padx=22, pady=(0, 8))
         if not findings:
+            self._empty_views["findings"] = body
             self.surface.landscape(self, body, "Findings", "Public submission always requires your approval.").pack(
                 fill="x", pady=(0, 14))
             empty = self._card(body)
@@ -1958,7 +1980,7 @@ class Desktop:
         banner_row.pack(fill="x")
         self.button(banner_row, "Refresh", self.refresh, side="right", padx=(8, 0))
         self.label(banner_row, "Owner approval required before any public submission — CyberSnipe never submits autonomously.",
-                   12, self.amber, "bold", justify="left", wraplength=820).pack(side="left", fill="x", expand=True)
+                   12, self.amber, "bold", justify="left", wraplength=620).pack(side="left", fill="x", expand=True)
         columns = tk.Frame(body, bg=self.page)
         columns.pack(fill="both", expand=True)
         left = self._card(columns)
@@ -1966,9 +1988,10 @@ class Desktop:
         self.label(left, f"Findings  /  {len(findings)}", 14, self.muted, "bold").pack(anchor="w", pady=(0, 8))
         list_wrap = tk.Frame(left, bg=self.card)
         list_wrap.pack(fill="both", expand=True)
-        listing = tk.Listbox(list_wrap, width=48, height=18, selectbackground=self.soft, selectforeground=self.blue,
+        listing = tk.Listbox(list_wrap, width=33, height=18, selectbackground=self.chip, selectforeground=self.blue,
                              exportselection=False, fg=self.fg, bg=self.card, activestyle="none",
-                             font=(self.family, -12), borderwidth=0, highlightthickness=0)
+                             font=(self.family, -13), borderwidth=0, highlightthickness=1,
+                             highlightbackground=self.card, highlightcolor=self.blue)
         scroll = ttk.Scrollbar(list_wrap, command=listing.yview)
         listing.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -1999,9 +2022,9 @@ class Desktop:
         right = self._card(columns)
         right.pack(side="left", fill="both", expand=True)
         self.label(right, autonomy_view.safe_field(current.get("title") or "Untitled finding", 200),
-                   19, weight="bold", justify="left", wraplength=480).pack(anchor="w")
+                   19, weight="bold", justify="left", wraplength=415).pack(anchor="w")
         self.label(right, "Owner approval required before any public submission — CyberSnipe never submits autonomously.",
-                   12, self.amber, "bold", justify="left", wraplength=480).pack(anchor="w", pady=(8, 10))
+                   12, self.amber, "bold", justify="left", wraplength=415).pack(anchor="w", pady=(8, 10))
         fields = [
             ("Finding ID", current.get("finding_id")),
             ("Case ID", current.get("case_id")),
@@ -2012,7 +2035,8 @@ class Desktop:
             row = tk.Frame(right, bg=self.card)
             row.pack(fill="x", pady=2)
             self.label(row, name, 11, self.muted, "bold").pack(side="left")
-            self.label(row, autonomy_view.safe_field(value, 200) or "—", 12, self.fg).pack(side="left", padx=(10, 0))
+            self.label(row, autonomy_view.safe_field(value, 200) or "—", 12, self.fg,
+                       wraplength=318, justify="left").pack(side="left", padx=(10, 0))
         tk.Frame(right, height=1, bg=self.edge).pack(fill="x", pady=10)
         for name, value in autonomy_view.finding_chips(current):
             row = tk.Frame(right, bg=self.card)
@@ -2030,7 +2054,12 @@ class Desktop:
         outer.pack(fill="both", expand=True, padx=(22, 0), pady=(0, 8))
         canvas = tk.Canvas(outer, bg=self.page, highlightthickness=0)
         canvas.pack(fill="both", expand=True, padx=(0, 22))
-        scroll = ttk.Scrollbar(outer, command=canvas.yview)
+
+        def scroll_to(*args):
+            self.scroll.cancel()
+            canvas.yview(*args)
+
+        scroll = ttk.Scrollbar(outer, command=scroll_to)
 
         def update_scroll(first, last):
             # Keep the page aligned with the header even as its content grows.
@@ -2087,7 +2116,8 @@ class Desktop:
     def _checkbox(self, parent, text, variable, wraplength=760):
         return tk.Checkbutton(parent, text=text, variable=variable, bg=parent.cget("background"), fg=self.fg,
                               activebackground=parent.cget("background"), activeforeground=self.fg,
-                              selectcolor=self.card, highlightthickness=0, font=(self.family, -12),
+                              selectcolor=self.card, highlightthickness=1, highlightcolor=self.accent,
+                              highlightbackground=parent.cget("background"), font=(self.family, -12),
                               anchor="w", justify="left", wraplength=wraplength)
 
     def _page_setup(self, status):
@@ -2133,7 +2163,7 @@ class Desktop:
         card = self._card(inner)
         card.pack(fill="x", pady=(0, 14))
         workspace_header = self.surface.heading(self, card, "Workspace", "folder")
-        self.label(card, str(self.workspace), 14, self.fg, wraplength=840, justify="left").pack(anchor="w", pady=(0, 10))
+        self.label(card, str(self.workspace), 14, self.fg, wraplength=760, justify="left").pack(anchor="w", pady=(0, 10))
         row = tk.Frame(card, bg=self.card)
         row.pack(fill="x")
         self.button(row, "Change folder", self._choose_folder, side="left", padx=(0, 8))
@@ -2148,7 +2178,7 @@ class Desktop:
         self.button(header, "Add provider", self._add_provider_dialog, enabled=not editor.get("error"))
         self.label(card, "Offline work needs no keys. Cloud providers may require a key for assigned roles. "
                    "Saved keys stay in the workspace’s private .env file.", 13, self.muted,
-                   justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
+                   justify="left", wraplength=760).pack(anchor="w", pady=(2, 8))
         sample_routing = (not editor.get("error") and providers and hasattr(workspace_ui, "uses_example_routing")
                           and workspace_ui.uses_example_routing(self.workspace))
         if sample_routing:
@@ -2191,6 +2221,7 @@ class Desktop:
             self.label(top, status_text, 11, status_color, "bold").pack(side="right")
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(6, 0))
+            grid.columnconfigure((0, 3, 4), weight=1)
             local_var = tk.BooleanVar(value=bool(provider.get("local")))
             base_entry = self._entry(grid, provider.get("base_url") or "", width=24)
             type_entry = self._entry(grid, provider.get("type") or "", width=11)
@@ -2202,8 +2233,8 @@ class Desktop:
             self._field_label(grid, "Base URL").grid(row=0, column=0, sticky="w", padx=(0, 8))
             self._field_label(grid, "Type").grid(row=0, column=1, sticky="w", padx=(0, 8))
             self._field_label(grid, "Family").grid(row=0, column=2, sticky="w", padx=(0, 8))
-            self._field_label(grid, "API key env var (optional)").grid(row=0, column=3, sticky="w", padx=(0, 8))
-            self._field_label(grid, "API key (optional, saved to private .env)").grid(row=0, column=4, sticky="w")
+            self._field_label(grid, "Key variable (optional)").grid(row=0, column=3, sticky="w", padx=(0, 8))
+            self._field_label(grid, "API key (optional, private .env)").grid(row=0, column=4, sticky="w")
             base_entry.grid(row=1, column=0, sticky="ew", padx=(0, 8), pady=(2, 6))
             type_entry.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(2, 6))
             family_entry.grid(row=1, column=2, sticky="ew", padx=(0, 8), pady=(2, 6))
@@ -2229,7 +2260,7 @@ class Desktop:
             roles = {}
         elif roles:
             self.label(card, "Role assignments are saved here. Second opinion is optional; if configured, it requires at least two distinct non-reviewer model families.",
-                       13, self.muted, justify="left", wraplength=840).pack(anchor="w", pady=(2, 8))
+                       13, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(2, 8))
         self._setup_role_widgets = {}
         self._model_labels = {}
         ordered = [name for name in standard_roles if name in roles]
@@ -2258,6 +2289,7 @@ class Desktop:
                                wraplength=740, justify="left").pack(anchor="w", pady=(2, 0))
             grid = tk.Frame(box, bg=self.chip)
             grid.pack(fill="x", pady=(4, 0))
+            grid.columnconfigure(1, weight=1)
             current_provider = str(role.get("provider") or "")
             provider_var = tk.StringVar(value=current_provider)
             choices = [""] + list(provider_names)
@@ -2320,7 +2352,7 @@ class Desktop:
                        active_var).pack(anchor="w")
         self.label(card, "Warning: active testing is off by default. Only enable it with fresh scope and explicit "
                    "grants; public report submission still requires your approval.", 11, self.amber,
-                   justify="left", wraplength=900).pack(anchor="w", pady=(1, 4))
+                   justify="left", wraplength=760).pack(anchor="w", pady=(1, 4))
         self._checkbox(card, "Pause scheduled cron jobs (safe default)", paused_var).pack(anchor="w")
         numbers = tk.Frame(card, bg=self.card)
         numbers.pack(fill="x", pady=(8, 4))
@@ -2463,7 +2495,8 @@ class Desktop:
         pending = []
         if self._draft.edits:
             pending.append("Setup edits")
-        if self.cases.unsaved or self.cases.project_dirty:
+        cases = self.__dict__.get("cases")
+        if cases and (cases.unsaved or cases.project_dirty):
             pending.append("cases or comparison history")
         return not pending or messagebox.askyesno(
             "Discard changes?", "You have unsaved " + " and ".join(pending) +
@@ -2944,7 +2977,7 @@ class Desktop:
         diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
         self.surface.heading(self, diag_card, "Configuration checks", "pulse")
         self.label(diag_card, "These checks include optional integrations. Cases run offline without keys or job files.",
-                   13, self.muted, justify="left", wraplength=385).pack(anchor="w", pady=(0, 8))
+                   13, self.muted, justify="left", wraplength=355).pack(anchor="w", pady=(0, 8))
         if not only_integrations:
             counts = tk.Frame(diag_card, bg=self.card)
             counts.pack(fill="x", pady=(4, 12))
@@ -2962,10 +2995,10 @@ class Desktop:
             level = str(item.get("level") or "warn")
             color = self.red if level == "fail" else self.amber if level == "warn" else self.green
             message = f"[{level.upper()}] {item.get('file', 'config')}: {item.get('message', '')}"
-            self.label(diag_card, message, 12, color, justify="left", wraplength=385).pack(anchor="w", pady=1)
+            self.label(diag_card, message, 12, color, justify="left", wraplength=355).pack(anchor="w", pady=1)
         for description in integration:
             self.label(diag_card, description, 13, self.muted, justify="left",
-                       wraplength=385).pack(anchor="w", pady=(4, 0))
+                       wraplength=355).pack(anchor="w", pady=(4, 0))
         missing_env = status.get("missing_env")
         if integration or (isinstance(missing_env, list) and missing_env):
             def show_details():
@@ -2978,7 +3011,7 @@ class Desktop:
             self.button(diag_card, "Integration details", show_details, side=None).pack(anchor="w", pady=(8, 0))
         if status.get("error"):
             self.label(diag_card, "Status unavailable. Check workspace access and refresh.", 13, self.amber,
-                       justify="left", wraplength=385).pack(anchor="w", pady=(8, 0))
+                       justify="left", wraplength=355).pack(anchor="w", pady=(8, 0))
 
 
 def main():
@@ -3054,7 +3087,8 @@ def main():
                 app.stop_event.set()
             app.campaign_thread.join(timeout=1.0)
         try:
-            app.cases.close()
+            if "cases" in app.__dict__:
+                app.cases.close()
         except Exception:
             pass
         app.stop_server()

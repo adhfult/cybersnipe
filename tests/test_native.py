@@ -1457,6 +1457,80 @@ def test_landscape_resizes_and_cancels_motion_on_navigation():
 
 
 @pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_flight_wings_change_direction_and_stay_in_bounds():
+    import math
+    from standalone.native.surface import _pose
+
+    for cover, left, right, height in ((True, 101, 259, 404), (False, 490, 766, 104)):
+        def pose(phase):
+            return _pose(phase, cover, left, right, height)
+
+        # Measure the wing relative to its shoulder, independent of the flight path.
+        up, down = pose(0)[-2], pose(math.pi / 16)[-2]
+        assert up[0][1] < up[2][1] and down[0][1] > down[2][1]
+        assert pose(math.pi / 2)[0][1][0] > pose(3 * math.pi / 2)[0][1][0]
+        for step in range(240):
+            for part in pose(step * math.tau / 240):
+                for x, y in part:
+                    assert (0 if cover else left - 40) < x < (360 if cover else right + 40)
+                    assert 0 < y < height
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_flight_reuses_parts_and_stops_when_hidden_or_paused():
+    from types import SimpleNamespace
+    import tkinter as tk
+    from standalone.native import surface
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    errors = []
+    root.report_callback_exception = lambda *args: errors.append(args)
+    try:
+        ui = SimpleNamespace(motion=True)
+        viewport = tk.Canvas(root, width=820, height=200, scrollregion=(0, 0, 820, 900))
+        viewport.pack()
+        body = tk.Frame(viewport, width=820, height=900)
+        viewport.create_window(0, 0, window=body, anchor="nw")
+        sky = tk.Canvas(body, highlightthickness=0)
+        sky.place(x=0, y=0, width=820, height=104)
+        flight = surface._Flight(ui, sky, text_edge=450)
+        root.update()
+        parts = sky.find_withtag("bird")
+        start = sky.coords(parts[0])
+        assert flight.job is not None
+        root.after(120, root.quit)
+        root.mainloop()
+        assert sky.find_withtag("bird") == parts and sky.coords(parts[0]) != start
+        assert sky.bbox("bird")[0] > 450
+        sky.event_generate("<Button-1>")
+        assert ui.flight_paused and flight.job is None
+        sky.focus_force()
+        root.update()
+        sky.event_generate("<space>")
+        assert not ui.flight_paused and flight.job
+        viewport.yview_moveto(.5)
+        root.update()
+        assert flight.job is None
+        viewport.yview_moveto(0)
+        root.update()
+        assert flight.job
+        sky.place_forget()
+        root.update()
+        assert flight.job is None
+        sky.place(x=0, y=0, width=820, height=104)
+        root.update()
+        assert flight.job
+        sky.destroy()
+        assert flight.job is None
+        assert not errors
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
 def test_form_draft_tracks_only_edited_fields_and_clears_one_section():
     import tkinter as tk
     from standalone.native.surface import FormDraft
@@ -1751,3 +1825,129 @@ def test_quick_tab_changes_coalesce_and_cancel_stale_reads():
     app.page_name = "cases"
     pending.popitem()[1]()
     app._request_snapshot.assert_called_once()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_surface_spring_keeps_velocity_and_tracks_elapsed_time():
+    from standalone.native.surface import spring
+
+    position, velocity = spring(0, 0, 1, .04)
+    assert 0 < position < 1 and velocity > 0
+    assert spring(position, velocity, 1, .04) == pytest.approx(spring(0, 0, 1, .08))
+    # Retarget while moving. The control initially coasts, then reverses.
+    x, v = spring(position, velocity, 0, .001)
+    assert x > position and 0 < v < velocity
+    x, v = spring(x, v, 0, .3)
+    assert 0 < x < .001 and -.03 < v < 0
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_desktop_rail_keyboard_scroll_and_compact_layout(tmp_path, monkeypatch):
+    import tkinter as tk
+    from types import SimpleNamespace
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    monkeypatch.syspath_prepend(str(ROOT / "standalone/native"))
+    import desktop
+    monkeypatch.setitem(sys.modules, "workspace_ui", SimpleNamespace(
+        workspace_initialized=lambda _: True,
+        build_provider_editor_state=lambda _, **kwargs: {"providers": [], "roles": {}},
+        read_pipeline=lambda _: {}, read_platforms=lambda _: {}))
+    monkeypatch.setattr(desktop.Desktop, "_schedule_refresh", lambda self: None)
+    monkeypatch.setattr(desktop.Desktop, "_queue_snapshot", lambda self, **kwargs: None)
+    monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
+    errors = []
+    root.report_callback_exception = lambda *args: errors.append(args)
+    try:
+        ui = desktop.Desktop(root, tmp_path, mode="live")
+        root.geometry("960x630")
+        root.update()
+        rail, toolbar = ui._header, ui._toolbar
+        assert rail.compact and "cases" not in vars(ui) and "scene" not in vars(ui)
+        first = ui._tabs["autonomy"]
+        first.focus_force()
+        root.update()
+        first.event_generate("<Down>")
+        root.update()
+        assert root.focus_get() == ui._tabs["findings"] and ui.page_name == "autonomy"
+        root.focus_get().event_generate("<Down>")
+        root.update()
+        root.focus_get().event_generate("<Return>")
+        root.update()
+        assert ui.page_name == "setup" and rail.current is ui._tabs["setup"]
+        assert rail.position == rail.current.index and rail.job is None
+        canvas = ui.scroll.canvas
+        canvas.yview_scroll(138, "units")
+        root.update()
+        assert canvas.canvasy(0) == 138
+        ui.status = {"ready": False}
+        ui._show_page("health")
+        root.update()
+        assert ui.scroll.canvas.canvasy(0) == 0
+        ui._show_page("setup")
+        root.update()
+        assert ui.scroll.canvas.canvasy(0) == 138
+        root.geometry("1152x790")
+        root.update()
+        assert not rail.compact and ui._header is rail and ui._toolbar is toolbar
+        assert root.focus_get() == ui._tabs["setup"]
+        assert "cases" not in vars(ui)
+        ui._show_page("cases")
+        root.update()
+        landing = ui._empty_views["cases"]
+        ui._show_page("findings")
+        root.update()
+        assert not landing.winfo_ismapped()
+        ui._show_page("cases")
+        root.update()
+        assert landing.winfo_ismapped() and ui._empty_views["cases"] is landing
+        ui.switch()
+        root.update()
+        assert not landing.winfo_exists() and "findings" not in ui._empty_views
+        assert not errors
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_scroll_ignores_nested_inputs_and_stops_on_unmap():
+    import tkinter as tk
+    from types import SimpleNamespace
+    from standalone.native.surface import Scroll
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    try:
+        scroll = Scroll(root, motion=True)
+        canvas = tk.Canvas(root, height=140, scrollregion=(0, 0, 300, 1000), highlightthickness=0)
+        canvas.pack()
+        body = tk.Frame(canvas, width=300, height=1000)
+        canvas.create_window(0, 0, window=body, anchor="nw")
+        editor = tk.Text(body, height=2)
+        editor.place(x=0, y=0)
+        field = tk.Entry(body)
+        field.place(x=0, y=700)
+        scroll.attach(canvas)
+        root.update()
+        scroll.wheel(SimpleNamespace(widget=editor, num=5))
+        assert scroll.page(SimpleNamespace(widget=editor), 1) is None
+        assert canvas.canvasy(0) == 0 and scroll.job is None
+        scroll.wheel(SimpleNamespace(widget=canvas, num=5))
+        assert 0 < canvas.canvasy(0) < 48 and scroll.job
+        canvas.pack_forget()
+        root.update()
+        assert scroll.job is None
+        canvas.pack()
+        root.update()
+        scroll.reveal(SimpleNamespace(widget=field))
+        root.update()
+        assert canvas.canvasy(0) < 700 < canvas.canvasy(canvas.winfo_height())
+        canvas.destroy()
+        assert scroll.canvas is None
+    finally:
+        root.destroy()
