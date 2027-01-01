@@ -1326,6 +1326,32 @@ def test_desktop_shell_identity_and_reduced_motion(monkeypatch):
 
 
 @pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_mac_motion_respects_appkit_and_explicit_reduction(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+    from standalone.native import surface
+
+    objc = Mock()
+    objc.objc_getClass.return_value = 101
+    objc.sel_registerName.side_effect = {b"accessibilityDisplayShouldReduceMotion": 102,
+                                         b"sharedWorkspace": 103}.__getitem__
+    objc.class_respondsToSelector.return_value = True
+    objc.objc_msgSend.side_effect = [104, True, 104, False]
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: objc)
+    monkeypatch.setattr(surface, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.delenv("CYBERSNIPE_REDUCED_MOTION", raising=False)
+    assert not surface.motion_enabled()
+    assert objc.objc_msgSend.call_args_list == [call(101, 103), call(104, 102)]
+    assert surface.motion_enabled()
+    objc.class_respondsToSelector.return_value = False
+    assert surface.motion_enabled()
+    monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
+    assert not surface.motion_enabled()
+    assert objc.objc_msgSend.call_count == 4
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
 def test_windows_icon_is_applied_to_actual_window_on_map(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock, call
@@ -1475,6 +1501,43 @@ def test_flight_wings_change_direction_and_stay_in_bounds():
                 for x, y in part:
                     assert (0 if cover else left - 40) < x < (360 if cover else right + 40)
                     assert 0 < y < height
+
+
+@pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")
+def test_flight_lands_at_the_original_pose_with_no_pending_timer():
+    from types import SimpleNamespace
+    import tkinter as tk
+    from standalone.native import surface
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+    try:
+        ui = SimpleNamespace(motion=True)
+        sky = tk.Canvas(root, width=360, height=404, highlightthickness=0)
+        sky.pack()
+        flight = surface._Flight(ui, sky, cover=True)
+        root.update()
+        ui.flight_time = 0
+        flight.paint()
+        start = [sky.coords(item) for item in flight.parts]
+        ui.flight_time = surface._CIRCUIT - .001
+        root.after(140, root.quit)
+        root.mainloop()
+        assert ui.flight_time == surface._CIRCUIT and flight.job is None
+        for item, points in zip(flight.parts, start):
+            assert sky.coords(item) == pytest.approx(points)
+        sky.configure(width=350)
+        sky.event_generate("<Motion>", x=3, y=3)
+        root.update()
+        assert flight.job is None and ui.flight_time == surface._CIRCUIT
+        sky.focus_force()
+        root.update()
+        sky.event_generate("<Return>")
+        assert flight.job and ui.flight_time == 0
+    finally:
+        root.destroy()
 
 
 @pytest.mark.skipif(find_spec("tkinter") is None, reason="host has no Tk module")

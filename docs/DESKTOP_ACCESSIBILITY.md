@@ -1,18 +1,18 @@
 # Desktop accessibility checks
 
-**Linux screen-reader support is blocked in the tested Tk environment.**
-The controls could receive keyboard focus, but Orca could not discover a
-CyberSnipe application tree. Changing the font or contrast cannot provide the
-missing control names, states and actions. Windows and macOS need separate
-validation. Do not claim screen-reader compatibility on the basis of keyboard
-tests. The [read-only terminal views](TERMINAL.md) offer a plain-text way
-to browse local cases or workspace health. They do not cover the entire GUI.
+**The Linux desktop passed six AT-SPI checks when run from source with
+AccessKit 0.7.0.** In the earlier run without AccessKit, AT-SPI found no
+CyberSnipe application node. Spoken output, braille, packaged builds,
+Windows and macOS remain unverified.
 
 ## Reproduce the Linux check
 
 Use a disposable Linux test account with no running Orca instance. The check
 needs Python 3 with Tk and PyGObject, GTK 3 and AT-SPI introspection, Orca,
-Xvfb, xauth, xdotool and dbus-run-session. Run from the repository root.
+Xvfb, xauth, xdotool and dbus-run-session. The `desktop` and `dev` extras
+include AccessKit 0.7.0 on Linux CPython x86-64 and aarch64. The bridge
+requires `DBUS_SESSION_BUS_ADDRESS`, which the test session supplies.
+Run from the repository root.
 
 ```sh
 python3 tools/check_desktop_atspi.py
@@ -25,32 +25,31 @@ existing workspace, start jobs or send diagnostics. Orca runs with speech
 and braille disabled. Its diagnostic log stays inside the temporary home.
 Never use a switch that replaces an existing screen reader.
 
-The positive control requires Orca to report focus on a GTK button and a
-separate AT-SPI client to discover a named control in that process. An Orca
-version that changes the English focus log may need an updated control check.
-A failed positive control is an inconclusive run. After the control passes,
-a missing application or named control on any tested view produces a nonzero
-exit. Even a successful check only establishes that some named control is
-available for that process at each checkpoint.
+The GTK control requires Orca and a separate AT-SPI client to identify
+the focused test button. The tool exits with 0 for a pass, 1 for an unmet
+accessibility requirement and 2 for an inconclusive run, including a failed
+GTK control.
 
 ## Observed results
 
 Debian 13 x86-64, Python 3.13.5, Tk 8.6.16, Orca 48.1, AT-SPI 2.56.2 and
 GTK 3.24.49, using the desktop source in Xvfb. The GTK control passed.
+AT-SPI found each named control in an accepted role and reported focus
+matching Tk on every view.
 
-| Screen | Focused Tk widget | AT-SPI result |
+| View | Named control | Accepted AT-SPI role |
 |---|---|---|
-| Welcome | Label-based button | No application node |
-| Commands | Entry | No application node |
-| Appearance | Read-only combobox | No application node |
-| Cases | Canvas navigation control | No application node |
-| Health | Canvas navigation control | No application node |
-| Privacy | Label-based reveal button | No application node |
+| Welcome | Create workspace | Push button |
+| Commands | Search commands | Entry or text |
+| Appearance | Text and control size | Combo box |
+| Cases | Try examples | Push button |
+| Health | View diagnostics | Push button |
+| Privacy | Reveal workspace | Push button |
 
-Even ordinary Tk input fields were absent. The separate [Qt comparison](DESKTOP_PERFORMANCE.md#toolkit-comparison)
-exposed a named, actionable button with the Qt bridge enabled. A toolkit
-change alone would still require semantic tables, focus management and
-validation on each supported OS. Neither experiment measured spoken output.
+An AT-SPI action opened **About & Feedback**. **Done** received focus and
+Escape returned focus to **About & Feedback** on Welcome. In Privacy, the
+tested control names and the fictional workspace marker were absent from
+the accessibility tree. A nonfatal `GetItems` cache warning occurred.
 
 ### Terminal fallback on Linux
 

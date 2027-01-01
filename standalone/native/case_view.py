@@ -257,10 +257,12 @@ class Cases:
         search = tk.Entry(left, textvariable=self.query, bg=ui.soft, fg=ui.fg, insertbackground=ui.fg,
                           font=(ui.family, -ui.px(14)), relief="flat", highlightthickness=1,
                           highlightbackground=ui.edge, highlightcolor=ui.blue)
+        search.accessible_name = "Search title, scope or tags"
         search.pack(fill="x", ipady=6)
         states = ttk.Combobox(left, textvariable=self.filter, state="readonly", values=(
             "All states", "Ready", self.status_label("In review"), "Needs evidence", "Matched", "Needs impact",
             "Changes requested", "Draft ready", "Extra observations"))
+        states.accessible_name = "Filter cases by status"
         states.pack(fill="x", pady=(8, 14))
         summary = ui.label(left, "", 12, ui.muted)
         summary.pack(side="bottom", anchor="w", pady=(6, 0))
@@ -273,6 +275,7 @@ class Cases:
                            highlightthickness=1, highlightbackground=ui.card, highlightcolor=ui.blue)
         scroll = ttk.Scrollbar(listing, command=queue.yview)
         scroll.pack(side="right", fill="y")
+        queue.accessible_name = "Cases"
         queue.configure(yscrollcommand=scroll.set)
         queue.pack(fill="both", expand=True)
         view = tk.Frame(body, bg=ui.page)
@@ -387,6 +390,7 @@ class Cases:
         text = tk.Text(inset, bg=ui.page, fg=ui.fg, font=(ui.family, -ui.px(14)), wrap="word", width=1, height=1,
                        borderwidth=0, highlightthickness=0, spacing3=4)
         bar = ttk.Scrollbar(inset, command=text.yview)
+        text.accessible_name = "Case details"
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)

@@ -66,6 +66,7 @@ def _actions(ui):
     yield "Hide workspace for screen sharing", f"{MOD}+Shift+P", "privacy screen", lambda: hide_workspace(ui)
     yield "Appearance & accessibility", f"{MOD}+,", "contrast motion size text zoom", lambda: appearance(ui)
     if ui.mode == "live" and ui._drawn_page != "welcome":
+        yield "Daily spend", "", "cost router usage providers price USD", ui.spend_details
         for key, name, _ in ui.surface._SECTIONS:
             yield "Open " + name, "", "navigate page", lambda page=key: ui._show_page(page)
     elif ui.mode == "demo":
@@ -85,6 +86,8 @@ def _actions(ui):
             yield ("Save all cases" if multiple else "Save with history"), "", "project", cases.save_collection
     yield "Switch to " + ("dark" if ui.light else "light") + " mode", "", "theme", ui.switch
     yield "Preview diagnostics", "", "performance report", lambda: ui.about(diagnostics=True)
+    if ui.mode == "live":
+        yield "Desktop diagnostic history", "", "timeline performance", lambda: ui.about(history=True)
     yield "About & Feedback", "", "version bug", ui.about
     yield "Setup guide", "F1", "help", ui.guide
     yield "Keyboard shortcuts", "", "help keys", lambda: shortcuts(ui)
@@ -111,6 +114,7 @@ def palette(ui):
     search = tk.Entry(win, bg=ui.soft, fg=ui.fg, insertbackground=ui.fg,
                       font=(ui.family, -ui.px(16)), bd=0, highlightthickness=2,
                       highlightcolor=ui.accent, highlightbackground=ui.edge)
+    search.accessible_name = "Search commands"
     search.pack(fill="x", padx=20, ipady=9)
     entries = tuple(_actions(ui))
     matches = []
@@ -122,6 +126,7 @@ def palette(ui):
     body.pack(fill="both", expand=True, padx=18, pady=10)
     box = ttk.Treeview(body, columns=("action", "shortcut"), show="", style="Commands.Treeview",
                        selectmode="browse", height=min(8, len(entries)))
+    box.accessible_name = "Commands"
     box.column("action", width=300, minwidth=100)
     box.column("shortcut", width=135, anchor="e", stretch=False)
     if len(entries) > 8:
@@ -209,6 +214,7 @@ def appearance(ui):
     panel.text("Display preferences apply across workspaces on this computer.")
     panel.text("Text and control size", accent=True)
     size = ttk.Combobox(panel.body, values=[f"{s}%" for s in SCALES], state="readonly", width=14)
+    size.accessible_name = "Text and control size"
     size.current(SCALES.index(ui.scale))
     size.pack(anchor="w", pady=(0, 10), ipady=2)
     flags = {}

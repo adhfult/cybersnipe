@@ -4,8 +4,8 @@
 
 In the desktop, open **About & Feedback → Diagnostics**. Select **Include
 session performance** to see the extra fields in the exact export preview.
-The checkbox starts off. The numbers stay in memory until you explicitly
-save or copy a report. Only fixed numeric fields enter this section. The
+The checkbox starts off. Measurements stay in memory unless you enable
+local history, save a report or copy a preview. Only fixed numeric fields enter this section. The
 sampler never records page names, file names, keystrokes, workspace data or
 free text.
 
@@ -29,7 +29,49 @@ the flag on normal exit or when you disable the check. A second concurrent
 window or an inaccessible marker omits the reading. When available,
 `previous_interruption` is 1 if the last monitored session did not mark a
 clean exit, otherwise 0. This cannot distinguish a crash from a force quit or
-power failure. No crash dump or session history is kept.
+power failure. This check alone keeps no crash dump or session history.
+
+## Optional desktop history
+
+Open **About & Feedback → History**, or search for **Desktop diagnostic history**
+in Commands. History starts off. You can preview the current session before
+choosing **Enable history**. That choice applies across workspaces for this
+computer account. The demonstration session never records history.
+
+- **Sample now** adds a snapshot of this session's measurements. No recurring
+  sample runs in the background.
+- **Up** and **Down** select a saved event. Press **Enter** to bring its details
+  into view. The timestamp is UTC to the minute. Session age measures time
+  since desktop startup. Unavailable readings appear as a dash.
+- **Clear** removes all entries and keeps recording enabled. Closing the window
+  immediately afterwards leaves the list empty. The next sample or monitored
+  launch starts a fresh list.
+- **Disable & erase** stops recording and deletes the history file. Both
+  deletion actions ask for confirmation.
+
+The file `~/.cybersnipe/desktop-history.json` contains up to 48 events,
+limited to 32 KiB. Entries age out after 14 days. Readers immediately omit
+expired entries and the next write removes them from disk. Each entry has
+a time, event type, session age in seconds and fixed numeric measurements
+from the table above. Enabling history saves the current session summary,
+including earlier timings from that session. Opening and closing CyberSnipe
+also save a summary. No identifiers, page names, workspace paths, settings,
+logs, keystrokes or case contents enter the timeline. Reports and clipboard
+previews never include the saved timeline. Treat local timestamps as private.
+
+An independent one-byte file, `~/.cybersnipe/desktop-history.lock`, limits
+recording to one window. A second window has read-only access. Reopen it
+after closing the first to resume recording. Normal shutdown and disabling
+history reset the lock byte to zero. A detected unclean exit appears as
+**After interruption** on the next monitored launch. Its measurements describe
+the new session. The history check is independent of the optional Appearance
+setting and the exported `previous_interruption` field.
+
+Opening the history file is deferred by 1.2 seconds unless you open the panel
+sooner. Short sessions and failures before this check can leave no trace.
+A missing, unreadable or malformed file never causes automatic recording.
+The reader rejects symlinks, oversized files, invalid fields and unprotected
+POSIX files. Keep the OS account and its local storage private.
 
 ## Reproduce a desktop comparison
 
@@ -53,7 +95,7 @@ The final two CPU samples use the Health page, first with the configured motion
 preference and then with the bird paused. `animated_processes` counts workers
 where the bird phase actually changed during the first sample. The second
 command waits eleven seconds before sampling to capture the idle state after
-animation suspension. Avoid moving the pointer during that test. The CPU figures
+the bird lands. Pointer movement no longer restarts the animation. The CPU figures
 exclude the display server. Keep the window visible and use the same display
 size, power settings, Python and Tk versions for each comparison.
 
@@ -87,8 +129,8 @@ The Windows runner had animations disabled. On macOS the median process CPU
 sample while the bird moved was 16.80% of a logical CPU and 2.33% when paused.
 The [previous run](https://github.com/adhfult/cybersnipe/actions/runs/53148905228)
 also measured higher CPU during motion. These 800 ms samples include work
-soon after navigation. Check a longer steady interval on a physical Mac
-before changing the animation. First Windows Cases reached 138.68 ms in
+soon after navigation. See the [matched motion comparison](#macos-animation-comparison)
+for the later change. First Windows Cases reached 138.68 ms in
 the slowest sample. Investigate the slow launches on actual devices too.
 
 Use the manual **Offline desktop measurements** workflow, or run these
@@ -147,6 +189,32 @@ measured a 564 ms median to welcome, 128 ms to first Cases, and warm p95s
 of 21.51 ms for Cases and 23.22 ms for Health. One return to Cases took
 122 ms. That variation is another reason to track outliers on real devices.
 
+## macOS animation comparison
+
+The bird lands after eight seconds of visible flight. Banners request
+20 frames per second and Welcome requests 30. Hidden, obscured and scrolled
+out banners stop scheduling frames. The desktop checks macOS Reduce Motion
+on startup.
+
+The [paired test](https://github.com/adhfult/cybersnipe/actions/runs/53152506115)
+compared the illustration in `653f8d4` with this change on one hosted Mac
+using the synthetic Health view. The runner opted out of animation. For this
+comparison the test fixture enabled motion on both revisions. Three fresh
+processes per block used five navigation rounds and a two-second CPU sample
+after one second of settling. Each active process showed a moving bird.
+
+| Block order | Median process CPU as a share of one logical core |
+| --- | ---: |
+| Earlier | 13.98% |
+| Updated | 9.50% |
+| Updated | 10.37% |
+| Earlier | 15.79% |
+
+After eleven seconds both revisions were idle. Two more processes per
+revision measured 0.34% earlier and 0.25% updated. The short windows and
+small sample make the idle difference inconclusive. These source measurements
+exclude the display server, launcher and background work.
+
 ## Toolkit comparison
 
 In the Git checkout, `experiments/desktop_ui/` contains matching Tk and
@@ -155,8 +223,7 @@ same fictional case. Over two runs Qt saved under 2 ms per median view
 switch and used about 39 MiB more peak memory. Startup ordering varied.
 Keep Tk for this beta while measuring full application workloads.
 
-Accessibility remains an open issue. In the isolated Linux AT-SPI check
-Qt exposed an actionable named button when its accessibility bridge was
-enabled. Tk exposed no application tree. This limits what we can claim
-about screen readers. Test actual builds with Orca, Narrator or NVDA, and
-VoiceOver before promising screen-reader support.
+In the isolated Linux AT-SPI check Qt exposed an actionable named button.
+The [Tk check with AccessKit](DESKTOP_ACCESSIBILITY.md) now verifies control
+names and focus on six views. Test actual builds with Orca, Narrator or NVDA,
+and VoiceOver before promising screen-reader support.

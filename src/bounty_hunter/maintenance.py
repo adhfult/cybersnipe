@@ -35,7 +35,9 @@ def _parser(*, status_only=False):
     health.add_argument("--record", action="store_true", help="save aggregate measurements locally")
     if status_only:
         return parser
-    command("browse", "explore health and recent samples in a read-only terminal", output=False)
+    browse = command("browse", "explore health and recent samples in a read-only terminal", output=False)
+    browse.add_argument("--plain", "--no-color", "--screen-reader", action="store_true",
+                        help="linear output without color or aligned columns")
     prune = command("prune", "preview removal of diagnostic samples only")
     prune.add_argument("--days", type=int, default=30)
     prune.add_argument("--apply", action="store_true")
@@ -55,16 +57,16 @@ def _parser(*, status_only=False):
     tick = command("tick", "run at most one due maintenance job")
     tick.add_argument("--dry-run", action="store_true")
     _job_options(schedule, configure, check)
-    dashboard = command("dashboard", "serve a read-only local dashboard", output=False)
-    dashboard.add_argument("--audit-head", help="last trusted checkpoint digest")
-    dashboard.add_argument("--keyring", action="store_true", help="require Linux Secret Service")
     _security_commands(command)
-    dashboard.add_argument("--port", type=int, default=0)
-    dashboard.add_argument("--available-version", help="version from a trusted local release notice")
     return parser
 
 
 def _security_commands(command):
+    dashboard = command("dashboard", "serve a read-only local dashboard", output=False)
+    dashboard.add_argument("--audit-head", help="last trusted checkpoint digest")
+    dashboard.add_argument("--keyring", action="store_true", help="require Linux Secret Service")
+    dashboard.add_argument("--port", type=int, default=0)
+    dashboard.add_argument("--available-version", help="version from a trusted local release notice")
     audit = command("audit", "compare or record a private security checkpoint")
     audit.add_argument("--expect", help="previous externally retained head or empty")
     audit.add_argument("--record", action="store_true")
@@ -191,60 +193,139 @@ def _schedule(args):
     return int(failed)
 
 
-def _recent_samples(workspace):
-    from .core import history
+_BROWSE_COMMANDS = {
+    "r": ("refresh", "Check workspace health again and leave history"),
+    "h": ("history", "Open the last 100 saved workspace checks"),
+    "t": ("desktop", "Read this user's opt-in desktop history"),
+    "u": ("spend", "Show today's workspace usage and cost by router"),
+    "#": ("detail NUMBER", "Show one record with measurements"),
+    "/": ("search [text]", "Find records by time, job, result or event"),
+    "d": ("runtime", "Show local versions and capabilities"),
+}
 
-    try:
-        samples = history.recent(resolve_workspace(workspace) / "state/diagnostics.sqlite3", 10)["samples"]
-    except INPUT_ERRORS:
-        print("History unavailable. Saved samples require a private POSIX history file.")
-        return
-    if not samples:
-        print("No recorded samples. Browsing never records checks.")
-        return
-    print("Recent checks (UTC, newest first)")
-    for sample in samples:
-        stamp = datetime.fromtimestamp(sample["recorded"], timezone.utc)
+
+def _recent_samples(ui, root, key):
+    from .terminal import Pages
+
+    if key == "t":
+        from .core.desktop_history import read_history
+
+        samples = read_history()
+        if not samples:
+            ui.say("No desktop events available. Desktop history is optional and local to this user.")
+            return
+    else:
+        from .core import history
+
+        try:
+            samples = history.recent(resolve_workspace(root) / "state/diagnostics.sqlite3", 100)["samples"]
+        except INPUT_ERRORS:
+            ui.say("History unavailable. Saved samples require a private POSIX history file.")
+            return
+        if not samples:
+            ui.say("No recorded samples. Browsing never records checks.")
+            return
+    return Pages(ui, samples)
+
+
+def _sample_label(sample):
+    if "kind" in sample:
+        timestamp = sample["at"]
+        label = f"{sample['kind']}  Session age {sample['age_s']} s"
+    else:
+        timestamp = sample["recorded"]
         health = "Healthy" if sample["healthy"] else "Needs attention"
-        print(f"{stamp:%Y-%m-%d %H:%M}  {sample['job']}  {health}  "
-              f"{sample['outcome']}  {sample['duration_ms']:.1f} ms")
+        label = f"{sample['job']}  {health}  {sample['outcome']}  {sample['duration_ms']:.1f} ms"
+    stamp = datetime.fromtimestamp(timestamp, timezone.utc)
+    return f"{stamp:%Y-%m-%d %H:%M}  {label}"
 
 
-def _health_view(root):
-    report = status(root)
+def _sample_detail(ui, sample):
+    if not sample:
+        ui.say("Choose a listed record number. Type l to see the page.")
+        return
+    ui.say(_sample_label(sample) + "  UTC", heading=True)
+    if "kind" in sample:
+        metrics = sample["metrics"]
+        if not metrics:
+            ui.say("No performance measurements for this event.")
+    else:
+        metrics = {key: sample[key] for key in ("cpu_ms", "rss_kib", "db_bytes", "pending")}
+    for label, value in metrics.items():
+        if value is not None:
+            ui.say(f"{label.replace('_', ' ')}  {value}")
+
+
+def _sample_view(pages, key, arg):
+    ui = pages.ui
+    desktop = "kind" in next(iter(pages.rows.values()))
+    title = "Desktop events" if desktop else "Workspace checks"
+    if key == "#":
+        _sample_detail(ui, pages.selected.get(arg))
+        return
+    if key == "s":
+        from collections import Counter
+
+        ui.say(f"{title}  /  Selected {len(pages.selected)} of {len(pages.rows)}", heading=True)
+        field = "kind" if desktop else "outcome"
+        for name, count in Counter(row[field] for row in pages.selected.values()).items():
+            ui.say(f"{name}  {count}")
+        return
+    if key in {"/", "c"}:
+        query = "" if key == "c" else arg
+        pages.select(lambda row: query in _sample_label(row).casefold())
+    ui.say("UTC, newest first. Number for details, n next, p previous, /text to search.")
+    for number, sample in pages.page(title, key):
+        label = f"Record {number}." if ui.linear else f"{number:>3}"
+        ui.say(f"{label}  {_sample_label(sample)}")
+
+
+def _health_view(ui, report):
     config, database = report["configuration"], report["database"]
     health = "Healthy" if report["healthy"] else "Needs attention"
-    print(f"{health}  /  {report['elapsed_ms']:.1f} ms")
-    print(f"Configuration  {config['failures']} failures, {config['warnings']} warnings")
-    print("Database  " + database["state"].replace("_", " "))
+    ui.say(f"{health}  /  {report['elapsed_ms']:.1f} ms", heading=True)
+    ui.say(f"Configuration  {config['failures']} failures, {config['warnings']} warnings")
+    ui.say("Database  " + database["state"].replace("_", " "))
     if "bytes" in database:
-        print(f"Size  {database['bytes']:,} bytes   Schema  {database['version']}")
-    return report["healthy"]
+        ui.say(f"Size  {database['bytes']:,} bytes   Schema  {database['version']}")
 
 
-def _browse(workspace):
+def _browse(args):
     if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout)):
         print("Browse needs an interactive terminal. Use status --json for redirected output.", file=sys.stderr)
         return 1
-    root = resolve_workspace(workspace)
-    print("Workspace health (read-only). Press Enter after each command.")
-    healthy = _health_view(root)
-    while True:
-        try:
-            command = input("r refresh, h history, d runtime, q quit > ").strip().casefold()
-        except EOFError:
-            break
-        if command == "r":
-            healthy = _health_view(root)
-        elif command == "h":
-            _recent_samples(root)
-        elif command == "d":
-            _print(_doctor(), False)
-        elif command == "q":
-            break
-        elif command != "?":
-            print("Unknown command. Choose one of the following keys.")
-    return int(not healthy)
+    from .terminal import Terminal
+
+    root = resolve_workspace(args.workspace)
+    ui = Terminal("Health", _BROWSE_COMMANDS, args.plain)
+    ui.start("r refresh, h workspace history, t desktop history, u spend, d runtime.")
+    report = status(root)
+    _health_view(ui, report)
+    pages = None
+    for key, arg in ui.actions():
+        if key == "d":
+            for label, value in _doctor().items():
+                ui.say(f"{label.replace('_', ' ')}  {value}")
+        elif key == "u":
+            from .core.spend import daily_report
+            for line in daily_report(root)["text"].splitlines():
+                if line:
+                    ui.say(line)
+        elif key == "r":
+            pages = None
+            report = status(root)
+            _health_view(ui, report)
+        elif key in {"h", "t"}:
+            pages = _recent_samples(ui, root, key)
+            if pages:
+                _sample_view(pages, "l", "")
+        elif pages:
+            _sample_view(pages, key, arg)
+        elif key in {"l", "s"}:
+            _health_view(ui, report)
+        else:
+            ui.say("Open h for workspace history or t for desktop history first.")
+    return int(not report["healthy"])
 
 
 def main(argv=None) -> int:
@@ -255,7 +336,7 @@ def main(argv=None) -> int:
     result = {"schema_version": 1, "operation": args.command, "at": now.isoformat()}
     try:
         if args.command == "browse":
-            return _browse(args.workspace)
+            return _browse(args)
         if args.command == "dashboard":
             from .dashboard import serve
             serve(resolve_workspace(args.workspace), args.port, args.available_version,

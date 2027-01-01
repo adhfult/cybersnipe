@@ -107,9 +107,10 @@ def cycles(entries):
 
 
 MAINTENANCE_MODULES = {
-    "bounty_hunter", "bounty_hunter.maintenance", "bounty_hunter.dashboard", "bounty_hunter.dashboard_view",
+    "bounty_hunter", "bounty_hunter.maintenance", "bounty_hunter.terminal",
+    "bounty_hunter.dashboard", "bounty_hunter.dashboard_view",
     *("bounty_hunter.core." + key for key in (
-        "diagnostics", "policy", "config", "settings", "config_io", "history", "routines", "capabilities",
+        "diagnostics", "policy", "config", "settings", "config_io", "history", "desktop_history", "spend", "routines", "capabilities",
         "schema", "recovery", "provenance", "plans", "reports", "checkpoint_chain", "checkpoints", "credentials",
     )),
 }

@@ -509,7 +509,10 @@ class Desktop:
         # A toplevel binding also receives every child destruction during navigation.
         self.panel.bind("<Destroy>", lambda _: self._on_destroy(), add="+")
         self.draw()
-        self.performance.ready()
+        self.performance.ready(history=self.mode == "live")
+        if sys.platform == "linux" and os.getenv("DBUS_SESSION_BUS_ADDRESS"):
+            from bounty_hunter import desktop_accessibility
+            self.accessibility = desktop_accessibility.install(self)
         if self.mode == "live":
             if self._drawn_page != "welcome":
                 self._queue_snapshot(delay=self.surface.FRAME_MS)
@@ -683,10 +686,18 @@ class Desktop:
         text.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         text.pack(fill="both", expand=True)
+        text.accessible_name = title
         text.insert("end", content)
         text.configure(state="disabled")
         window.bind("<Escape>", lambda _: window.destroy())
         text.focus_set()
+
+    def spend_details(self):
+        report = (self.status or {}).get("spend_report")
+        if not report:
+            from bounty_hunter.core.spend import daily_report
+            report = daily_report(self.workspace)
+        self._plain_window("CyberSnipe  ·  Daily spend", report["text"])
 
     def notices(self):
         content = "".join(
@@ -702,9 +713,9 @@ class Desktop:
     def support_report(self):
         return support_report(self.status, self.light)
 
-    def about(self, *, diagnostics=False):
+    def about(self, *, diagnostics=False, history=False):
         from case_dialogs import about
-        about(self, self.support_report(), show_diagnostics=diagnostics)
+        about(self, self.support_report(), show_diagnostics=diagnostics, show_history=history)
 
     def guide(self):
         self.surface.help_window(self, GUIDE)
@@ -899,6 +910,8 @@ class Desktop:
         else:
             status = dict(status)
             status.setdefault("workspace", str(workspace))
+        from bounty_hunter.core.spend import daily_report
+        status["spend_report"] = daily_report(workspace)
         return status
 
     def _fetch_status(self):
@@ -1012,7 +1025,7 @@ class Desktop:
             "leads_total": status.get("leads_total"),
             "programs_total": status.get("programs_total"),
             "programs_cash_paying": status.get("programs_cash_paying"),
-            "daily_spend_usd": status.get("daily_spend_usd"),
+            "daily_spend_usd": (status.get("spend_report") or {}).get("label", status.get("daily_spend_usd")),
             "database_state": (status.get("database") or {}).get("state")
             if isinstance(status.get("database"), dict) else status.get("database"),
             "recent_tasks": recent_tasks,
@@ -1645,17 +1658,14 @@ class Desktop:
             cases_value = f"{cases_total} / {leads}"
         else:
             cases_value = str(cases_total)
-        try:
-            spend = float(status.get("daily_spend_usd", 0) or 0)
-        except (TypeError, ValueError):
-            spend = 0.0
+        from bounty_hunter.core.spend import card as spend_card
         return [
             ("Cycle", cycle_value, self.fg),
             ("Programs tracked", str(programs_total), self.fg),
             ("Cash-paying", str(cash_paying), self.fg),
             ("Cases / leads" if leads is not None else "Cases", cases_value, self.fg),
             ("Findings", str(len(findings)), self.fg),
-            ("Daily spend (USD)", f"${spend:.2f}", self.fg),
+            ("Daily spend (USD)", spend_card(status), self.fg),
         ]
 
     def _autonomy_metrics(self, parent, status, widgets=None):
@@ -2986,10 +2996,7 @@ class Desktop:
         providers = status.get("providers") if isinstance(status.get("providers"), list) else []
         if any(isinstance(p, dict) and "referenced" in p for p in providers):
             providers = [p for p in providers if isinstance(p, dict) and p.get("referenced")]
-        try:
-            spend = float(status.get("daily_spend_usd", 0) or 0)
-        except (TypeError, ValueError):
-            spend = 0.0
+        from bounty_hunter.core.spend import card as spend_card
         inner = self._scrollable_page()
         self.surface.landscape(self, inner, "Workspace health",
                                "Local diagnostics, system status and reports.").pack(fill="x", pady=(0, 14))
@@ -2999,7 +3006,7 @@ class Desktop:
             ("Integrations", "Ready" if healthy else "Not ready", self.green if healthy else self.muted),
             ("Database", str(db_state), self.fg),
             ("Providers configured", f"{configured} / {len(providers)}", self.fg),
-            ("Daily spend (USD)", f"${spend:.2f}", self.fg),
+            ("Daily spend (USD)", spend_card(status), self.fg),
         ])
         panels = tk.Frame(inner, bg=self.page)
         panels.pack(fill="x", pady=(0, 14))
@@ -3029,6 +3036,7 @@ class Desktop:
         row.pack(fill="x")
         self.button(row, "Maintenance page", self.browser, True, side="left", padx=(0, 8))
         self.button(row, "View diagnostics", lambda: self.about(diagnostics=True), side="left", padx=(0, 8))
+        self.button(row, "Daily spend", self.spend_details, side="left", padx=(0, 8))
         self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
         diag_card = self._card(panels)
         diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))

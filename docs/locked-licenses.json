@@ -1,4 +1,9 @@
 {
+  "accesskit==0.7.0": {
+    "expression": "(Apache-2.0 OR MIT) AND BSD-3-Clause",
+    "hash": "sha256:49ecb2cef46251ae142c8b03d304ccfbf8ad97ece07c21e16b048c14fd4828f8",
+    "source": "wheel"
+  },
   "aiohappyeyeballs==2.7.1": {
     "expression": "PSF-2.0",
     "source": "license"

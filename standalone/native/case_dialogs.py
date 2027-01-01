@@ -15,6 +15,7 @@ class Sheet:
     def __init__(self, ui, title, *, height=574):
         self.ui = ui
         self.wrapped = []
+        previous = ui.root.focus_get()
         win = self.win = tk.Toplevel(ui.root, bg=ui.card)
         win.title(title)
         win.transient(ui.root)
@@ -39,6 +40,11 @@ class Sheet:
         self.body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         self.scroll = ui.surface.Scroll(win, ui.motion)
         self.scroll.attach(canvas)
+        def restore_focus(event):
+            if event.widget is win and previous and previous.winfo_exists() and previous.winfo_viewable():
+                previous.focus_set()
+
+        win.bind("<Destroy>", restore_focus, add="+")
         win.bind("<Escape>", lambda _: win.destroy())
         win.grab_set()
 
@@ -82,6 +88,7 @@ class Sheet:
             widget.configure(yscrollcommand=bar.set)
             bar.pack(side="right", fill="y")
             widget.bind("<Tab>", self.advance)
+        widget.accessible_name = label
         widget.pack(fill="x", expand=True)
         widget.bind("<FocusIn>", lambda _: self.reveal(row))
         return widget
@@ -245,13 +252,165 @@ def guide(cases):
     show(0)
 
 
-def about(ui, report, *, show_diagnostics=False):
+def _history_details(sheet):
+    ui = sheet.ui
+    card = ui.surface.card(sheet.body, ui.soft, padx=14, pady=9)
+    card.pack(fill="x", pady=(0, 8))
+    card.columnconfigure((0, 1), weight=1, uniform="readings")
+    values = {}
+    lines = []
+    for key, caption, unit in (
+        ("age_s", "Session age", ""), ("startup_ms", "Startup", " ms"),
+        ("navigation_p95_ms", "Nav p95", " ms"), ("render_p95_ms", "Render p95", " ms"),
+        ("stall_count", "UI stalls", ""), ("max_lag_ms", "Longest delay", " ms"),
+        ("cpu_percent", "Average CPU", "%"), ("peak_rss_mib", "Peak memory", " MiB"),
+    ):
+        row = tk.Frame(card, bg=ui.soft)
+        lines.append(row)
+        ui.label(row, caption, 13, ui.muted).pack(side="left")
+        value = ui.label(row, "", 13, weight="bold")
+        value.pack(side="right")
+        values[key] = value, unit
+    note = ui.label(sheet.body, "The last session ended unexpectedly. Measurements cover the new session.",
+                    14, ui.amber, wraplength=max(180, sheet.canvas.winfo_width() - 48), justify="left")
+    sheet.wrapped.append(note)
+
+    def fit(width):
+        count = 2 if width >= ui.px(490) else 1
+        card.columnconfigure(1, weight=count - 1, uniform="readings" if count == 2 else "")
+        for index, line in enumerate(lines):
+            gap = ((5, 15) if index % 2 == 0 else (15, 5)) if count == 2 else 5
+            line.grid(row=index // count, column=index % count, sticky="ew", padx=gap, pady=3)
+
+    fit(sheet.canvas.winfo_width())
+    card.bind("<Configure>", lambda event: fit(event.width))
+
+    def show(age, metrics, interrupted=False):
+        hours, remainder = divmod(age, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        for key, (value, unit) in values.items():
+            text = f"{metrics[key]:g}{unit}" if key in metrics else "—"
+            value.configure(text=f"{hours}h {minutes}m {seconds}s" if key == "age_s" else text)
+        if interrupted:
+            note.pack(anchor="w", before=card, pady=(0, 6))
+        else:
+            note.pack_forget()
+    return show, card
+
+
+def _history_rows(sheet, rows):
+    from time import gmtime, strftime
+
+    ui = sheet.ui
+    names = {"enabled": "History enabled", "opened": "Session opened", "sample": "Manual sample",
+             "closed": "Clean exit", "interrupted": "After interruption"}
+    frame = tk.Frame(sheet.body, bg=ui.card)
+    frame.pack(fill="x", pady=(0, 8))
+    box = tk.Listbox(frame, bg=ui.soft, fg=ui.fg, selectbackground=ui.chip, selectforeground=ui.blue,
+                     font=(ui.family, -ui.px(14)), exportselection=False, selectmode="browse", takefocus=True,
+                     height=4, width=1, relief="flat", highlightcolor=ui.accent, highlightbackground=ui.soft,
+                     highlightthickness=2, selectborderwidth=3)
+    box.accessible_name = "Desktop events, newest first, UTC"
+    bar = ttk.Scrollbar(frame, command=box.yview)
+    bar.pack(side="right", fill="y")
+    box.configure(yscrollcommand=bar.set)
+    box.pack(fill="x", expand=True)
+    for row in rows:
+        stamp = strftime("%b %d  %H:%M", gmtime(row["at"]))
+        box.insert("end", f"{stamp}    {names[row['kind']]}")
+    show, detail = _history_details(sheet)
+
+    def select(_=None):
+        if box.curselection():
+            event = rows[box.curselection()[0]]
+            show(event["age_s"], event["metrics"], event["kind"] == "interrupted")
+
+    box.selection_set(0)
+    box.bind("<<ListboxSelect>>", select)
+    box.bind("<FocusIn>", lambda _: sheet.reveal(frame))
+    box.bind("<Return>", lambda _: sheet.reveal(detail))
+    select()
+    box.focus_set()
+
+
+def _history(sheet, redraw):
+    from bounty_hunter.core.desktop_history import DAYS, MAX_EVENTS, read_history
+
+    ui = sheet.ui
+    timeline = ui.performance.history
+    timeline.restore()
+    rows = read_history() if timeline.active or timeline.unavailable else ()
+    sheet.text("Desktop history", title=True)
+    sheet.action("Done", sheet.win.destroy)
+
+    def change(action, confirmation=None):
+        if confirmation and not messagebox.askyesno("Desktop history", confirmation, default="no", parent=sheet.win):
+            return
+        try:
+            action()
+        except (OSError, ValueError, ImportError, AttributeError, RuntimeError):
+            messagebox.showerror("History unavailable", "Close any other desktop windows and check that your "
+                                 "local preferences folder is private and writable.", parent=sheet.win)
+            return
+        redraw()
+
+    if timeline.unavailable:
+        sheet.text("Read only. Close any other CyberSnipe windows and check your private preferences folder. "
+                   "Reopen the app to try again.")
+    elif not timeline.active:
+        sheet.text("Off  ·  No history is saved", accent=True)
+        sheet.text("Save UTC times, session age, responsiveness, CPU, memory and interruption status locally "
+                   "when you open or close CyberSnipe or request a sample.")
+        sheet.text(f"Keep up to {MAX_EVENTS} events for {DAYS} days across workspaces. Older entries are removed "
+                   "on the next write. No paths, input, case data or logs are saved here. Nothing is sent.")
+        sheet.text("Current session   ·   Preview only", accent=True)
+        show, _ = _history_details(sheet)
+        show(ui.performance.age(), _measurements(ui))
+        sheet.action("Enable history", lambda: change(timeline.enable), True).focus_set()
+        return
+    else:
+        sheet.action("Sample now", lambda: change(timeline.sample), True)
+    if rows:
+        sheet.text(f"{len(rows)} saved   ·   UTC   ·   Up and Down select an event", accent=True)
+        _history_rows(sheet, rows)
+    elif timeline.active:
+        sheet.text("On  ·  No saved events", accent=True)
+    if timeline.active:
+        actions = tk.Frame(sheet.body, bg=ui.card)
+        actions.pack(anchor="w", pady=(4, 0))
+        ui.button(actions, "Clear", lambda: change(timeline.clear, "Clear saved events and keep history enabled?"),
+                  side="left", padx=(0, 8), enabled=bool(rows))
+        ui.button(actions, "Disable & erase", lambda: change(
+            timeline.disable, "Stop saving desktop history and erase all saved events?"), side="left", padx=0)
+        for control in actions.winfo_children():
+            control.bind("<FocusIn>", lambda _: sheet.reveal(actions), add="+")
+
+
+def about(ui, report, *, show_diagnostics=False, show_history=False):
     sheet = Sheet(ui, "About & Feedback")
 
     def nav(selected):
         sheet.clear()
-        for name, callback in (("About", overview), ("Diagnostics", diagnostics), ("Feedback", form)):
-            ui.button(sheet.nav, name, callback, primary=name == selected, side="left", padx=(0, 4))
+        tabs = [("About", overview), ("Diagnostics", diagnostics)]
+        if ui.mode == "live":
+            tabs.append(("History", history))
+        tabs.append(("Feedback", form))
+        row = tk.Frame(sheet.nav, bg=ui.page)
+        row.pack(fill="x")
+        buttons = [ui.button(row, name, callback, primary=name == selected, side=None) for name, callback in tabs]
+        total = sum(button.winfo_reqwidth() + 4 for button in buttons)
+
+        def fit(width):
+            count = len(buttons) if width >= total else 2
+            for index, button in enumerate(buttons):
+                button.grid(row=index // count, column=index % count, padx=(0, 4), pady=1, sticky="w")
+
+        fit(sheet.win.winfo_width() if sheet.win.winfo_ismapped() else 600)
+        row.bind("<Configure>", lambda event: fit(event.width))
+
+    def history():
+        nav("History")
+        _history(sheet, history)
 
     def overview():
         nav("About")
@@ -265,7 +424,7 @@ def about(ui, report, *, show_diagnostics=False):
         sheet.text("Local exports are plain text. Check each file before sharing it.")
         sheet.text("Reporting a problem", accent=True)
         sheet.text("Describe a problem in Feedback. Preview the exact text before copying or saving it. Nothing is sent automatically.")
-        sheet.action("Done", sheet.win.destroy, True)
+        sheet.action("Done", sheet.win.destroy, True).focus_set()
 
     def diagnostics():
         nav("Diagnostics")
@@ -287,7 +446,9 @@ def about(ui, report, *, show_diagnostics=False):
     def form():
         feedback(ui, sheet, report)
 
-    if show_diagnostics:
+    if show_history and ui.mode == "live":
+        history()
+    elif show_diagnostics:
         diagnostics()
     else:
         overview()
@@ -311,11 +472,9 @@ def _measurements(ui):
     performance = getattr(ui, "performance", None)
     if performance is None:
         return {}
-    from performance import METRIC_KEYS
+    from bounty_hunter.core.desktop_history import measurements
 
-    snapshot = performance.snapshot()
-    return {key: snapshot[key] for key in METRIC_KEYS
-            if type(snapshot.get(key)) in (int, float) and 0 <= snapshot[key] < 1e12}
+    return measurements(performance.snapshot())
 
 
 def _open_bug_form(sheet):

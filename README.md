@@ -70,9 +70,10 @@ and Linux, **Cmd+K** on macOS. Search for **Appearance**, **Privacy** or
 **Diagnostics**. The [desktop guide](docs/STANDALONE.md#desktop-controls)
 covers keyboard shortcuts and display settings.
 
-**Screen readers** · The Linux desktop currently exposes no controls to Orca
-in our test environment. NVDA and VoiceOver checks are pending. See the
-[accessibility results](docs/DESKTOP_ACCESSIBILITY.md) and the
+**Screen readers** · The Linux source build with AccessKit passed AT-SPI
+checks for named controls, roles and focus on six views. Spoken output,
+packaged builds, NVDA and VoiceOver remain unverified. See the
+[accessibility results](docs/DESKTOP_ACCESSIBILITY.md) and
 [keyboard-driven terminal views](docs/TERMINAL.md).
 
 ### Try an offline case

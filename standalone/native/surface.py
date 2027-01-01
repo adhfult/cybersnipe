@@ -44,6 +44,8 @@ def window_icon(root, icon):
 def motion_enabled():
     if os.environ.get("CYBERSNIPE_REDUCED_MOTION") == "1":
         return False
+    if sys.platform == "darwin":
+        return not _mac_reduce_motion()
     if sys.platform == "win32":
         import ctypes
         enabled = ctypes.c_int()
@@ -51,6 +53,34 @@ def motion_enabled():
         if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
             return bool(enabled.value)
     return True
+
+
+def _mac_reduce_motion():
+    """Read AppKit's effective Reduce Motion setting on the Tk main thread."""
+    import ctypes as c
+
+    try:
+        # Tk already loaded AppKit. Use the public NSWorkspace API, without
+        # launching a defaults subprocess or requiring PyObjC in the desktop.
+        objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+        for lookup in (objc.objc_getClass, objc.sel_registerName):
+            lookup.argtypes = [c.c_char_p]
+            lookup.restype = c.c_void_p
+        workspace = objc.objc_getClass(b"NSWorkspace")
+        reduced = objc.sel_registerName(b"accessibilityDisplayShouldReduceMotion")
+        args = [c.c_void_p, c.c_void_p]
+        objc.class_respondsToSelector.argtypes = args
+        objc.class_respondsToSelector.restype = c.c_bool
+        if not workspace or not objc.class_respondsToSelector(workspace, reduced):
+            return False
+        send = objc.objc_msgSend
+        send.argtypes = args
+        send.restype = c.c_void_p
+        instance = send(workspace, objc.sel_registerName(b"sharedWorkspace"))
+        send.restype = c.c_bool
+        return bool(instance and send(instance, reduced))
+    except (AttributeError, OSError):
+        return False
 
 
 def typography(root, size=14):
@@ -690,8 +720,18 @@ def stats(ui, parent, items, refs=None):
 
 # One circuit combines a near pass, a bank and a more distant return.
 _CIRCUIT = 8.0
-_FLIGHT_MS = 33
-_FLIGHT_IDLE = 10
+
+
+def _flight_phase(elapsed):
+    """Ease into and out of the logo pose, keeping a steady speed in flight."""
+    ramp = .4
+    if elapsed < ramp:
+        distance = elapsed ** 2 / (2 * ramp)
+    elif elapsed > _CIRCUIT - ramp:
+        distance = _CIRCUIT - ramp - (_CIRCUIT - elapsed) ** 2 / (2 * ramp)
+    else:
+        distance = elapsed - ramp / 2
+    return math.tau * distance / (_CIRCUIT - ramp)
 
 
 def _pose(phase, cover, left, right, height):
@@ -745,13 +785,17 @@ class _Flight:
         self.job = None
         self.bounds = None
         self.clipped = self.obscured = False
+        self.show_hint = False
+        self.last_pose = None
         self.parts = [canvas.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline="", tags="bird")
                       for color in ("#f2ffff", "#477bfa", "#2d55bd", "#70b7ff", "#8ef0ef", "#538ff9")]
         canvas.bind("<Configure>", self.resize, add="+")
         if not ui.motion:
             return
         canvas.configure(takefocus=True, cursor="hand2")
-        self.active_until = time.monotonic() + _FLIGHT_IDLE
+        # Small banners need fewer redraws than the large cover illustration.
+        # Both cadences divide a 60 Hz refresh rate.
+        self.frame_ms = 33 if cover else 50
         self.disc = canvas.create_oval(0, 0, 0, 0, fill="#101c34", outline="#779bb2", state="hidden")
         self.control = canvas.create_polygon(0, 0, 0, 0, 0, 0, fill="#ffffff", outline="", state="hidden")
         for event in ("<Button-1>", "<space>", "<Return>"):
@@ -764,27 +808,6 @@ class _Flight:
         canvas.bind("<Visibility>", self.visibility)
         canvas.bind("<Unmap>", self.stop)
         canvas.bind("<Destroy>", self.stop, add="+")
-        # One input hook per window. Parked pages never receive the events.
-        window = canvas.winfo_toplevel()
-        if not hasattr(window, "_flight"):
-            window._flight = None
-
-            def wake(_):
-                flight = window._flight
-                if flight is not None:
-                    flight.active_until = time.monotonic() + _FLIGHT_IDLE
-                    if flight.job is None:
-                        flight.resume()
-
-            for key in ("<Motion>", "<KeyPress>", "<ButtonPress>"):
-                window.bind(key, wake, add="+")
-
-        def detach(_):
-            if window._flight is self:
-                window._flight = None
-
-        canvas.bind("<Unmap>", detach, add="+")
-        canvas.bind("<Destroy>", detach, add="+")
         # Tk keeps children of a scrolled window mapped outside the viewport.
         parent = canvas.master
         if isinstance(parent.master, tk.Canvas):
@@ -809,6 +832,7 @@ class _Flight:
             self.stop()
 
     def hint(self, show):
+        self.show_hint = show
         paused = getattr(self.ui, "flight_paused", False)
         state = "normal" if self.bounds and (show or paused) else "hidden"
         self.canvas.itemconfigure(self.disc, state=state)
@@ -816,7 +840,7 @@ class _Flight:
         if state == "normal":
             x, y = self.control_pos
             self.canvas.coords(self.disc, x - 13, y - 13, x + 13, y + 13)
-            if paused:
+            if paused or getattr(self.ui, "flight_time", 0) >= _CIRCUIT:
                 self.canvas.coords(self.control, x - 3, y - 6, x + 6, y, x - 3, y + 6)
             else:
                 self.canvas.coords(self.control, x - 5, y + 6, x - 5, y - 6, x - 2, y - 6, x - 2, y + 6,
@@ -826,8 +850,11 @@ class _Flight:
         if not self.bounds:
             return
         self.canvas.focus_set()
-        self.active_until = time.monotonic() + _FLIGHT_IDLE
-        self.ui.flight_paused = not getattr(self.ui, "flight_paused", False)
+        if getattr(self.ui, "flight_time", 0) >= _CIRCUIT:
+            self.ui.flight_time = 0
+            self.ui.flight_paused = False
+        else:
+            self.ui.flight_paused = not getattr(self.ui, "flight_paused", False)
         self.hint(True)
         if self.ui.flight_paused:
             self.stop()
@@ -862,27 +889,31 @@ class _Flight:
     def resume(self, _=None):
         if (self.ui.motion and self.bounds and not self.clipped and not self.obscured
                 and self.job is None and not getattr(self.ui, "flight_paused", False)
+                and getattr(self.ui, "flight_time", 0) < _CIRCUIT
                 and self.canvas.winfo_viewable()):
-            self.canvas.winfo_toplevel()._flight = self
             self.last = time.monotonic()
-            self.active_until = self.last + _FLIGHT_IDLE
-            self.job = self.canvas.after(_FLIGHT_MS, self.tick)
+            self.job = self.canvas.after(self.frame_ms, self.tick)
 
     def tick(self):
         self.job = None
         if not self.canvas.winfo_viewable() or getattr(self.ui, "flight_paused", False):
             return
         now = time.monotonic()
-        if now > self.active_until:
-            return
         elapsed = min(.1, now - self.last)
         self.last = now
-        self.ui.flight_time = (getattr(self.ui, "flight_time", 0) + elapsed) % _CIRCUIT
+        self.ui.flight_time = min(_CIRCUIT, getattr(self.ui, "flight_time", 0) + elapsed)
         self.paint()
-        self.job = self.canvas.after(_FLIGHT_MS, self.tick)
+        if self.ui.flight_time < _CIRCUIT:
+            self.job = self.canvas.after(self.frame_ms, self.tick)
+        elif self.show_hint:
+            self.hint(True)
 
     def paint(self):
-        phase = math.tau * getattr(self.ui, "flight_time", 0) / _CIRCUIT
+        pose = self.bounds, getattr(self.ui, "flight_time", 0)
+        if pose == self.last_pose:
+            return
+        self.last_pose = pose
+        phase = _flight_phase(pose[1])
         for item, points in zip(self.parts, _pose(phase, self.cover, *self.bounds)):
             self.canvas.coords(item, *points)
 
