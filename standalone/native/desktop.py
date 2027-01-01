@@ -11,7 +11,7 @@ import time
 
 _DESKTOP_START = time.perf_counter()
 
-tk = filedialog = font = messagebox = simpledialog = ttk = None
+tk = font = messagebox = ttk = None
 
 ROOT = Path(__file__).resolve().parent
 sys.path[:0] = [str(ROOT / "vendor"), str(ROOT / "src"), str(ROOT)]
@@ -59,19 +59,12 @@ def guide_text():
 
 
 def _load_tk():
-    global tk, filedialog, font, messagebox, simpledialog, ttk
+    global tk, font, messagebox, ttk
     if tk is None:
         import tkinter as tk_module
-        from tkinter import filedialog as filedialog_module, font as font_module
-        from tkinter import messagebox as messagebox_module, simpledialog as simpledialog_module
-        from tkinter import ttk as ttk_module
+        from tkinter import font, messagebox, ttk
 
         tk = tk_module
-        filedialog = filedialog_module
-        font = font_module
-        messagebox = messagebox_module
-        simpledialog = simpledialog_module
-        ttk = ttk_module
     return tk
 
 
@@ -445,10 +438,6 @@ class Desktop:
         self.view = "home"
         self.light = display.get("light", False)
         self.family = surface.typography(root, self.px(14))
-        try:
-            self.mono = font.nametofont("TkFixedFont").actual("family")
-        except Exception:
-            self.mono = self.family
         root.title("CyberSnipe")
         root.iconname("CyberSnipe")
         root.tk.call("tk", "appname", "CyberSnipe")
@@ -517,6 +506,13 @@ class Desktop:
             if self._drawn_page != "welcome":
                 self._queue_snapshot(delay=self.surface.FRAME_MS)
             self._schedule_refresh()
+
+    @cached_property
+    def mono(self):
+        try:
+            return font.nametofont("TkFixedFont", root=self.root).actual("family")
+        except tk.TclError:
+            return self.family
 
     @cached_property
     def cases(self):
@@ -636,6 +632,8 @@ class Desktop:
         self.draw()
 
     def save(self):
+        from tkinter import filedialog
+
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         dest = filedialog.asksaveasfilename(title="Save session report", defaultextension=".json",
                 initialdir=Path.home(), initialfile=f"CyberSnipe-{stamp}.json", filetypes=[("JSON report", "*.json")])
@@ -651,6 +649,7 @@ class Desktop:
     def browser(self):
         import threading
         import webbrowser
+        from tkinter import simpledialog
         from workspace_care import dashboard
 
         if self.server is None:
@@ -677,7 +676,9 @@ class Desktop:
         webbrowser.open(address)
 
     def _plain_window(self, title, content):
+        previous = self.root.focus_get()
         window = tk.Toplevel(self.root)
+        window.transient(self.root)
         window.title(title)
         window.geometry(f"{min(710, window.winfo_screenwidth()-48)}x{min(510, window.winfo_screenheight()-110)}")
         text = tk.Text(window, wrap="word", padx=18, pady=14, width=1, height=1,
@@ -689,8 +690,21 @@ class Desktop:
         text.accessible_name = title
         text.insert("end", content)
         text.configure(state="disabled")
-        window.bind("<Escape>", lambda _: window.destroy())
+
+        def close(_=None):
+            # After destruction, Tk can lose the focused window altogether.
+            if (window.focus_get() is text and previous and previous.winfo_exists()
+                    and previous.winfo_viewable()):
+                previous.focus_set()
+            window.destroy()
+
+        window.bind("<Escape>", close)
+        window.protocol("WM_DELETE_WINDOW", close)
         text.focus_set()
+
+    def statements(self):
+        from bounty_hunter.statement_view import StatementView
+        StatementView(self)
 
     def spend_details(self):
         report = (self.status or {}).get("spend_report")
@@ -1354,6 +1368,8 @@ class Desktop:
             self._queue_snapshot()
 
     def _choose_folder(self):
+        from tkinter import filedialog
+
         start = self.workspace.parent if self.workspace.parent.is_dir() else Path.home()
         try:
             chosen = filedialog.askdirectory(title="Choose a workspace folder", initialdir=str(start))
@@ -3037,6 +3053,7 @@ class Desktop:
         self.button(row, "Maintenance page", self.browser, True, side="left", padx=(0, 8))
         self.button(row, "View diagnostics", lambda: self.about(diagnostics=True), side="left", padx=(0, 8))
         self.button(row, "Daily spend", self.spend_details, side="left", padx=(0, 8))
+        self.button(row, "Statements", self.statements, side="left", padx=(0, 8))
         self.button(row, "Licenses", self.notices, side="left", padx=(0, 8))
         diag_card = self._card(panels)
         diag_card.grid(row=0, column=1, sticky="nsew", padx=(7, 0))

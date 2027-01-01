@@ -40,9 +40,10 @@ def _check_path(name: str) -> None:
     parts = [part.casefold() for part in rel.parts]
     if (not parts or rel.is_absolute() or str(rel) != name or not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or any(
             part in EXCLUDED or part.startswith(".") or part.endswith(".") for part in parts)
-            or (name not in {FONT, "LICENSE", "uv.lock", "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg",
+            or (name not in {FONT, "LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "uv.lock",
+                              "src/bounty_hunter/dashboard.css", "src/bounty_hunter/dashboard.svg",
                               "standalone/start.cmd", "standalone/welcome.html",
-                              "standalone/native/main.go", "standalone/native/alert_windows.go",
+                              "tools/verify_case_backup.go", "standalone/native/main.go", "standalone/native/alert_windows.go",
                               "standalone/native/alert_linux.go", "standalone/native/alert_darwin.go",
                               "standalone/native/console_windows.go", "standalone/native/console_other.go"}
                 and rel.suffix not in TEXT_TYPES)

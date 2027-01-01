@@ -86,8 +86,9 @@ def _mac_reduce_motion():
 def typography(root, size=14):
     available = {name.casefold(): name for name in font.families(root)}
     options = ("Segoe UI Variable Text", "Segoe UI", "Geist", "Inter", "SF Pro Text", "Helvetica Neue", "DejaVu Sans")
-    family = next((available[name.casefold()] for name in options if name.casefold() in available),
-                  font.nametofont("TkDefaultFont").actual("family"))
+    family = next((available[name.casefold()] for name in options if name.casefold() in available), None)
+    if not family:
+        family = font.nametofont("TkDefaultFont", root=root).actual("family")
     for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
         font.nametofont(name, root=root).configure(family=family, size=-size)
     return family
@@ -174,7 +175,7 @@ def _photo(master, factory, *args):
     """Share common sizes and colors only within the owning Tk interpreter."""
     root = master._root()
     if not hasattr(root, "_surface_photo"):
-        @lru_cache(maxsize=128)
+        @lru_cache(maxsize=64)
         def render(draw, *params):
             return draw(root, *params)
         root._surface_photo = render
@@ -286,7 +287,12 @@ class Pill(tk.Label):
         # Ignore moves and the identical final frames of a settling spring.
         if (width, fill, inset) != self._appearance:
             self._appearance = width, fill, inset
-            self.photo = _photo(self, _pill, width, self.height, self.outer, fill, inset)
+            # Intermediate spring colors are rarely reused. Retain only the
+            # current frame, sharing the normal resting image across buttons.
+            if self.value == 0 and not self.pressed:
+                self.photo = _photo(self, _pill, width, self.height, self.outer, fill, inset)
+            else:
+                self.photo = _pill(self, width, self.height, self.outer, fill, inset)
             super().configure(image=self.photo)
 
     def aim(self, target):

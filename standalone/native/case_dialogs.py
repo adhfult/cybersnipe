@@ -252,6 +252,123 @@ def guide(cases):
     show(0)
 
 
+def recovery(cases):
+    """Keep recovery consent separate from manual portable exports."""
+    import sqlite3
+    from bounty_hunter.case_projects import MAX_BYTES
+    from bounty_hunter.case_recovery import DIGEST_BYTES, checked_entries, sidecar, write_backup
+    from workspace_ui import _read_regular_bytes
+
+    sheet = Sheet(cases.ui, "Case recovery & backups")
+    slot = cases.snapshot
+
+    def read_backup(path):
+        data = _read_regular_bytes(path, MAX_BYTES)
+        checksum = _read_regular_bytes(sidecar(path), DIGEST_BYTES)
+        return checked_entries(data, checksum)
+
+    def backup():
+        filename = filedialog.asksaveasfilename(parent=sheet.win, title="Create a new backup",
+                                                initialfile="CyberSnipe-backup.json", defaultextension=".json")
+        if not filename:
+            return
+        path = Path(filename)
+        entries = cases.entries()
+        digest = write_backup(path, entries)
+        if read_backup(path) != entries:
+            raise ValueError("Backup verification failed. Keep your original project.")
+        show(digest)
+
+    def restore(entries, generation=None):
+        count = sum(len(entry["history"]) for entry in entries)
+        if not messagebox.askyesno(
+                "Project checked",
+                f"Checksum and format passed. Cases  {len(entries)}    Comparisons  {count}\n\n"
+                "Add these as new cases? Existing cases stay in place. Review decisions never transfer.",
+                default="no", parent=sheet.win):
+            return
+        cases.restore(entries)
+        if generation is not None:
+            slot.previous = generation
+        sheet.win.destroy()
+        cases._changed()
+
+    def open_backup():
+        filename = filedialog.askopenfilename(parent=sheet.win, title="Check a backup before opening",
+                                              filetypes=[("CyberSnipe backup", "*.json")])
+        if filename:
+            restore(read_backup(Path(filename)))
+
+    def control(parent, name, action, *, enabled=True):
+        def run():
+            try:
+                action()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                detail = str(error) if isinstance(error, ValueError) else (
+                    "Check both filenames, permissions, available space and whether another window is open.")
+                messagebox.showerror("Cannot complete this action", detail, parent=sheet.win)
+                show()
+
+        button = cases.ui.button(parent, name, run, enabled=enabled, side="left", padx=(0, 6))
+        button.bind("<FocusIn>", lambda _: sheet.reveal(parent))
+        return button
+
+    def show(digest=None):
+        sheet.clear()
+        cases.update_recovery()
+        sheet.action("Done", sheet.win.destroy, True).focus_set()
+        sheet.text("Case recovery", title=True)
+        sheet.text("On for this session" if slot.active else "Off", accent=True)
+        sheet.text("Keep one unencrypted copy of case inputs, tags, notes and history for this workspace "
+                   "in your local preferences folder. Updates follow completed edits, imports and comparisons. "
+                   "Text still in a dialog is excluded. The copy remains until you clear it.")
+        try:
+            current = slot.generation()
+        except (ValueError, OSError):
+            sheet.text("Recovery unavailable. Check the privacy and permissions of your preferences folder.")
+        else:
+            if current is None and not slot.active:
+                slot.previous = None
+
+            def toggle():
+                if slot.active:
+                    slot.lock.close()
+                else:
+                    slot.enable(cases.entries())
+                show()
+
+            def clear():
+                if messagebox.askyesno("Clear recovery copy?", "Delete the recovery copy and stop updates? "
+                                       "Your open cases and portable backups stay in place.",
+                                       default="no", parent=sheet.win):
+                    slot.clear(current)
+                    show()
+
+            row = tk.Frame(sheet.body, bg=cases.ui.card)
+            row.pack(fill="x", pady=(4, 12))
+            if slot.active or current == slot.previous:
+                control(row, "Stop updates" if slot.active else "Enable this session", toggle)
+            elif current is not None:
+                control(row, "Restore copy", lambda: restore(slot.read(current), current))
+            if current is not None:
+                control(row, "Clear copy", clear)
+        sheet.text("Portable backup", title=True)
+        sheet.text("Keep the unencrypted JSON project and its .sha256 file together. Check the pair before an upgrade "
+                   "or move. The checksum detects damage. It cannot confirm who created a backup.")
+        row = tk.Frame(sheet.body, bg=cases.ui.card)
+        row.pack(fill="x", pady=6)
+        control(row, "Create backup", backup, enabled=cases.active is not None)
+        control(row, "Check backup", open_backup)
+        if digest:
+            sheet.text("Backup checked. Keep this SHA-256 separately.", accent=True)
+            output = sheet.field("SHA-256", digest, lines=2)
+            output.configure(state="disabled")
+            output.focus_set()
+            sheet.win.after_idle(lambda: sheet.canvas.yview_moveto(1))
+
+    show()
+
+
 def _history_details(sheet):
     ui = sheet.ui
     card = ui.surface.card(sheet.body, ui.soft, padx=14, pady=9)
@@ -419,6 +536,12 @@ def about(ui, report, *, show_diagnostics=False, show_history=False):
         ui.surface.brand(ui, brand)
         sheet.text(f"Version {report['version']}   ·   Desktop build {report['desktop_build']}", accent=True)
         sheet.text(f"{report['os']} ({report['runtime_bits']}-bit)   ·   Python {report['python']}   ·   Tk {report['tk']}")
+        if ui.mode == "live":
+            def privacy():
+                from desktop_controls import privacy as show_privacy
+                sheet.win.destroy()
+                show_privacy(ui)
+            sheet.action("Privacy & storage", privacy)
         sheet.text("Beta limitations", accent=True)
         sheet.text("Setup edits stay in memory until you save them. A crash or forced exit can lose unsaved work.")
         sheet.text("Local exports are plain text. Check each file before sharing it.")

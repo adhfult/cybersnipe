@@ -1,9 +1,15 @@
 # Desktop accessibility checks
 
-**The Linux desktop passed six AT-SPI checks when run from source with
-AccessKit 0.7.0.** In the earlier run without AccessKit, AT-SPI found no
-CyberSnipe application node. Spoken output, braille, packaged builds,
-Windows and macOS remain unverified.
+**Linux passed the Orca focus, speech generation and AT-SPI checks with
+the installed bridge and AccessKit 0.7.0.** This exercise used source
+desktop views and a local installation of the accessibility and data
+components. Audio and braille output were disabled.
+
+| Installed desktop acceptance | Current evidence | Still needed |
+|---|---|---|
+| Linux with Orca | Six views, modal focus, statement text and privacy passed with the installed bridge. | Installed desktop on a real display with spoken feedback |
+| Windows with NVDA | No reader results | Installed desktop, focus and spoken feedback |
+| macOS with VoiceOver | No reader results | Installed desktop, focus and spoken feedback |
 
 ## Reproduce the Linux check
 
@@ -18,6 +24,17 @@ Run from the repository root.
 python3 tools/check_desktop_atspi.py
 ```
 
+For the installed-component check, run the next command with the interpreter
+containing the reviewed Linux bridge, its local case and reporting modules,
+and AccessKit. This interpreter must also be able to import Tk and PyGObject.
+The probe checks that both bridge and AccessKit load from that interpreter's
+installation directories. It rejects editable checkout imports and skips
+the source package path. The desktop views still come from the checkout.
+
+```sh
+python3 tools/check_desktop_atspi.py --installed-bridge
+```
+
 The tool starts its own X display and D-Bus session with a temporary home
 and in-memory GSettings. It uses real desktop widgets with fictional status,
 a temporary folder and background refresh disabled. It does not open an
@@ -26,16 +43,22 @@ and braille disabled. Its diagnostic log stays inside the temporary home.
 Never use a switch that replaces an existing screen reader.
 
 The GTK control requires Orca and a separate AT-SPI client to identify
-the focused test button. The tool exits with 0 for a pass, 1 for an unmet
+the focused test button. Each checkpoint requires a fresh Orca focus
+record and a speech request containing the expected control name and
+role. This check uses English output from Orca 48.1 and relies on its
+diagnostic format. The tool exits with 0 for a pass, 1 for an unmet
 accessibility requirement and 2 for an inconclusive run, including a failed
 GTK control.
 
 ## Observed results
 
 Debian 13 x86-64, Python 3.13.5, Tk 8.6.16, Orca 48.1, AT-SPI 2.56.2 and
-GTK 3.24.49, using the desktop source in Xvfb. The GTK control passed.
-AT-SPI found each named control in an accepted role and reported focus
-matching Tk on every view.
+GTK 3.24.49 in an isolated Xvfb session. A temporary virtual environment
+held a local review wheel with the accessibility bridge and local data
+modules, plus AccessKit installed from reviewed cached files. The GTK
+control passed. Tab traversal reached the specified buttons on Welcome,
+Cases and Health. AT-SPI and Orca both matched the exact Tk focus target
+on every view.
 
 | View | Named control | Accepted AT-SPI role |
 |---|---|---|
@@ -44,10 +67,16 @@ matching Tk on every view.
 | Appearance | Text and control size | Combo box |
 | Cases | Try examples | Push button |
 | Health | View diagnostics | Push button |
+| Report window | Example statement | Entry or text |
 | Privacy | Reveal workspace | Push button |
 
 An AT-SPI action opened **About & Feedback**. **Done** received focus and
-Escape returned focus to **About & Feedback** on Welcome. In Privacy, the
+Escape returned focus to **About & Feedback** on Welcome. Orca generated
+the restored announcement after the bridge assigned a fresh ID to the
+returning control. Previously Orca treated the reused ID as defunct.
+AT-SPI read the complete synthetic multiline statement, including a
+non-ASCII character. Closing the report returned focus to the control
+that opened it. In Privacy, the
 tested control names and the fictional workspace marker were absent from
 the accessibility tree. A nonfatal `GetItems` cache warning occurred.
 
@@ -68,7 +97,9 @@ observed values. In the health browser, use an empty test directory, press
 ## Manual release checks
 
 Use a clean test account, a fresh local folder and fictional examples only.
-Record the build, OS, screen-reader version and display scale. Keep real
+Record the desktop build ID, installer checksum, OS, screen-reader version
+and display scale. Launch from the installed application shortcut, with
+no source checkout or development interpreter in the launch path. Keep real
 files, account names, credentials and diagnostic logs out of reports.
 
 - **Windows with NVDA** — Start NVDA before opening the desktop build.
@@ -95,12 +126,18 @@ Use Command instead of Ctrl for CyberSnipe shortcuts on macOS.
    expected value, observed value and result together. Check dialog focus and
    the return to the previous control when closing.
 5. In Health and About & Feedback, confirm that warnings, headings, form
-   labels and validation messages are understandable without color.
+   labels and validation messages are understandable without color. Open
+   **Daily spend** in an empty demo workspace. Read the report line by
+   line, then press Escape. Verify that the initiating button is announced
+   again and Tab continues from there.
 6. Press Ctrl+Shift+P. Verify that focus moves to the privacy view and that
    hidden workspace contents are unavailable to navigation. Cancel the reveal
    confirmation. Confirm the privacy view remains active, then explicitly
    reveal it and check focus restoration.
 
+Record each step as passed, failed or unavailable on each OS. A platform
+passes only when all six tasks work both with keyboard alone and with
+speech on the same installed build. If testing braille, report it separately.
 Stop on data exposure, inaccessible confirmation prompts or trapped focus.
 For each failure, report the shortest key sequence, the expected announcement
 and the actual outcome using only the fictional data.

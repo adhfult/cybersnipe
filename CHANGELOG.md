@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Browse [monthly statements](docs/STATEMENTS.md) with daily costs, invoice
+  comparisons and CSV exports. Show local data choices in Privacy & storage.
+- Add [opt-in case recovery and portable backups](docs/CASE_RECOVERY.md),
+  a standalone integrity checker and verified maintenance installs beside
+  the previous version.
+- Release temporary button images, measure desktop performance against
+  explicit targets and extend Linux focus and speech-request checks.
+  See the [beta release notes](docs/RELEASE_NOTES.md) for limitations.
 - Reopen an unchanged saved case list without duplicating it. Show differences
   before matching fields and make case actions searchable in Commands.
 - Add searchable terminal commands, case filters, recorded comparisons and

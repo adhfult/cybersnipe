@@ -35,9 +35,7 @@ def _parser(*, status_only=False):
     health.add_argument("--record", action="store_true", help="save aggregate measurements locally")
     if status_only:
         return parser
-    browse = command("browse", "explore health and recent samples in a read-only terminal", output=False)
-    browse.add_argument("--plain", "--no-color", "--screen-reader", action="store_true",
-                        help="linear output without color or aligned columns")
+    _report_commands(command)
     prune = command("prune", "preview removal of diagnostic samples only")
     prune.add_argument("--days", type=int, default=30)
     prune.add_argument("--apply", action="store_true")
@@ -59,6 +57,16 @@ def _parser(*, status_only=False):
     _job_options(schedule, configure, check)
     _security_commands(command)
     return parser
+
+
+def _report_commands(command):
+    browse = command("browse", "explore health and recent samples in a read-only terminal", output=False)
+    browse.add_argument("--plain", "--no-color", "--screen-reader", action="store_true",
+                        help="linear output without color or aligned columns")
+    statement = command("statement", "show a UTC monthly spending statement")
+    statement.add_argument("--month", required=True, help="YYYY-MM")
+    statement.add_argument("--invoice", type=Path, help="monthly USD provider totals in CSV")
+    statement.add_argument("--export", type=Path, help="write a new private CSV file")
 
 
 def _security_commands(command):
@@ -133,6 +141,9 @@ def _single(args, now):
     if args.command == "backup":
         return {"database_version": snapshot(args.source, args.destination)}
     workspace = resolve_workspace(args.workspace)
+    if args.command == "statement":
+        from .core.statements import run
+        return run(workspace, args)
     if args.command == "reconcile":
         from .core.checkpoints import reconcile
         return reconcile(workspace, expect=args.expect, accept=args.accept)
@@ -172,6 +183,10 @@ def _single(args, now):
 def _print(report, as_json):
     if as_json:
         print(json.dumps(report, sort_keys=True, allow_nan=False), flush=True)
+    elif report.get("operation") == "statement" and "total" in report:
+        from .core.statements import statement_lines
+        for line in statement_lines(report):
+            print(line)
     else:
         for key, value in report.items():
             print(f"{key:18} {json.dumps(value) if isinstance(value, (dict, list)) else value}", flush=True)
