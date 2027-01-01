@@ -39,6 +39,12 @@ from bounty_hunter.core.orchestrator import Orchestrator, TaskRunner, read_avail
 from bounty_hunter.core.policy import limits
 from bounty_hunter.core.prompts import PromptComposer
 from bounty_hunter.core.settings import default_repo_root
+from bounty_hunter.core.setup_presets import (
+    PresetError,
+    build_preset_plan,
+    build_preset_routing_yaml,
+    preset_ids,
+)
 from bounty_hunter.core.state_machine import StateMachine, recover_dead_workers
 from bounty_hunter.core.store import Store
 from bounty_hunter.core.watchdog import Watchdog
@@ -459,18 +465,71 @@ def _setup_next_steps(ws: Path) -> list[str]:
 
 def _run_setup(args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
+    preset_requested = False
+    preset_id: Optional[str] = None
+    preset_applied = False
+    preset_warnings: list[str] = []
+    preset_model: Optional[str] = None
+    preset_provider: Optional[str] = None
+    preset_base_url: Optional[str] = None
+    discovered_models: list[str] = []
     try:
+        raw_preset = str(getattr(args, "preset", "") or "").strip()
+        raw_model = getattr(args, "model", None)
+        raw_base_url = getattr(args, "base_url", None)
+        discover_local = bool(getattr(args, "discover_local", False))
+        if not raw_preset and (raw_model or raw_base_url or discover_local):
+            raise PresetError(
+                "--model, --base-url, and --discover-local require --preset (choose one of: "
+                + ", ".join(preset_ids())
+                + ")"
+            )
+
         ws = _setup_workspace(getattr(args, "workspace", None))
-        examples = _setup_read_examples()
+        examples = dict(_setup_read_examples())
         prompt_files = _setup_read_prompt_files()
         env_names = _setup_env_names(examples)
-        env_template = _setup_env_template(env_names)
 
         ws_exists = _setup_dir_state(ws, "workspace")
         config_dir = ws / "config"
         prompts_dir = ws / "prompts"
         config_exists = _setup_dir_state(config_dir, "workspace/config")
         prompts_exists = _setup_dir_state(prompts_dir, "workspace/prompts")
+
+        routing_rel = "config/routing.yaml"
+        routing_present = _setup_destination_present(ws / routing_rel, routing_rel)
+        preset_plan: Optional[dict[str, Any]] = None
+        if raw_preset:
+            preset_requested = True
+            preset_plan = build_preset_plan(
+                raw_preset,
+                model=raw_model,
+                base_url=raw_base_url,
+                discover_local=discover_local,
+            )
+            preset_id = str(preset_plan["preset"])
+            preset_model = str(preset_plan["model"])
+            preset_provider = str(preset_plan["provider_name"])
+            preset_base_url = str(preset_plan["base_url"])
+            discovered_models = list(preset_plan.get("discovered_models") or [])
+            if routing_present:
+                preset_warnings = [
+                    (
+                        f"preset {preset_id!r} was not applied because config/routing.yaml already exists; "
+                        "the existing routing file was left unchanged. Edit it directly or use the desktop "
+                        "Setup page to change providers and role assignments."
+                    )
+                ]
+            else:
+                preset_applied = True
+                routing_bytes = build_preset_routing_yaml(examples["routing"][1], preset_plan)
+                examples["routing"] = (examples["routing"][0], routing_bytes)
+                preset_key_env = str(preset_plan.get("api_key_env") or "").strip()
+                if preset_key_env:
+                    env_names = sorted({*env_names, preset_key_env})
+                preset_warnings = list(preset_plan.get("warnings") or [])
+
+        env_template = _setup_env_template(env_names)
 
         planned_files: list[tuple[str, Path, bytes]] = []
         for name in _EXAMPLE_SECTIONS:
@@ -510,7 +569,7 @@ def _run_setup(args: argparse.Namespace) -> int:
                     created.append(rel)
                 else:
                     skipped.append(rel)
-    except _SetupError as exc:
+    except (PresetError, _SetupError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
@@ -529,7 +588,16 @@ def _run_setup(args: argparse.Namespace) -> int:
         "cron_paused": True,
         "allow_active_testing_default": False,
     }
-    next_steps = _setup_next_steps(ws)
+    next_steps = list(_setup_next_steps(ws))
+    if preset_plan is not None and preset_applied:
+        next_steps = list(preset_plan.get("next_steps") or []) + next_steps
+    elif preset_plan is not None and not preset_applied:
+        next_steps = [
+            (
+                "config/routing.yaml already exists and was preserved; edit it directly or use the desktop "
+                "Setup page to change providers, models, and role assignments."
+            )
+        ] + next_steps
     payload = {
         "ok": True,
         "workspace": str(ws),
@@ -540,11 +608,30 @@ def _run_setup(args: argparse.Namespace) -> int:
         "env_example": ".env.example",
         "safe_defaults": safe_defaults,
         "next_steps": next_steps,
+        "preset": preset_id if preset_requested else None,
+        "preset_applied": bool(preset_applied),
+        "preset_model": preset_model if preset_requested else None,
+        "preset_provider": preset_provider if preset_requested else None,
+        "preset_base_url": preset_base_url if preset_requested else None,
+        "preset_warnings": preset_warnings,
+        "discovered_models": discovered_models,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
         print(f"Workspace: {ws}")
+        if preset_requested:
+            if preset_applied and preset_plan is not None:
+                print(
+                    f"Preset: {preset_id} applied (provider {preset_provider}, model {preset_model}, "
+                    f"base_url {preset_base_url})."
+                )
+            else:
+                print(
+                    f"Preset: {preset_id} not applied (config/routing.yaml already exists and was left unchanged)."
+                )
+            for warning in preset_warnings:
+                print(f"Preset warning: {warning}")
         if dry_run:
             print("Dry run: nothing was created or modified.")
         print("Created: " + (", ".join(created) if created else "none"))
@@ -560,6 +647,86 @@ def _run_setup(args: argparse.Namespace) -> int:
         for step in next_steps:
             print(f"  - {step}")
     return 0
+
+
+def _doctor_remediation(name: str, status: str, detail: str) -> str:
+    """Return a plain string next step for every doctor check."""
+    if status == "ok":
+        return "No action needed."
+    if name == "python":
+        return "Install Python 3.11 or newer and rerun ./CyberSnipe doctor."
+    if name == "bwrap":
+        return (
+            "Install bubblewrap (for example `sudo apt install bubblewrap`) and verify "
+            "`bwrap --ro-bind / / --unshare-net true`; on Ubuntu 24.04 add the AppArmor profile "
+            "from docs/SETUP.md."
+        )
+    if name == "lightpanda":
+        return (
+            "Install the Lightpanda browser runtime on PATH or ~/.local/bin (or use the bundled "
+            "desktop runtime) and rerun doctor."
+        )
+    if name == "chromium":
+        return (
+            "Install Chromium or Chrome Headless Shell on PATH (or use the bundled runtime on Windows) "
+            "and rerun doctor."
+        )
+    if name == "ast-grep":
+        return (
+            "Install ast-grep (`npm install -g @ast-grep/cli` or your package manager) and ensure "
+            "`ast-grep` (not Linux `sg`) is on PATH; the Python fallback remains available."
+        )
+    if name == "rg":
+        return "Install ripgrep (`rg`) from your package manager for faster source scanning."
+    if name == "gitleaks":
+        return "Install gitleaks from your package manager or release page to enable optional secret scanning."
+    if name == "semgrep":
+        return "Install semgrep (`pipx install semgrep` or your package manager) for optional static scanning."
+    if name == "foundry":
+        return "Install Foundry (`forge`) from your package manager or foundryup for optional Solidity builds/tests."
+    if name == "ram_budget":
+        return (
+            "Free memory or lower concurrency.max_concurrent_workers / "
+            "concurrency.min_free_ram_mb_per_worker in config/pipeline.yaml, then rerun doctor."
+        )
+    if name == "workspace_and_proxy":
+        if "should be 0o700" in detail:
+            match = re.search(r"proxy dir (.*) mode 0o[0-7]+ should be 0o700", detail)
+            target = match.group(1) if match else "the workspace proxy directory"
+            return f"Restrict the private proxy directory: chmod 700 {target}"
+        if "not initialized" in detail:
+            return "Create or initialize the workspace with ./CyberSnipe setup --workspace <workspace>."
+        return "Check workspace and state/researcher-proxies permissions, then rerun doctor."
+    if name == "llama_cpp":
+        return (
+            "Start llama.cpp llama-server (or another local OpenAI-compatible server) with a healthy "
+            "/health endpoint, or pass --llama-url <url>; no API key is required for local endpoints."
+        )
+    if name == "cli_entrypoint":
+        return (
+            "Use ./CyberSnipe directly, or run `pip install -e .` so `bounty-hunter` is available on "
+            "PATH or ~/.local/bin before enabling systemd."
+        )
+    if name == "prompt_overlays":
+        return (
+            "Check config/prompts/ and workspace prompts/ for unreadable, missing, or symlinked overlay "
+            "files, then rerun doctor."
+        )
+    if name.startswith("config:"):
+        if "expects env var" in detail:
+            match = re.search(r"expects env var ([A-Za-z_][A-Za-z0-9_]*)", detail)
+            env_name = match.group(1) if match else "the named variable"
+            return (
+                f"Set {env_name} in the workspace .env (mode 0600) or export it in your shell; "
+                ".env.example lists variable names only, never values."
+            )
+        if "failed to parse" in detail:
+            return "Repair the malformed workspace configuration file, then rerun ./CyberSnipe doctor."
+        return (
+            "Review the reported workspace configuration, update config/*.yaml or the desktop Setup "
+            "page, then rerun ./CyberSnipe doctor."
+        )
+    return "Review the check detail, resolve the issue, and rerun ./CyberSnipe doctor."
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
@@ -695,6 +862,13 @@ def _run_doctor(args: argparse.Namespace) -> int:
         }
     )
 
+    for check in checks:
+        check["remediation"] = _doctor_remediation(
+            str(check["name"]),
+            str(check["status"]),
+            str(check.get("detail") or ""),
+        )
+
     has_fail = any(c["status"] == "fail" for c in checks)
     payload = {"ok": not has_fail, "workspace": str(ws), "checks": checks}
     if args.json:
@@ -702,6 +876,8 @@ def _run_doctor(args: argparse.Namespace) -> int:
     else:
         for c in checks:
             print(f"[{c['status'].upper():4s}] {c['name']}: {c['detail']}")
+            if c["status"] in ("warn", "fail"):
+                print(f"    -> fix: {c['remediation']}")
     return 1 if has_fail else 0
 
 
@@ -2074,6 +2250,27 @@ def _run_live(args: argparse.Namespace) -> int:
             else:
                 print(live_ops.format_preflight(report))
             return 0 if report.ready else 1
+        if cmd == "live-guide":
+            guide = live_ops.readiness_guide(
+                ws,
+                now=getattr(args, "now", None),
+                scope_path=getattr(args, "scope_path", None),
+                grant_path=getattr(args, "grant_path", None),
+                active_testing=bool(getattr(args, "active_testing", False)),
+            )
+            if args.json:
+                print(json.dumps(guide, indent=2, default=str))
+            else:
+                print(
+                    live_ops.format_readiness_guide(
+                        ws,
+                        now=getattr(args, "now", None),
+                        scope_path=getattr(args, "scope_path", None),
+                        grant_path=getattr(args, "grant_path", None),
+                        active_testing=bool(getattr(args, "active_testing", False)),
+                    )
+                )
+            return 0 if guide.get("ready") else 1
         if cmd == "go-live":
             payload = live_ops.enable_live_hunting(
                 ws,
@@ -2429,6 +2626,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--workspace", help="Workspace root override")
     p_setup.add_argument("--dry-run", action="store_true")
     p_setup.add_argument("--json", action="store_true")
+    p_setup.add_argument(
+        "--preset",
+        metavar="ID",
+        help=(
+            "Opt-in provider/role preset for a fresh workspace (never overwrites config/routing.yaml): "
+            + ", ".join(preset_ids())
+        ),
+    )
+    p_setup.add_argument(
+        "--model",
+        help="Provider model ID for --preset; omit only with --discover-local for a loopback endpoint",
+    )
+    p_setup.add_argument(
+        "--base-url",
+        help="Override preset base URL (required for --preset custom); --discover-local requires loopback",
+    )
+    p_setup.add_argument(
+        "--discover-local",
+        action="store_true",
+        help=(
+            "Discover a model from an explicitly requested loopback OpenAI-compatible endpoint "
+            "(default http://127.0.0.1:8080/v1); writes nothing on failure"
+        ),
+    )
 
     p_doc = sub.add_parser("doctor", help="Check sandbox, toolchains, RAM budget, and optional llama.cpp health")
     p_doc.add_argument("--workspace", help="Workspace root override")
@@ -2676,6 +2897,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_livepre.add_argument("--now")
     p_livepre.add_argument("--json", action="store_true")
 
+    p_liveguide = sub.add_parser(
+        "live-guide",
+        help="Show read-only, zero-network live-hunting readiness steps and required approval",
+    )
+    p_liveguide.add_argument("--workspace", help="Workspace root override")
+    p_liveguide.add_argument("--scope-path")
+    p_liveguide.add_argument("--grant-path")
+    p_liveguide.add_argument(
+        "--active-testing",
+        action="store_true",
+        help="Check readiness as if active testing were requested (requires owner-approved grant)",
+    )
+    p_liveguide.add_argument("--now")
+    p_liveguide.add_argument("--json", action="store_true")
+
     p_skills = sub.add_parser("skills", help="List or show methodology skill runbooks (untrusted reference data)")
     p_skills_sub = p_skills.add_subparsers(dest="skills_command")
     p_slist = p_skills_sub.add_parser("list", help="List available skill runbooks")
@@ -2871,7 +3107,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "schedule_command", None) is None:
             parser.parse_args(["schedule", "--help"])
         return _run_schedule(args)
-    if cmd in ("go-live", "live-status", "live-off", "live-preflight"):
+    if cmd in ("go-live", "live-status", "live-off", "live-preflight", "live-guide"):
         return _run_live(args)
     if cmd == "live":
         return _run_live_console(args)

@@ -40,7 +40,11 @@ cycle's counts and errors, rejected/skipped lead reasons, failed or blocked
 task details and blocked/no-progress notes. Public report submission is never
 autonomous and always requires explicit per-report owner approval.
 
-The same launcher runs the full CLI:
+The same launcher runs the full CLI. On Linux/macOS use `./CyberSnipe`; on
+Windows from a source checkout use `CyberSnipe.cmd` (or the packaged Windows
+launcher). The POSIX launcher uses the repo-local `.venv/bin/python` when
+available (else `python3`), sets `PYTHONPATH` to the checkout's `src/`, and
+works from any current directory or through a symlink.
 
 ```sh
 ./CyberSnipe setup --workspace ~/bounty-workspace
@@ -67,6 +71,32 @@ lists only variables referenced by the workspace's active configuration. The
 workspace `.env` is loaded by the GUI and direct CLI (existing environment
 variables take precedence), and systemd units also load it via
 `EnvironmentFile`; never commit real values.
+
+On a fresh workspace, `setup` also accepts an optional provider setup preset:
+`--preset local-llama|openai|opencode|opencode-go|routerplus|deepseek|openrouter|anthropic|gemini|custom`
+with `--model MODEL` and optional `--base-url URL` (required for `custom`).
+Cloud/custom presets require `--model`; `local-llama` requires `--model` or
+`--discover-local`. Local discovery is explicit opt-in and loopback-only
+(`127.0.0.1`, `::1`, or `localhost`, default `http://127.0.0.1:8080/v1`):
+non-loopback hosts are refused, failures exit nonzero with an actionable
+message and write nothing, and `--discover-local --dry-run` previews without
+writing. A preset generates `config/routing.yaml` with one provider and assigns
+each role except optional `second_opinion`; cloud presets add only the chosen
+provider's environment variable name with an empty value to `.env.example`
+(never a secret). Setup never overwrites an existing `config/routing.yaml`: it
+reports the preset as not applied, preserves the file, and explains next steps.
+Because a single-provider preset uses one model family, the generated reviewer
+entry omits `exclude_family_of_role` and setup warns that the reviewer stage
+requires independent cross-family review; add a second provider family and
+assign it to `reviewer` before relying on review. Without `--preset`, `setup`
+keeps the unassigned safe defaults and provider-free `.env.example`.
+
+`doctor` prints `-> fix: ...` next steps for warnings and failures (and includes
+a JSON-safe `remediation` string on every check), covering Python, `bwrap`,
+browsers (`lightpanda`/`chromium`), optional toolchains (`ast-grep`, `rg`,
+`gitleaks`, `semgrep`, `foundry`), RAM budget, workspace/proxy permissions,
+`llama.cpp` health, configuration diagnostics, the CLI entrypoint, and prompt
+overlays.
 
 Where settings live in the workspace:
 

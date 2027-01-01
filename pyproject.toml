@@ -41,6 +41,7 @@ dev = [
 cybersnipe-cases = "bounty_hunter.case_cli:main"
 bounty-maintenance = "bounty_hunter.maintenance:main"
 bounty-hunter = "bounty_hunter.cli:main"
+cybersnipe = "bounty_hunter.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

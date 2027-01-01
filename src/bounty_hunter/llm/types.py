@@ -90,9 +90,10 @@ class Completion:
     family: str = ""
     usage: UsageCost = field(default_factory=UsageCost)
     raw: Mapping[str, Any] = field(default_factory=dict)
+    reasoning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "content": self.content,
             "tool_calls": [tc.to_dict() for tc in self.tool_calls],
             "finish_reason": self.finish_reason,
@@ -101,6 +102,9 @@ class Completion:
             "family": self.family,
             "usage": self.usage.to_dict(),
         }
+        if self.reasoning:
+            out["reasoning"] = self.reasoning
+        return out
 
 
 @dataclass(frozen=True)

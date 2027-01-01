@@ -517,6 +517,24 @@ def _with_content(msg: Any, content: str) -> Any:
         return msg
 
 
+def _with_metadata(msg: Any, metadata: Mapping[str, Any]) -> Any:
+    if isinstance(msg, ChatMessage):
+        return replace(msg, metadata=dict(metadata))
+    if isinstance(msg, Mapping):
+        out = dict(msg)
+        if metadata:
+            out["metadata"] = dict(metadata)
+        else:
+            out.pop("metadata", None)
+        return out
+    try:
+        cloned = copy.copy(msg)
+        setattr(cloned, "metadata", dict(metadata))
+        return cloned
+    except Exception:
+        return msg
+
+
 def _message_overhead_tokens(msg: Any) -> int:
     if isinstance(msg, ChatMessage):
         empty = replace(msg, content="")
@@ -567,9 +585,24 @@ def _truncate_message_to_tokens(msg: Any, target_tokens: int) -> Any:
     content_budget = max(0, int(target_tokens) - overhead)
     old_content = _get_content(msg)
     new_content = _truncate_text_to_tokens(old_content, content_budget)
-    if new_content == old_content:
-        return msg
-    return _with_content(msg, new_content)
+    new_msg = msg if new_content == old_content else _with_content(msg, new_content)
+    if message_tokens(new_msg) <= target_tokens:
+        return new_msg
+    # Large metadata (e.g. model reasoning replay) can itself exceed the
+    # target after content is exhausted. Truncate metadata strings, then drop
+    # metadata as a last resort so compaction/context fitting stays bounded.
+    metadata = _get_metadata(new_msg)
+    if not metadata:
+        return new_msg
+    without_meta = _with_metadata(new_msg, {})
+    if message_tokens(without_meta) > target_tokens:
+        return without_meta
+    for limit in (16000, 4000, 1000, 256, 64):
+        shrunk = _truncate_strings(dict(metadata), limit)
+        candidate = _with_metadata(new_msg, shrunk if isinstance(shrunk, Mapping) else {})
+        if message_tokens(candidate) <= target_tokens:
+            return candidate
+    return without_meta
 
 
 def _collapse_snippet(text: str, max_chars: int = 220) -> str:
@@ -675,10 +708,9 @@ def _reduce_entry(messages: list[Any], index: int, excess: int) -> tuple[int, bo
         return excess, False
     msg = messages[index]
     current = message_tokens(msg)
-    overhead = _message_overhead_tokens(msg)
-    if current <= overhead:
+    if current <= 1:
         return excess, False
-    target = max(overhead, current - excess)
+    target = max(1, current - excess)
     new_msg = _truncate_message_to_tokens(msg, target)
     new_tokens = message_tokens(new_msg)
     if new_tokens < current:
@@ -805,6 +837,18 @@ def compact_messages(
     before_tokens = sum(message_tokens(m) for m in original)
     keep_last = max(0, int(keep_last))
     max_summary_chars = max(0, int(max_summary_chars))
+
+    if limit <= 0:
+        # A zero/negative budget cannot fit even a framed summary note; drop
+        # all active messages while preserving the input token count.
+        return CompactResult(
+            messages=[],
+            summary="",
+            before_tokens=before_tokens,
+            after_tokens=0,
+            compacted=bool(original),
+            dropped_count=len(original),
+        )
 
     if before_tokens <= limit:
         return CompactResult(
@@ -1083,6 +1127,73 @@ def _truncate_strings(value: Any, max_chars: int, *, depth: int = 0) -> Any:
     return value
 
 
+def _remove_tool_calls_by_ids(msg: Any, drop_ids: set[str]) -> Any:
+    if not drop_ids:
+        return msg
+    if isinstance(msg, ChatMessage):
+        remaining = tuple(tc for tc in msg.tool_calls if _tool_call_id(tc) not in drop_ids)
+        if len(remaining) == len(msg.tool_calls):
+            return msg
+        return replace(msg, tool_calls=remaining)
+    if isinstance(msg, Mapping):
+        raw = msg.get("tool_calls")
+        if not isinstance(raw, (list, tuple)):
+            return msg
+        remaining = [tc for tc in raw if _tool_call_id(tc) not in drop_ids]
+        if len(remaining) == len(raw):
+            return msg
+        out = dict(msg)
+        if remaining:
+            out["tool_calls"] = remaining
+        else:
+            out.pop("tool_calls", None)
+        return out
+    return msg
+
+
+def _repair_tool_call_pairing(messages: Sequence[Any]) -> list[Any]:
+    """Repair orphan tool results and dangling assistant tool calls.
+
+    Drops ``tool`` messages that do not answer a preceding assistant tool call,
+    and removes unanswered tool_calls from the assistant message that emitted
+    them.  Already-valid histories are returned unchanged.
+    """
+    out: list[Any] = []
+    pending_assistant_idx: Optional[int] = None
+    pending_ids: set[str] = set()
+
+    def finalize() -> None:
+        nonlocal pending_assistant_idx, pending_ids
+        if pending_assistant_idx is not None and pending_ids:
+            idx = pending_assistant_idx
+            if 0 <= idx < len(out):
+                out[idx] = _remove_tool_calls_by_ids(out[idx], set(pending_ids))
+        pending_assistant_idx = None
+        pending_ids = set()
+
+    for msg in messages:
+        role = _get_role(msg)
+        if role == "tool":
+            tid = _get_tool_call_id(msg) or ""
+            if pending_assistant_idx is not None and tid and tid in pending_ids:
+                pending_ids.discard(tid)
+                out.append(msg)
+            continue
+        finalize()
+        if role == "assistant":
+            calls = _get_tool_calls(msg)
+            out.append(msg)
+            if calls:
+                ids = {_tool_call_id(tc) for tc in calls if _tool_call_id(tc)}
+                if ids:
+                    pending_assistant_idx = len(out) - 1
+                    pending_ids = ids
+            continue
+        out.append(msg)
+    finalize()
+    return out
+
+
 def _enforce_session_bounds(doc: dict[str, Any]) -> dict[str, Any]:
     if len(_json_bytes(doc)) <= MAX_SESSION_BYTES:
         return doc
@@ -1130,6 +1241,8 @@ def _enforce_session_bounds(doc: dict[str, Any]) -> dict[str, Any]:
                 "summary": "",
                 "updated_at": candidate.get("updated_at", _utc_now()),
             }
+    if isinstance(candidate.get("messages"), list):
+        candidate["messages"] = _repair_tool_call_pairing(candidate["messages"])
     return candidate
 
 
@@ -1172,7 +1285,7 @@ def save_session(workspace: Any, task_id: str, payload: Mapping[str, Any]) -> di
             "" if payload.get("branch_id") is None else str(payload.get("branch_id", ""))
         ),
         "turn": turn,
-        "messages": [_wire_message(m) for m in raw_messages],
+        "messages": _repair_tool_call_pairing([_wire_message(m) for m in raw_messages]),
         "summary": summary,
         "updated_at": updated_at,
     }
@@ -1643,7 +1756,10 @@ def compact_to_windows(
         max_summary_chars=max_summary_chars,
     )
     if result.compacted and result.dropped_count > 0:
-        _, dropped, _ = _partition_for_compaction(original, max(0, int(keep_last)))
+        if not result.messages:
+            dropped = original
+        else:
+            _, dropped, _ = _partition_for_compaction(original, max(0, int(keep_last)))
         if dropped:
             archive_compacted_window(
                 workspace,
@@ -2218,7 +2334,7 @@ def resume_messages(session: Any) -> list[ChatMessage]:
             resumed.append(item)
         elif isinstance(item, Mapping):
             resumed.append(_message_from_wire(item))
-    return resumed
+    return _repair_tool_call_pairing(resumed)
 
 
 def checkpoint_from_messages(

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Repo-local CyberSnipe CLI launcher (uses .venv Python when available).
+set -eu
+
+script=$0
+while [ -L "$script" ]; do
+    link_dir=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
+    target=$(readlink "$script")
+    case $target in
+        /*) script=$target ;;
+        *) script=$link_dir/$target ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH= cd -P "$(dirname "$script")" && pwd)
+
+if [ -x "$SCRIPT_DIR/.venv/bin/python" ]; then
+    PYTHON=$SCRIPT_DIR/.venv/bin/python
+else
+    PYTHON=python3
+fi
+
+if [ -n "${PYTHONPATH-}" ]; then
+    PYTHONPATH="$SCRIPT_DIR/src:$PYTHONPATH"
+else
+    PYTHONPATH="$SCRIPT_DIR/src"
+fi
+export PYTHONPATH
+
+exec "$PYTHON" -m bounty_hunter.cli "$@"

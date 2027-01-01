@@ -11,6 +11,11 @@ This module adds explicit operator operations on top of those existing gates:
   cash-paying scope, matching owner-approved active-testing grant (when active
   testing is requested), loopback scope-proxy socket on the filesystem, and
   optional local warnings.
+* :func:`readiness_guide` / :func:`format_readiness_guide` -- read-only,
+  zero-network guided workflow returning preflight summary, ordered actionable
+  remediation steps/commands, inspected paths, explicit owner-approval
+  reminder, and whether active testing requires a grant. Never enables or
+  writes anything.
 * :func:`enable_live_hunting` / :func:`disable_live_hunting` -- atomic,
   fail-closed, audited config/marker changes. Enabling requires the operator's
   explicit ``acknowledge_authorized_scope=True`` acknowledgement and a clean
@@ -27,10 +32,11 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -51,6 +57,15 @@ MAX_JSON_BYTES = 1024 * 1024
 MAX_MARKER_BYTES = 64
 MAX_AUDIT_ACTIONS = 50
 MAX_MESSAGE_CHARS = 400
+MAX_REMEDIATION_CHARS = 500
+
+OWNER_APPROVAL_REMINDER = (
+    "Real-target testing requires your own written authorization and explicit owner "
+    "approval for every in-scope target. Active testing also requires a valid "
+    "owner_approved: true, unexpired grant matching the fresh active scope (<=72h "
+    "lifetime); preflight and this guide never create, renew, approve, or bypass "
+    "authorization. A green preflight is necessary, not permission by itself."
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
@@ -292,8 +307,120 @@ def _remove_regular_file(path: Path) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Preflight report
+# Preflight report, guidance, and formatting
 # ---------------------------------------------------------------------------
+
+def _preflight_command(
+    root: Path,
+    *,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+) -> str:
+    command = f"bounty-hunter live-preflight --workspace {shlex.quote(str(root))}"
+    if scope_path is not None:
+        command += f" --scope-path {shlex.quote(str(scope_path))}"
+    if grant_path is not None:
+        command += f" --grant-path {shlex.quote(str(grant_path))}"
+    return command
+
+
+def _guidance_entries(checks: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Build ordered, JSON-safe guidance from failed checks plus the ack reminder."""
+    rank = {"blocker": 0, "warning": 1, "info": 2}
+    failed: list[tuple[int, int, Mapping[str, Any]]] = []
+    for index, check in enumerate(checks):
+        if not isinstance(check, Mapping) or bool(check.get("ok")):
+            continue
+        severity = str(check.get("severity", "info"))
+        failed.append((rank.get(severity, 3), index, check))
+    failed.sort(key=lambda item: (item[0], item[1]))
+
+    entries: list[dict[str, Any]] = []
+    for _rank, _index, check in failed:
+        name = str(check.get("name", "")).strip()
+        severity = str(check.get("severity", "info"))
+        action = _sanitize_text(check.get("remediation") or "", MAX_REMEDIATION_CHARS)
+        if not action or action == "No action required.":
+            action = _sanitize_text(
+                f"Resolve {name or 'this check'} and rerun live-preflight.",
+                MAX_REMEDIATION_CHARS,
+            )
+        entries.append(
+            {
+                "priority": severity,
+                "severity": severity,
+                "check": name,
+                "action": action,
+            }
+        )
+
+    ack = next(
+        (
+            check
+            for check in checks
+            if isinstance(check, Mapping)
+            and check.get("name") == "authorization_acknowledgement"
+        ),
+        None,
+    )
+    ack_action = _sanitize_text(
+        ack.get("remediation") if isinstance(ack, Mapping) else "",
+        MAX_REMEDIATION_CHARS,
+    )
+    if not ack_action or ack_action == "No action required.":
+        ack_action = _sanitize_text(
+            "Confirm written authorization/owner approval for every live target before "
+            "enabling live hunting.",
+            MAX_REMEDIATION_CHARS,
+        )
+    entries.append(
+        {
+            "priority": "acknowledgement",
+            "severity": "info",
+            "check": "authorization_acknowledgement",
+            "action": ack_action,
+        }
+    )
+    return entries
+
+
+def _normalize_guidance_entries(items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in items[:50]:
+        if isinstance(item, Mapping):
+            action = _sanitize_text(
+                item.get("action", item.get("remediation", "")),
+                MAX_REMEDIATION_CHARS,
+            )
+            if not action:
+                continue
+            normalized.append(
+                {
+                    "priority": _sanitize_text(
+                        item.get("priority", item.get("severity", "info")), 40
+                    ),
+                    "severity": _sanitize_text(
+                        item.get("severity", "info"), 40
+                    ),
+                    "check": _sanitize_text(item.get("check", ""), 120),
+                    "action": action,
+                }
+            )
+        else:
+            action = _sanitize_text(item, MAX_REMEDIATION_CHARS)
+            if action:
+                normalized.append(
+                    {
+                        "priority": "info",
+                        "severity": "info",
+                        "check": "",
+                        "action": action,
+                    }
+                )
+    return normalized
+
 
 @dataclass
 class LivePreflightReport:
@@ -304,26 +431,38 @@ class LivePreflightReport:
     blockers: list[str]
     warnings: list[str]
     checked_at: str
+    next_steps: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def guidance(self) -> list[dict[str, Any]]:
+        return self.next_steps
 
     def to_dict(self) -> dict[str, Any]:
+        checks_out = [
+            {
+                "name": str(check.get("name", "")),
+                "ok": bool(check.get("ok")),
+                "severity": str(check.get("severity", "info")),
+                "detail": str(check.get("detail", "")),
+                "message": str(check.get("message", check.get("detail", ""))),
+                "remediation": str(check.get("remediation", "")),
+            }
+            for check in self.checks
+            if isinstance(check, Mapping)
+        ]
+        steps = _normalize_guidance_entries(self.next_steps)
+        if not steps:
+            steps = _guidance_entries(checks_out)
         return {
             "ready": bool(self.ready),
             "checked_at": str(self.checked_at),
             "timestamp": str(self.checked_at),
-            "checks": [
-                {
-                    "name": str(check.get("name", "")),
-                    "ok": bool(check.get("ok")),
-                    "severity": str(check.get("severity", "info")),
-                    "detail": str(check.get("detail", "")),
-                    "message": str(check.get("message", check.get("detail", ""))),
-                    "remediation": str(check.get("remediation", "")),
-                }
-                for check in self.checks
-                if isinstance(check, Mapping)
-            ],
+            "checks": checks_out,
             "blockers": [str(item) for item in self.blockers],
             "warnings": [str(item) for item in self.warnings],
+            "next_steps": steps,
+            "guidance": [dict(step) for step in steps],
+            "acknowledgement_required": True,
         }
 
     def format_text(self) -> str:
@@ -341,16 +480,19 @@ def format_preflight(report: LivePreflightReport | Mapping[str, Any]) -> str:
     ready = bool(data.get("ready"))
     lines = [
         f"Live hunting preflight: {'READY' if ready else 'NOT READY'}",
-        f"Checked at: {data.get('checked_at', '')}",
+        f"Checked at: {_sanitize_text(data.get('checked_at', ''), 80)}",
         f"Checks ({len(data.get('checks') or [])}):",
     ]
-    for check in data.get("checks") or []:
+    checks = data.get("checks") or []
+    for check in checks:
         if not isinstance(check, Mapping):
             continue
-        name = str(check.get("name", "?"))
+        name = _sanitize_text(check.get("name", "?"), 120)
         ok = bool(check.get("ok"))
         severity = str(check.get("severity", "info"))
-        detail = str(check.get("detail") or check.get("message") or "")
+        detail = _sanitize_text(
+            check.get("detail") or check.get("message") or "", MAX_MESSAGE_CHARS
+        )
         if ok:
             tag = "PASS"
         elif severity == "blocker":
@@ -360,19 +502,44 @@ def format_preflight(report: LivePreflightReport | Mapping[str, Any]) -> str:
         else:
             tag = "INFO"
         lines.append(f"  [{tag}] {name}: {detail}")
-        remediation = str(check.get("remediation") or "").strip()
+        remediation = _sanitize_text(
+            check.get("remediation") or "", MAX_REMEDIATION_CHARS
+        )
         if not ok and remediation:
             lines.append(f"         fix: {remediation}")
         elif ok and remediation and remediation != "No action required.":
             lines.append(f"         next: {remediation}")
-    blockers = [str(item) for item in (data.get("blockers") or [])]
-    warnings = [str(item) for item in (data.get("warnings") or [])]
+    blockers = [
+        _sanitize_text(item, MAX_MESSAGE_CHARS)
+        for item in (data.get("blockers") or [])
+    ]
+    warnings = [
+        _sanitize_text(item, MAX_MESSAGE_CHARS)
+        for item in (data.get("warnings") or [])
+    ]
     if blockers:
         lines.append(f"Blockers ({len(blockers)}):")
         lines.extend(f"  - {item}" for item in blockers)
     if warnings:
         lines.append(f"Warnings ({len(warnings)}):")
         lines.extend(f"  - {item}" for item in warnings)
+    steps = _normalize_guidance_entries(
+        data.get("next_steps") or data.get("guidance")
+    )
+    if not steps and isinstance(checks, list):
+        steps = _guidance_entries(checks)
+    if steps:
+        lines.append(f"Next steps ({len(steps)}):")
+        for index, step in enumerate(steps, 1):
+            action = str(step.get("action") or "").strip()
+            if not action:
+                continue
+            tag = str(step.get("priority") or step.get("severity") or "info")
+            check_name = str(step.get("check") or "").strip()
+            prefix = f"  {index}. [{tag}]"
+            if check_name:
+                prefix += f" {check_name}:"
+            lines.append(f"{prefix} {action}")
     if ready:
         lines.append(
             "Result: ready to enable live hunting after explicit operator acknowledgement "
@@ -806,12 +973,31 @@ def _select_and_validate_scope(
     try:
         path = _discover_scope_path(root, scope_path)
     except ValueError as exc:
-        info["detail"] = _sanitize_text(exc)
-        info["remediation"] = (
-            f"Create or refresh exactly one verified scope at {root}/cases/<case>/scope.json "
-            f"(verified_at within 24h), or pass scope_path explicitly; inspect candidates with: "
-            f"find {root}/cases -name scope.json -o -name researcher-scope.json"
-        )
+        detail = _sanitize_text(exc)
+        info["detail"] = detail
+        low = detail.lower()
+        if scope_path is not None:
+            info["path"] = _resolve_input_path(root, scope_path)
+        if "ambiguous" in low:
+            info["remediation"] = (
+                f"Keep exactly one scope file under {root}/cases/<case>/ or pass "
+                f"scope_path explicitly; only use a scope backed by written authorization, "
+                f"then rerun: {_preflight_command(root, scope_path=scope_path)}"
+            )
+        elif "no scope.json" in low:
+            default_scope = root / "cases" / "<case>" / "scope.json"
+            requested = scope_path or default_scope
+            info["remediation"] = (
+                f"Obtain written authorization and create one verified scope at "
+                f"{default_scope} (verified_at within 24h), or pass a scope_path; "
+                f"rerun: {_preflight_command(root, scope_path=requested)}"
+            )
+        else:
+            info["remediation"] = (
+                f"Fix the cases/scope layout (real dirs, no symlinks) and create one verified "
+                f"scope for an authorized program at {root}/cases/<case>/scope.json; "
+                f"rerun: {_preflight_command(root, scope_path=scope_path)}"
+            )
         return info
     info["path"] = path
     info["case_id"] = _selected_case_id(root, path)
@@ -866,18 +1052,49 @@ def _select_and_validate_scope(
         info["remediation"] = "No action required."
         return info
     except ValueError as exc:
-        info["detail"] = _sanitize_text(exc)
-        info["remediation"] = (
-            f"Re-verify the program policy and write a fresh scope.json with verified_at within 24h "
-            f"(or pass a fresh scope_path), then rerun: bounty-hunter go-live --workspace {root} "
-            "--acknowledge-authorized-scope"
-        )
+        detail = _sanitize_text(exc)
+        info["detail"] = detail
+        low = detail.lower()
+        scope_file = info.get("path") or (root / "cases" / "<case>" / "scope.json")
+        scope_text = str(scope_file)
+        command = _preflight_command(root, scope_path=scope_file)
+        if "stale" in low:
+            info["remediation"] = (
+                f"Scope at {scope_text} is stale: re-verify policy and update verified_at "
+                f"within 24h (only with written authorization), then rerun: {command}"
+            )
+        elif "ended" in low or "expired" in low:
+            info["remediation"] = (
+                f"Scope window at {scope_text} ended: obtain renewed written authorization, "
+                f"update ends_at, then rerun: {command}"
+            )
+        elif "not found" in low:
+            info["remediation"] = (
+                f"Scope file not found at {scope_text}: obtain written authorization and "
+                f"write a verified scope there (verified_at within 24h), then rerun: {command}"
+            )
+        elif "source-only" in low:
+            info["remediation"] = (
+                f"{scope_text} is source-only: obtain owner approval and an active scope "
+                f"(allow_active_testing=true) plus owner-approved grant, or disable active "
+                f"testing; rerun: {command}"
+            )
+        elif "cash" in low or "bounty" in low or "policy" in low or "eligible" in low:
+            info["remediation"] = (
+                f"Only test verified cash-paying programs with policy evidence and exact "
+                f"eligible assets: re-verify policy and fix {scope_text}, then rerun: {command}"
+            )
+        else:
+            info["remediation"] = (
+                f"Re-verify policy and write a fresh {scope_text} with verified_at within 24h "
+                f"(only with written authorization), then rerun: {command}"
+            )
         return info
     except Exception:
         info["detail"] = "scope could not be read or validated"
         info["remediation"] = (
-            f"Check file ownership/permissions and validate the scope file manually; "
-            f"run: bounty-hunter doctor --workspace {root}"
+            f"Check file ownership/permissions and validate the scope file manually, then "
+            f"rerun: bounty-hunter doctor --workspace {root}"
         )
         return info
 
@@ -1163,7 +1380,14 @@ def _build_preflight(
         remediation: Any = "No action required.",
     ) -> None:
         safe_detail = _sanitize_text(detail)
-        safe_remediation = _sanitize_text(remediation, 500)
+        safe_remediation = _sanitize_text(remediation, MAX_REMEDIATION_CHARS)
+        if not ok and (
+            not safe_remediation or safe_remediation == "No action required."
+        ):
+            safe_remediation = _sanitize_text(
+                f"Resolve {name} above, then rerun: {_preflight_command(root)}",
+                MAX_REMEDIATION_CHARS,
+            )
         checks.append(
             {
                 "name": name,
@@ -1198,7 +1422,8 @@ def _build_preflight(
             False,
             "blocker",
             exc,
-            f"Create/select a real workspace directory and run: bounty-hunter setup --workspace {root}",
+            f"Create or select a real workspace directory (not a symlink or file), then "
+            f"initialize it with: bounty-hunter setup --workspace {root}",
         )
 
     try:
@@ -1219,7 +1444,9 @@ def _build_preflight(
             False,
             "blocker",
             exc,
-            f"Inspect and replace the state path with a real directory: ls -ld {root}/state",
+            f"Inspect {root}/state with: ls -ld {root}/state; replace a symlink or "
+            f"non-directory with a real private directory (or rerun bounty-hunter setup "
+            f"--workspace {root})",
         )
 
     # 2. Workspace configuration and flags.
@@ -1274,7 +1501,10 @@ def _build_preflight(
                 False,
                 "blocker",
                 detail,
-                f"Run setup or fix config/pipeline.yaml flags, then verify: bounty-hunter doctor --workspace {root}",
+                f"Initialize the workspace with: bounty-hunter setup --workspace {root}; or "
+                f"fix boolean pipeline flags (dispatch_enabled, cron_paused, "
+                f"allow_active_testing_default) in existing {root}/config/pipeline.yaml or "
+                f".json, then verify: bounty-hunter doctor --workspace {root}",
             )
     else:
         add(
@@ -1304,7 +1534,9 @@ def _build_preflight(
                 False,
                 "warning",
                 "autonomy.operator_inbox_enabled is false; parked human-approval items may not be recorded",
-                f"Set autonomy.operator_inbox_enabled: true in {root}/config/pipeline.yaml",
+                f"Set autonomy.operator_inbox_enabled: true in "
+                f"{root}/config/pipeline.yaml (or .json), then rerun: "
+                f"{_preflight_command(root)}",
             )
         else:
             add("operator_inbox", True, "warning", "operator inbox is enabled for parked human-approval items")
@@ -1316,7 +1548,9 @@ def _build_preflight(
                 False,
                 "warning",
                 "autonomy.redacted_livestream is not enabled; operator-facing logs may expose target details",
-                f"Set autonomy.redacted_livestream: true in {root}/config/pipeline.yaml",
+                f"Set autonomy.redacted_livestream: true in "
+                f"{root}/config/pipeline.yaml (or .json), or export "
+                f"BOUNTY_REDACTED_LIVESTREAM=true, then rerun: {_preflight_command(root)}",
             )
         else:
             add("livestream_redaction", True, "warning", "redacted livestream/export output is enabled")
@@ -1342,7 +1576,10 @@ def _build_preflight(
             False,
             "blocker",
             "dispatch marker state is unknown (non-regular file, symlink, or unsafe state directory)",
-            f"Inspect and remove unsafe marker manually (never follow symlinks): ls -l {root}/state/scout_dispatch.enabled",
+            f"Inspect {root}/state/scout_dispatch.enabled with: ls -l "
+            f"{root}/state/scout_dispatch.enabled; if it is a symlink or non-regular file, "
+            f"replace it manually without following links, then rerun: "
+            f"{_preflight_command(root)}",
         )
     elif not config_ok or flags["dispatch_enabled"] is None:
         add(
@@ -1350,7 +1587,8 @@ def _build_preflight(
             False,
             "blocker",
             "dispatch marker cannot be reconciled because config is invalid",
-            f"Fix config first, then run: bounty-hunter doctor --workspace {root}",
+            f"Fix the config blocker first, then verify with: bounty-hunter doctor "
+            f"--workspace {root}; then rerun: {_preflight_command(root)}",
         )
     else:
         switch = "Disabled" if marker == "Absent" else marker
@@ -1369,7 +1607,8 @@ def _build_preflight(
                 "blocker",
                 f"marker/config mismatch (config dispatch={declared}, marker={marker}); fail closed",
                 f"Reconcile with: bounty-hunter live-off --workspace {root} "
-                f"(then re-run go-live when ready)",
+                f"(restores safe defaults and removes the marker); then rerun: "
+                f"{_preflight_command(root)} and re-run go-live only when ready",
             )
 
     # 4. Scope discovery and validation.
@@ -1380,7 +1619,12 @@ def _build_preflight(
         "program_key": None,
         "case_id": None,
         "detail": "workspace is not valid",
-        "remediation": "",
+        "remediation": (
+            f"Initialize the workspace with: bounty-hunter setup --workspace {root}; then "
+            f"obtain written authorization and create a verified scope at "
+            f"{root}/cases/<case>/scope.json; rerun: "
+            f"{_preflight_command(root, scope_path=scope_path)}"
+        ),
     }
     config_active_requested = bool(flags.get("allow_active_testing_default") is True) or bool(
         require_active_testing is True
@@ -1413,6 +1657,7 @@ def _build_preflight(
     )
 
     grant_info = ""
+    grant_file: Path | None = _resolve_input_path(root, grant_path) if grant_path is not None else None
     if not active_requested:
         add(
             "active_grant",
@@ -1427,16 +1672,22 @@ def _build_preflight(
             False,
             "blocker",
             "cannot validate active-testing grant because no valid scope/program_key is available",
-            "Fix the scope blocker first, then author or renew the owner-approved grant.",
+            f"Fix the scope blocker first; then obtain written owner approval and author an "
+            f"owner_approved:true, unexpired grant under {root / active_grant.GRANT_DIR} "
+            f"(or pass grant_path); rerun: "
+            f"{_preflight_command(root, scope_path=scope_path, grant_path=grant_file)}",
         )
     elif scope.get("allow_active_testing") is not True:
+        scope_file = scope_info.get("path") or scope_path or (root / "cases" / "<case>" / "scope.json")
         add(
             "active_grant",
             False,
             "blocker",
             "active testing requested but the valid scope is source-only (allow_active_testing is false)",
-            f"Derive a grant-backed researcher scope for {program_key}, or disable active testing; "
-            f"run: bounty-hunter doctor --workspace {root}",
+            f"Active testing requires an owner-approved active scope for {program_key} at "
+            f"{scope_file} plus a matching grant, or disable active testing; obtain written "
+            f"owner approval, then rerun: "
+            f"{_preflight_command(root, scope_path=scope_file, grant_path=grant_file)}",
         )
     else:
         try:
@@ -1447,6 +1698,16 @@ def _build_preflight(
                 grant_path=grant_path,
                 now=now,
             )
+            if grant_path is not None:
+                grant_file = _resolve_input_path(root, grant_path)
+            else:
+                try:
+                    grant_file = active_grant.grant_path_for(
+                        str(grant.get("program_key") or program_key), workspace=root
+                    )
+                except Exception:
+                    plat, handle = active_grant.parse_program_key(program_key)
+                    grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
             grant_info = (
                 f"valid owner-approved grant for {grant['program_key']} "
                 f"expiring {grant['expires_at']}"
@@ -1460,7 +1721,9 @@ def _build_preflight(
                         False,
                         "warning",
                         f"active-testing grant expires within 1h ({_iso(expires)})",
-                        "Renew the owner-approved grant before live active testing.",
+                        f"Ask the owner to renew written approval before {_iso(expires)} and "
+                        f"update expires_at in {grant_file} (preflight never renews grants); "
+                        f"rerun: {_preflight_command(root, grant_path=grant_file)}",
                     )
                 else:
                     add(
@@ -1473,24 +1736,62 @@ def _build_preflight(
                 pass
         except (ValueError, active_grant.GrantError) as exc:
             detail = _sanitize_text(exc)
-            plat, handle = active_grant.parse_program_key(program_key)
-            grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
-            add(
-                "active_grant",
-                False,
-                "blocker",
-                detail,
-                f"Owner must author or renew an owner_approved:true, unexpired grant matching "
-                f"{program_key} at {grant_file} (or pass grant_path); preflight never creates or "
-                f"approves grants",
+            low = detail.lower()
+            try:
+                plat, handle = active_grant.parse_program_key(program_key)
+            except Exception:
+                plat, handle = "hackerone", str(program_key).split(":", 1)[-1]
+            if grant_file is None:
+                grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
+            grant_text = str(grant_file)
+            command = _preflight_command(
+                root,
+                scope_path=scope_info.get("path") or scope_path,
+                grant_path=grant_file,
             )
+            if "not found" in low or "no active-testing grant" in low:
+                remediation = (
+                    f"Obtain written owner approval and create an owner_approved:true, "
+                    f"unexpired grant for {program_key} at {grant_text} (preflight never creates "
+                    f"grants); rerun: {command}"
+                )
+            elif "expired" in low:
+                remediation = (
+                    f"Grant for {program_key} at {grant_text} is expired: request renewed "
+                    f"written owner approval and update granted_at/expires_at (<=72h lifetime); "
+                    f"rerun: {command}"
+                )
+            elif "owner_approved" in low or "owner approval" in low:
+                remediation = (
+                    f"Grant at {grant_text} lacks explicit owner approval: obtain written owner "
+                    f"approval and set owner_approved: true only if approved; rerun: {command}"
+                )
+            elif "future" in low:
+                remediation = (
+                    f"Grant timestamps at {grant_text} are in the future: correct granted_at to "
+                    f"the actual owner approval time; rerun: {command}"
+                )
+            else:
+                remediation = (
+                    f"Invalid grant for {program_key} at {grant_text}: owner must supply a valid "
+                    f"owner_approved:true, unexpired grant matching scope hosts/assets; rerun: "
+                    f"{command}"
+                )
+            add("active_grant", False, "blocker", detail, remediation)
         except Exception:
+            if grant_file is None:
+                try:
+                    plat, handle = active_grant.parse_program_key(program_key)
+                    grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
+                except Exception:
+                    grant_file = root / active_grant.GRANT_DIR
             add(
                 "active_grant",
                 False,
                 "blocker",
                 "active-testing grant could not be validated",
-                "Owner must author or renew a valid grant; inspect with: "
+                f"Owner must author or renew a valid owner_approved:true grant for {program_key} "
+                f"at {grant_file} (preflight never creates or approves grants); inspect with: "
                 f"bounty-hunter doctor --workspace {root}",
             )
 
@@ -1526,14 +1827,21 @@ def _build_preflight(
         proxy_config_ok,
         "blocker",
         proxy_config_detail,
-        f"Set sandboxes defaults.egress_mode: scope_proxy_only and use explicit loopback proxy URLs, "
-        f"then run: bounty-hunter doctor --workspace {root}",
+        "No action required."
+        if proxy_config_ok
+        else (
+            f"Set sandboxes defaults.egress_mode: scope_proxy_only and use explicit loopback "
+            f"proxy_url/scope_proxy_url values with a port and no credentials in "
+            f"{root}/config/pipeline.yaml (or .json), then verify: bounty-hunter doctor "
+            f"--workspace {root}"
+        ),
     )
 
     proxy_socket_ok = False
     proxy_detail = "workspace is not valid"
-    proxy_remediation = "No action required."
+    proxy_remediation = f"Initialize the workspace with: bounty-hunter setup --workspace {root}"
     proxy_socket_path: Path | None = None
+    expected_socket: Path | None = None
     try:
         if not workspace_ok:
             raise ValueError("workspace is not valid")
@@ -1542,6 +1850,8 @@ def _build_preflight(
         candidates = _scope_proxy_candidates(scope_info, root)
         if not candidates:
             raise ValueError("missing per-case loopback scope proxy socket")
+        if len(candidates) == 1:
+            expected_socket = candidates[0]
         valid_sockets: list[Path] = []
         for socket_path in candidates:
             if len(str(socket_path).encode("utf-8")) > proxy_manager.MAX_UNIX_SOCKET_PATH:
@@ -1560,10 +1870,40 @@ def _build_preflight(
             raise ValueError(f"scope proxy socket missing or directory not exclusive: {expected}")
     except ValueError as exc:
         proxy_detail = _sanitize_text(exc)
-        proxy_remediation = (
-            f"Start the per-case loopback scope proxy so its socket directory contains only proxy.sock, "
-            f"and verify with: bounty-hunter doctor --workspace {root}"
+        low = proxy_detail.lower()
+        command = _preflight_command(
+            root, scope_path=scope_info.get("path") or scope_path, grant_path=grant_path
         )
+        if not workspace_ok:
+            proxy_remediation = (
+                f"Create/initialize a real workspace first with: bounty-hunter setup "
+                f"--workspace {root}"
+            )
+        elif not isinstance(scope, dict):
+            proxy_remediation = (
+                f"Fix the scope blocker first so the per-case proxy socket path is known, then "
+                f"start the loopback scope proxy and rerun: {command}"
+            )
+        elif "ambiguous" in low:
+            proxy_remediation = (
+                f"Pass an explicit case-scoped --scope-path so exactly one loopback scope proxy "
+                f"socket is selected, then rerun: {command}"
+            )
+        elif "exceeds" in low:
+            proxy_remediation = (
+                f"Use a shorter workspace/case path so the scope proxy socket stays within the "
+                f"96-byte AF_UNIX limit, then rerun: {command}"
+            )
+        else:
+            socket_hint = str(
+                expected_socket
+                or f"{root}/state/researcher-proxies/run/<case>/proxy.sock"
+            )
+            proxy_remediation = (
+                f"Start the per-case loopback scope proxy so {socket_hint} exists in a 0700 "
+                f"directory containing only proxy.sock; restrict perms with: chmod 700 "
+                f"{root}/state/researcher-proxies; verify: bounty-hunter doctor --workspace {root}"
+            )
     add("proxy_socket", proxy_socket_ok, "blocker", proxy_detail, proxy_remediation)
 
     if workspace_ok:
@@ -1580,10 +1920,16 @@ def _build_preflight(
                     False,
                     "warning",
                     f"proxy state directory permissions are {oct(mode)}; expected 0o700",
-                    f"chmod 700 {state_dir}",
+                    f"Restrict the proxy state directory with: chmod 700 {state_dir}; then rerun: "
+                    f"{_preflight_command(root, scope_path=scope_path, grant_path=grant_path)}",
                 )
             else:
-                add("proxy_permissions", True, "warning", "proxy state directory permissions are private")
+                add(
+                    "proxy_permissions",
+                    True,
+                    "warning",
+                    "proxy state directory permissions are private",
+                )
 
     # 7. Cheap Bubblewrap check (warning only; never smoke-executes bwrap here).
     bwrap_bin = shutil.which("bwrap")
@@ -1600,18 +1946,26 @@ def _build_preflight(
             False,
             "warning",
             "bwrap binary not found; live hunting isolation is unavailable on this host",
-            f"Install Bubblewrap or use a Linux workspace, then check: bounty-hunter doctor --workspace {root}",
+            f"Install Bubblewrap (for example the bubblewrap package) on Linux, then check: "
+            f"bounty-hunter doctor --workspace {root}",
         )
 
     # 8. Explicit authorization acknowledgement reminder.
+    go_live_command = f"bounty-hunter go-live --workspace {root} --acknowledge-authorized-scope"
+    if require_active_testing is True:
+        go_live_command += " --active-testing"
+    if scope_path is not None:
+        go_live_command += f" --scope-path {scope_info.get('path') or scope_path}"
+    if grant_path is not None:
+        go_live_command += f" --grant-path {grant_file or grant_path}"
     add(
         "authorization_acknowledgement",
         True,
         "info",
         "enable_live_hunting requires acknowledge_authorized_scope=True confirming written "
         "authorization for every live target; preflight never grants authorization or contacts targets",
-        f"Explicit enable command (after reviewing preflight): bounty-hunter go-live --workspace {root} "
-        "--acknowledge-authorized-scope",
+        f"Confirm written authorization/owner approval for every live target, then explicitly "
+        f"run: {go_live_command}",
     )
 
     return LivePreflightReport(
@@ -1620,6 +1974,7 @@ def _build_preflight(
         blockers=blockers,
         warnings=warnings,
         checked_at=_iso(now),
+        next_steps=_guidance_entries(checks),
     )
 
 
@@ -1640,6 +1995,361 @@ def live_preflight(
         grant_path=grant_path,
         require_active_testing=None,
     )
+
+
+def _readiness_paths(
+    root: Path,
+    *,
+    scope_path: Path | str | None,
+    grant_path: Path | str | None,
+) -> dict[str, Any]:
+    """Collect the filesystem paths inspected by readiness guidance (read-only)."""
+    paths: dict[str, Any] = {
+        "workspace": str(root),
+        "config_yaml": str(root / "config" / "pipeline.yaml"),
+        "config_json": str(root / "config" / "pipeline.json"),
+        "state_directory": str(root / "state"),
+        "marker": str(_marker_path(root)),
+        "proxy_state_directory": str(root / PROXY_STATE_RELATIVE),
+        "proxy_run_directory": str(root / PROXY_STATE_RELATIVE / "run"),
+        "proxy_socket": None,
+        "scope": None,
+        "scope_explicit": scope_path is not None,
+        "scope_candidates": [],
+        "grant": None,
+        "grant_explicit": grant_path is not None,
+        "grant_directory": str(root / active_grant.GRANT_DIR),
+        "audit": str(_audit_path(root)),
+    }
+
+    resolved_scope: Path | None = None
+    try:
+        resolved_scope = _discover_scope_path(root, scope_path)
+    except Exception:
+        if scope_path is not None:
+            try:
+                resolved_scope = _resolve_input_path(root, scope_path)
+            except Exception:
+                resolved_scope = None
+
+    candidates: list[Path] = []
+    if resolved_scope is not None:
+        candidates.append(resolved_scope)
+    cases_dir = root / "cases"
+    try:
+        info = _lstat(cases_dir)
+        if (
+            info is not None
+            and not stat.S_ISLNK(info.st_mode)
+            and stat.S_ISDIR(info.st_mode)
+        ):
+            for entry in sorted(cases_dir.iterdir(), key=lambda item: item.name):
+                entry_info = _lstat(entry)
+                if (
+                    entry_info is None
+                    or stat.S_ISLNK(entry_info.st_mode)
+                    or not stat.S_ISDIR(entry_info.st_mode)
+                ):
+                    continue
+                for name in ("researcher-scope.json", "scope.json"):
+                    candidate = entry / name
+                    if os.path.lexists(candidate):
+                        if candidate not in candidates:
+                            candidates.append(candidate)
+                        break
+    except Exception:
+        pass
+    for name in ("researcher-scope.json", "scope.json"):
+        candidate = root / name
+        if os.path.lexists(candidate):
+            if candidate not in candidates:
+                candidates.append(candidate)
+            break
+    paths["scope_candidates"] = [str(candidate) for candidate in candidates]
+    if resolved_scope is not None:
+        paths["scope"] = str(resolved_scope)
+    elif len(candidates) == 1:
+        paths["scope"] = str(candidates[0])
+
+    resolved_grant: Path | None = None
+    if grant_path is not None:
+        try:
+            resolved_grant = _resolve_input_path(root, grant_path)
+        except Exception:
+            resolved_grant = None
+    elif resolved_scope is not None:
+        try:
+            info = _lstat(resolved_scope)
+            if (
+                info is not None
+                and not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISREG(info.st_mode)
+            ):
+                raw = _read_regular_bytes(resolved_scope, MAX_JSON_BYTES)
+                scope_doc = json.loads(raw.decode("utf-8"))
+                if isinstance(scope_doc, dict):
+                    key = scope_guard.program_key(scope_doc)
+                    canonical = active_grant.grant_path_for(key, workspace=root)
+                    resolved_grant = canonical
+                    plat, handle = active_grant.parse_program_key(key)
+                    legacy = root / active_grant.GRANT_DIR / f"{handle}.json"
+                    if (
+                        not os.path.lexists(canonical)
+                        and plat == "hackerone"
+                        and os.path.lexists(legacy)
+                    ):
+                        resolved_grant = legacy
+        except Exception:
+            pass
+    if resolved_grant is not None:
+        paths["grant"] = str(resolved_grant)
+
+    if resolved_scope is not None:
+        case_id = _selected_case_id(root, resolved_scope)
+        if case_id:
+            try:
+                paths["proxy_socket"] = str(
+                    proxy_manager.socket_for(case_id, root / PROXY_STATE_RELATIVE)
+                )
+            except Exception:
+                paths["proxy_socket"] = None
+        else:
+            try:
+                socket_candidates = _scope_proxy_candidates({"case_id": None}, root)
+            except Exception:
+                socket_candidates = []
+            if len(socket_candidates) == 1:
+                paths["proxy_socket"] = str(socket_candidates[0])
+            elif socket_candidates:
+                paths["proxy_socket_candidates"] = [
+                    str(item) for item in socket_candidates
+                ]
+    return paths
+
+
+def _flatten_paths_checked(paths: Mapping[str, Any]) -> list[str]:
+    ordered: list[str] = []
+    for key in (
+        "workspace",
+        "scope",
+        "grant",
+        "config_yaml",
+        "config_json",
+        "state_directory",
+        "marker",
+        "proxy_state_directory",
+        "proxy_socket",
+        "audit",
+    ):
+        value = paths.get(key)
+        if isinstance(value, str) and value and value not in ordered:
+            ordered.append(value)
+    for key in ("scope_candidates", "proxy_socket_candidates"):
+        values = paths.get(key)
+        if isinstance(values, list):
+            for value in values:
+                if isinstance(value, str) and value and value not in ordered:
+                    ordered.append(value)
+    return ordered
+
+
+def readiness_guide(
+    workspace: Path | str,
+    *,
+    now: datetime | str | None = None,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+    active_testing: bool = False,
+) -> dict[str, Any]:
+    """Read-only, zero-network guided workflow for reaching live-hunting readiness.
+
+    Returns a JSON-safe status with the preflight summary, ordered remediation
+    steps/commands, inspected paths, explicit owner-approval/acknowledgement
+    reminders, and whether active testing requires an owner-approved grant. This
+    helper never writes files, enables dispatch, creates/approves scopes or
+    grants, or contacts targets.
+    """
+    root = Path(workspace).expanduser()
+    now_dt = _coerce_now(now)
+    report = _build_preflight(
+        root,
+        now=now_dt,
+        scope_path=scope_path,
+        grant_path=grant_path,
+        require_active_testing=True if active_testing else None,
+    )
+    report_dict = report.to_dict()
+    paths = _readiness_paths(
+        root,
+        scope_path=scope_path,
+        grant_path=grant_path,
+    )
+
+    grant_check = next(
+        (
+            check
+            for check in report.checks
+            if isinstance(check, Mapping) and check.get("name") == "active_grant"
+        ),
+        None,
+    )
+    grant_required = not (
+        isinstance(grant_check, Mapping)
+        and bool(grant_check.get("ok"))
+        and "active testing not requested"
+        in str(grant_check.get("detail", "")).lower()
+    )
+
+    enable_command = (
+        f"bounty-hunter go-live --workspace {shlex.quote(str(root))} "
+        "--acknowledge-authorized-scope"
+    )
+    if active_testing:
+        enable_command += " --active-testing"
+    if scope_path is not None:
+        resolved_scope = paths.get("scope") or _resolve_input_path(root, scope_path)
+        enable_command += f" --scope-path {shlex.quote(str(resolved_scope))}"
+    if grant_path is not None:
+        resolved_grant = paths.get("grant") or _resolve_input_path(root, grant_path)
+        enable_command += f" --grant-path {shlex.quote(str(resolved_grant))}"
+
+    if report.ready:
+        acknowledgement_action = (
+            "Confirm written authorization/owner approval for every live target, then "
+            f"explicitly run: {enable_command}"
+        )
+    else:
+        acknowledgement_action = (
+            "After resolving blockers, confirm written authorization/owner approval for every "
+            f"live target, then explicitly run: {enable_command}"
+        )
+    if active_testing:
+        acknowledgement_action += (
+            " (active testing requires a valid owner-approved grant matching the active scope)"
+        )
+    elif grant_required:
+        acknowledgement_action += (
+            " (current scope/config implies active testing and requires a valid "
+            "owner-approved grant; add --active-testing only if enabling active testing)"
+        )
+    else:
+        acknowledgement_action += (
+            " (active testing is not requested; if requested later it requires a valid "
+            "owner-approved grant matching an active scope)"
+        )
+
+    next_steps = [
+        dict(step)
+        for step in report_dict.get("next_steps", [])
+        if isinstance(step, Mapping)
+        and step.get("check") != "authorization_acknowledgement"
+    ]
+    next_steps.append(
+        {
+            "priority": "acknowledgement",
+            "severity": "info",
+            "check": "authorization_acknowledgement",
+            "action": _sanitize_text(
+                acknowledgement_action, MAX_REMEDIATION_CHARS
+            ),
+        }
+    )
+    steps = [str(step.get("action", "")) for step in next_steps]
+
+    return {
+        "status": "ready" if report.ready else "blocked",
+        "ready": bool(report.ready),
+        "workspace": str(root),
+        "checked_at": report.checked_at,
+        "active_testing": bool(active_testing),
+        "active_testing_requested": bool(grant_required),
+        "active_testing_requires_grant": bool(grant_required),
+        "grant_required": bool(grant_required),
+        "requires_grant": bool(grant_required),
+        "preflight": report_dict,
+        "preflight_summary": _preflight_summary(report),
+        "next_steps": next_steps,
+        "steps": steps,
+        "paths": paths,
+        "paths_checked": _flatten_paths_checked(paths),
+        "owner_approval_reminder": _sanitize_text(OWNER_APPROVAL_REMINDER, 700),
+        "owner_approval_required": True,
+        "acknowledgement_required": True,
+        "read_only": True,
+        "network_io": False,
+    }
+
+
+def format_readiness_guide(
+    workspace: Path | str,
+    *,
+    now: datetime | str | None = None,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+    active_testing: bool = False,
+) -> str:
+    """Render the read-only readiness guide as bounded, sanitized text."""
+    guide = readiness_guide(
+        workspace,
+        now=now,
+        scope_path=scope_path,
+        grant_path=grant_path,
+        active_testing=active_testing,
+    )
+    ready = bool(guide.get("ready"))
+    lines = [
+        f"Live hunting readiness guide: {'READY' if ready else 'BLOCKED'}",
+        f"Workspace: {_sanitize_text(guide.get('workspace', ''), MAX_MESSAGE_CHARS)}",
+        f"Checked at: {_sanitize_text(guide.get('checked_at', ''), 80)}",
+        f"Active testing: requested={str(bool(guide.get('active_testing'))).lower()}, "
+        f"requires owner-approved grant={str(bool(guide.get('active_testing_requires_grant'))).lower()}",
+    ]
+    summary = guide.get("preflight_summary") or {}
+    lines.append(
+        "Preflight: "
+        f"{'READY' if summary.get('ready') else 'NOT READY'} "
+        f"(blockers={summary.get('blocker_count', 0)}, warnings={summary.get('warning_count', 0)})"
+    )
+    paths = guide.get("paths") if isinstance(guide.get("paths"), Mapping) else {}
+    lines.append("Paths checked:")
+    for key in (
+        "workspace",
+        "scope",
+        "grant",
+        "config_yaml",
+        "config_json",
+        "state_directory",
+        "marker",
+        "proxy_socket",
+        "audit",
+    ):
+        value = paths.get(key)
+        if isinstance(value, str) and value:
+            lines.append(f"  - {key}: {_sanitize_text(value, MAX_MESSAGE_CHARS)}")
+    candidates = paths.get("scope_candidates")
+    if isinstance(candidates, list) and candidates:
+        lines.append("  - scope_candidates:")
+        for candidate in candidates[:10]:
+            lines.append(f"      - {_sanitize_text(candidate, MAX_MESSAGE_CHARS)}")
+    steps = guide.get("steps") if isinstance(guide.get("steps"), list) else []
+    if steps:
+        lines.append(f"Steps ({len(steps)}):")
+        for index, step in enumerate(steps, 1):
+            lines.append(f"  {index}. {_sanitize_text(step, MAX_REMEDIATION_CHARS)}")
+    blockers = summary.get("blockers") if isinstance(summary, Mapping) else []
+    if isinstance(blockers, list) and blockers:
+        lines.append(f"Blockers ({len(blockers)}):")
+        for blocker in blockers:
+            lines.append(f"  - {_sanitize_text(blocker, MAX_MESSAGE_CHARS)}")
+    lines.append(
+        "Owner approval reminder: "
+        f"{_sanitize_text(guide.get('owner_approval_reminder', ''), 700)}"
+    )
+    lines.append(
+        "Result: read-only guidance; made no changes and performed no network I/O. "
+        "Live hunting still requires explicit acknowledgement and owner approval."
+    )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1992,6 +2702,11 @@ def live_status(workspace: Path | str) -> dict[str, Any]:
         marker = dispatch_marker(root)
     except Exception:
         marker = "Unknown"
+    guidance_summary: dict[str, Any] = {
+        "acknowledgement_required": True,
+        "owner_approval_reminder": _sanitize_text(OWNER_APPROVAL_REMINDER, 700),
+        "next_steps": [],
+    }
     try:
         report = live_preflight(root)
         preflight_summary = {
@@ -1999,6 +2714,7 @@ def live_status(workspace: Path | str) -> dict[str, Any]:
             "blockers": len(report.blockers),
             "warnings": len(report.warnings),
         }
+        guidance_summary["next_steps"] = report.to_dict().get("next_steps", [])
     except Exception:
         preflight_summary = {"ready": False, "blockers": 1, "warnings": 0}
 
@@ -2031,6 +2747,7 @@ def live_status(workspace: Path | str) -> dict[str, Any]:
         "preflight_ready": bool(preflight_summary["ready"]),
         "preflight_blockers": int(preflight_summary["blockers"]),
         "preflight_warnings": int(preflight_summary["warnings"]),
+        "guidance": guidance_summary,
         "audit": {
             "path": str(_audit_path(root)),
             "last_action": last_action,

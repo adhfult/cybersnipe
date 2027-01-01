@@ -72,6 +72,15 @@ _TERMINAL_STATUSES = frozenset(
     }
 )
 PANES = ("events", "status", "history", "inbox", "help")
+_ERROR_KINDS = frozenset({"error", "failed", "blocked"})
+_ERROR_STATUSES = frozenset(
+    {"error", "failed", "blocked", "killed", "killed_by_watchdog"}
+)
+_ERROR_WATCHDOG_ACTIONS = frozenset({"kill_branch", "abort"})
+_FILTER_KIND_ALIASES = {
+    "errors": frozenset({"error", "failed", "blocked"}),
+    "failures": frozenset({"error", "failed", "blocked"}),
+}
 
 
 def _utc_iso() -> str:
@@ -481,6 +490,10 @@ class LiveTuiModel:
         self.current_tool = ""
         self.last_compaction = ""
         self.recent_steering: list[str] = []
+        self.event_filter_kind = ""
+        self.event_filter_text = ""
+        self.follow_tail = True
+        self.diagnostics_visible = False
 
         self.history_windows: list[Any] = []
         self.history_query = ""
@@ -1120,8 +1133,297 @@ class LiveTuiModel:
             if not self.status or self.status == "idle":
                 self.status = "running"
 
+    # -- event filtering / tail / error navigation / diagnostics ----------
+
+    @staticmethod
+    def _event_is_error(ev: TuiEvent) -> bool:
+        kind = (ev.kind or "").strip().lower()
+        status = (ev.status or "").strip().lower()
+        action = (ev.action or "").strip().lower()
+        if kind in _ERROR_KINDS:
+            return True
+        if status in _ERROR_STATUSES:
+            return True
+        if kind == "watchdog" and (
+            action in _ERROR_WATCHDOG_ACTIONS
+            or status in _ERROR_WATCHDOG_ACTIONS
+        ):
+            return True
+        return False
+
+    def _event_filter_active(self) -> bool:
+        return bool(self.event_filter_kind or self.event_filter_text)
+
+    def event_matches_filter(self, event_or_dict: Any) -> bool:
+        ev = normalize_event(event_or_dict)
+        if not self._event_filter_active():
+            return True
+        kind_filter = self.event_filter_kind.strip().lower()
+        if kind_filter:
+            allowed = _FILTER_KIND_ALIASES.get(
+                kind_filter, frozenset({kind_filter})
+            )
+            if ev.kind.strip().lower() not in allowed:
+                return False
+        text_filter = self.event_filter_text.strip().lower()
+        if text_filter:
+            fields = [
+                ev.kind,
+                ev.task,
+                ev.branch,
+                ev.tool,
+                ev.message,
+                ev.status,
+                ev.action,
+                str(ev.turn),
+                f"turn={ev.turn}",
+            ]
+            haystack = " ".join(fields).lower()
+            if text_filter not in haystack:
+                return False
+        return True
+
+    def filtered_events(self) -> list[TuiEvent]:
+        if not self._event_filter_active():
+            return list(self.events)
+        return [ev for ev in self.events if self.event_matches_filter(ev)]
+
+    def _visible_event_count(self) -> int:
+        if not self._event_filter_active():
+            return len(self.events)
+        return len(self.filtered_events())
+
+    def _parse_filter_expression(self, expression: str) -> tuple[str, str]:
+        raw = _text(expression).strip()
+        if not raw or raw.lower() in (
+            "clear",
+            "none",
+            "off",
+            "reset",
+            "-",
+            "*",
+        ):
+            return "", ""
+        kind = ""
+        text_bits: list[str] = []
+        for token in raw.split():
+            low = token.lower()
+            if low.startswith("kind="):
+                kind = token.split("=", 1)[1].strip().lower()
+            elif low.startswith("kind:"):
+                kind = token.split(":", 1)[1].strip().lower()
+            else:
+                text_bits.append(token)
+        return kind, " ".join(text_bits).strip()
+
+    def set_event_filter(self, kind: str = "", text: str = "") -> None:
+        self.event_filter_kind = _text(kind).strip().lower()
+        self.event_filter_text = _text(text).strip()
+        if self.follow_tail:
+            self.scroll_offset = 0
+        else:
+            self._clamp_scroll()
+
+    def clear_event_filter(self) -> None:
+        self.set_event_filter("", "")
+
+    def apply_filter_expression(self, expression: str) -> dict[str, Any]:
+        kind, text = self._parse_filter_expression(expression)
+        self.set_event_filter(kind, text)
+        self.selected_pane = "events"
+        active = self._event_filter_active()
+        matching = len(self.filtered_events())
+        total = len(self.events)
+        if not active:
+            self.status_message = "Event filter cleared"
+        elif matching == 0:
+            self.status_message = "No events match filter"
+        else:
+            self.status_message = f"Filter active: {matching}/{total} events"
+        return {
+            "action": "filter",
+            "kind": self.display_text(self.event_filter_kind),
+            "text": self.display_text(self.event_filter_text),
+            "active": active,
+            "count": matching,
+            "total": total,
+            "message": self.display_text(self.status_message),
+        }
+
+    def _filter_indicator(self) -> str:
+        bits: list[str] = []
+        if self.event_filter_kind:
+            bits.append(f"kind:{self.event_filter_kind}")
+        if self.event_filter_text:
+            bits.append(f"text:{self.event_filter_text}")
+        return ",".join(bits) or "none"
+
+    def set_follow_tail(self, follow: bool) -> bool:
+        self.follow_tail = bool(follow)
+        if self.follow_tail:
+            self.scroll_offset = 0
+        else:
+            self._clamp_scroll()
+        return self.follow_tail
+
+    def toggle_follow_tail(self) -> bool:
+        return self.set_follow_tail(not self.follow_tail)
+
+    def error_indices(self) -> list[int]:
+        return [
+            idx
+            for idx, ev in enumerate(self.filtered_events())
+            if self._event_is_error(ev)
+        ]
+
+    def jump_to_error(self, direction: str = "next") -> dict[str, Any]:
+        events = self.filtered_events()
+        indices = [
+            idx for idx, ev in enumerate(events) if self._event_is_error(ev)
+        ]
+        if not indices:
+            self.status_message = "No error events"
+            return {"action": "error", "message": "No error events"}
+        anchor = max(0, min(len(events) - 1, len(events) - 1 - self.scroll_offset))
+        direction = "prev" if _text(direction).strip().lower() in (
+            "prev",
+            "previous",
+            "older",
+            "back",
+            "p",
+        ) else "next"
+        error_set = set(indices)
+        if direction == "prev":
+            if anchor in error_set:
+                candidates = [idx for idx in indices if idx < anchor]
+                target = candidates[-1] if candidates else indices[-1]
+            else:
+                candidates = [idx for idx in indices if idx <= anchor]
+                if candidates:
+                    target = candidates[-1]
+                elif anchor < indices[0]:
+                    target = indices[0]
+                else:
+                    target = indices[-1]
+        else:
+            if anchor in error_set:
+                candidates = [idx for idx in indices if idx > anchor]
+                target = candidates[0] if candidates else indices[0]
+            else:
+                candidates = [idx for idx in indices if idx >= anchor]
+                if candidates:
+                    target = candidates[0]
+                elif anchor > indices[-1]:
+                    target = indices[-1]
+                else:
+                    target = indices[0]
+        offset = max(0, len(events) - 1 - target)
+        self.scroll_offset = offset
+        self.follow_tail = offset == 0
+        self.selected_pane = "events"
+        ev = events[target]
+        ordinal = indices.index(target) + 1
+        self.status_message = f"Error {ordinal}/{len(indices)}: {ev.kind}"
+        return {
+            "action": "jump",
+            "index": target,
+            "count": len(indices),
+            "offset": offset,
+            "kind": self.display_text(ev.kind),
+            "status": self.display_text(ev.status),
+            "direction": direction,
+        }
+
+    def diagnostics(self) -> dict[str, Any]:
+        filtered = self.filtered_events()
+        errors = sum(1 for ev in filtered if self._event_is_error(ev))
+        funcs, err = self._history_functions()
+        history_available = bool(funcs) and not err
+        history_detail = (
+            err
+            or self.history_message
+            or ("available" if history_available else "unavailable")
+        )
+        return {
+            "workspace": self.display_text(str(self.workspace)),
+            "events_total": len(self.events),
+            "events_filtered": len(filtered),
+            "errors": errors,
+            "filter_kind": self.display_text(self.event_filter_kind),
+            "filter_text": self.display_text(self.event_filter_text),
+            "filter_active": self._event_filter_active(),
+            "follow_tail": bool(self.follow_tail),
+            "scroll_offset": self.scroll_offset,
+            "livestream": bool(self._livestream),
+            "history_available": history_available,
+            "history_message": self.display_text(history_detail),
+            "history_windows": len(self.history_windows),
+            "inbox_open": self.open_inbox_count,
+            "last_compaction": self.display_text(self.last_compaction),
+            "task": self.display_text(self.task),
+            "branch": self.display_text(self.branch),
+            "status": self.display_text(self.status),
+            "watchdog_warnings": self.watchdog_warnings,
+            "watchdog_kills": self.watchdog_kills,
+            "status_message": self.display_text(self.status_message),
+            "pane": self.selected_pane,
+        }
+
+    def diagnostics_lines(self, width: int) -> list[str]:
+        data = self.diagnostics()
+        raw_lines = [
+            "Diagnostics:",
+            f"  workspace={data['workspace']}",
+            (
+                f"  events total={data['events_total']} "
+                f"filtered={data['events_filtered']} errors={data['errors']}"
+            ),
+            (
+                f"  filter active={str(data['filter_active']).lower()} "
+                f"kind={data['filter_kind'] or '-'} "
+                f"text={data['filter_text'] or '-'}"
+            ),
+            (
+                f"  tail={'on' if data['follow_tail'] else 'off'} "
+                f"scroll={data['scroll_offset']}"
+            ),
+            f"  livestream={'ON' if data['livestream'] else 'off'}",
+            (
+                f"  history available={str(data['history_available']).lower()} "
+                f"windows={data['history_windows']} "
+                f"msg={data['history_message'] or '-'}"
+            ),
+            f"  inbox open={data['inbox_open']}",
+            (
+                f"  task={data['task'] or '-'} branch={data['branch'] or '-'} "
+                f"status={data['status'] or '-'}"
+            ),
+            (
+                f"  watchdog warnings={data['watchdog_warnings']} "
+                f"kills={data['watchdog_kills']}"
+            ),
+            f"  compaction={data['last_compaction'] or '-'}",
+        ]
+        if data["status_message"]:
+            raw_lines.append(f"  notice={data['status_message']}")
+        return [self._line(raw, width) for raw in raw_lines]
+
+    def _diagnostics_action(self) -> dict[str, Any]:
+        self.status_message = (
+            "Diagnostics visible" if self.diagnostics_visible else "Diagnostics hidden"
+        )
+        return {
+            "action": "diagnostics",
+            "visible": bool(self.diagnostics_visible),
+            "diagnostics": self.diagnostics(),
+        }
+
+    def toggle_diagnostics(self) -> dict[str, Any]:
+        self.diagnostics_visible = not self.diagnostics_visible
+        return self._diagnostics_action()
+
     def _clamp_scroll(self) -> None:
-        maximum = max(0, len(self.events) - 1)
+        maximum = max(0, self._visible_event_count() - 1)
         self.scroll_offset = max(0, min(maximum, self.scroll_offset))
 
     def ingest(self, event_or_dict: Any) -> TuiEvent:
@@ -1130,7 +1432,10 @@ class LiveTuiModel:
         if len(self.events) > self.max_events:
             del self.events[: len(self.events) - self.max_events]
         self._apply_event(ev)
-        self._clamp_scroll()
+        if self.follow_tail:
+            self.scroll_offset = 0
+        else:
+            self._clamp_scroll()
         return ev
 
     # -- key handling / navigation ----------------------------------------
@@ -1183,8 +1488,15 @@ class LiveTuiModel:
         self.command_buffer = (self.command_buffer + text)[:4000]
 
     def _scroll_events(self, delta: int) -> None:
-        maximum = max(0, len(self.events) - 1)
-        self.scroll_offset = max(0, min(maximum, self.scroll_offset + delta))
+        maximum = max(0, self._visible_event_count() - 1)
+        new_offset = max(0, min(maximum, self.scroll_offset + delta))
+        self.scroll_offset = new_offset
+        if new_offset == 0 and delta < 0:
+            self.follow_tail = True
+        elif new_offset > 0:
+            self.follow_tail = False
+        elif delta > 0:
+            self.follow_tail = False
 
     def _history_read_active(self) -> bool:
         return self.selected_pane == "history" and bool(
@@ -1269,6 +1581,8 @@ class LiveTuiModel:
                 "count": len(results),
                 "message": self.history_message,
             }
+        if mode == "filter":
+            return self.apply_filter_expression(text)
         if mode == "command":
             return self._run_command(text)
         return {"action": "cancel"}
@@ -1339,6 +1653,48 @@ class LiveTuiModel:
         if name == "livestream":
             self.enable_livestream()
             return {"action": "livestream", "active": True}
+        if name == "filter":
+            return self.apply_filter_expression(arg)
+        if name == "tail":
+            mode = arg.lower()
+            if mode in ("on", "true", "1", "enable", "enabled"):
+                follow = self.set_follow_tail(True)
+            elif mode in ("off", "false", "0", "disable", "disabled"):
+                follow = self.set_follow_tail(False)
+            elif mode in ("", "toggle"):
+                follow = self.toggle_follow_tail()
+            else:
+                self.status_message = "Usage: tail [on|off|toggle]"
+                return {"action": "error", "message": self.status_message}
+            return {"action": "tail", "follow": follow}
+        if name in (
+            "errors",
+            "error",
+            "next-error",
+            "prev-error",
+            "next_error",
+            "prev_error",
+        ):
+            if name in ("prev-error", "prev_error"):
+                direction = "prev"
+            elif name in ("next-error", "next_error"):
+                direction = "next"
+            else:
+                direction = (
+                    "prev"
+                    if arg.lower() in ("prev", "previous", "older", "back", "p")
+                    else "next"
+                )
+            return self.jump_to_error(direction)
+        if name == "diagnostics":
+            mode = arg.lower()
+            if mode in ("on", "true", "1", "show", "enable", "enabled"):
+                self.diagnostics_visible = True
+                return self._diagnostics_action()
+            if mode in ("off", "false", "0", "hide", "disable", "disabled"):
+                self.diagnostics_visible = False
+                return self._diagnostics_action()
+            return self.toggle_diagnostics()
         if name == "help":
             self.selected_pane = "help"
             return {"action": "help"}
@@ -1376,12 +1732,19 @@ class LiveTuiModel:
             return None
 
         lowered = k.lower() if len(k) == 1 else k
-        if lowered in ("s", "/", ":"):
-            mode = {"s": "steer", "/": "search", ":": "command"}[lowered]
+        if lowered in ("s", "/", ":", "f"):
+            mode = {
+                "s": "steer",
+                "/": "search",
+                ":": "command",
+                "f": "filter",
+            }[lowered]
             self.input_mode = mode
             self.command_buffer = extra
             if mode == "search":
                 self.selected_pane = "history"
+            elif mode == "filter":
+                self.selected_pane = "events"
             return {"action": "input", "mode": mode}
         if lowered == "enter":
             return None
@@ -1404,6 +1767,13 @@ class LiveTuiModel:
         if lowered in ("pgup", "pageup"):
             self._page_up()
             return None
+        if lowered == "t":
+            follow = self.toggle_follow_tail()
+            return {"action": "tail", "follow": follow}
+        if lowered == "e":
+            return self.jump_to_error("prev" if k == "E" else "next")
+        if lowered == "d":
+            return self.toggle_diagnostics()
         if lowered == "h":
             self.selected_pane = "history"
             windows = self.load_history_windows()
@@ -1511,7 +1881,8 @@ class LiveTuiModel:
         )
         metrics2 = (
             f"findings={self.findings_count}  inbox={self.open_inbox_count}  "
-            f"watchdog=w{self.watchdog_warnings}/k{self.watchdog_kills}"
+            f"watchdog=w{self.watchdog_warnings}/k{self.watchdog_kills}  "
+            f"tail={'on' if self.follow_tail else 'off'}"
         )
         if compact:
             lines: list[str] = []
@@ -1527,10 +1898,28 @@ class LiveTuiModel:
 
     def _event_rows(self, width: int) -> list[str]:
         if not self.events:
-            return [self._line("(no events yet)", width)]
-        return [self._line(self.event_text(ev), width) for ev in self.events]
+            placeholder = (
+                "(no events match filter)"
+                if self._event_filter_active()
+                else "(no events yet)"
+            )
+            return [self._line(placeholder, width)]
+        rows = self.filtered_events()
+        if not rows:
+            return [self._line("(no events match filter)", width)]
+        return [self._line(self.event_text(ev), width) for ev in rows]
+
+    def _events_header(self, range_text: str, width: int) -> str:
+        text = (
+            f"EVENTS {range_text} scroll={self.scroll_offset} "
+            f"tail={'on' if self.follow_tail else 'off'}"
+        )
+        if self._event_filter_active():
+            text += f" filter={self._filter_indicator()}"
+        return self._line(text, width)
 
     def _status_lines(self, width: int) -> list[str]:
+        filtered_count = len(self.filtered_events())
         raw_lines = [
             f"Goal: {self.goal or '(not set)'}",
             f"Status: {self.status or 'idle'}" + (" [PAUSED]" if self.paused else ""),
@@ -1542,6 +1931,15 @@ class LiveTuiModel:
             f"Watchdog: warnings={self.watchdog_warnings} kills={self.watchdog_kills}",
             f"Current tool: {self.current_tool or '-'}",
             f"Livestream: {'REDACTED' if self._livestream else 'off'}",
+            f"Tail: {'on' if self.follow_tail else 'off'}  Scroll: {self.scroll_offset}",
+            (
+                f"Events: {filtered_count}/{len(self.events)}"
+                + (
+                    f"  Filter: {self._filter_indicator()}"
+                    if self._event_filter_active()
+                    else ""
+                )
+            ),
         ]
         if self.last_compaction:
             raw_lines.append(f"Compaction: {self.last_compaction}")
@@ -1551,7 +1949,10 @@ class LiveTuiModel:
                 raw_lines.append(f"  - {item}")
         if self.status_message:
             raw_lines.append(f"Notice: {self.status_message}")
-        return [self._line(raw, width) for raw in raw_lines]
+        lines = [self._line(raw, width) for raw in raw_lines]
+        if self.diagnostics_visible:
+            return self.diagnostics_lines(width) + lines
+        return lines
 
     def _history_pane_lines(self, width: int, visible: int) -> list[str]:
         if self.read_window_id and self.read_content:
@@ -1625,6 +2026,10 @@ class LiveTuiModel:
             ": command mode (steer/search/read/inbox/pause/quit)",
             "p pause hunt (calls optional pause callback)",
             "l enable sticky REDACTED LIVESTREAM (one-way)",
+            "f filter events (kind=<kind> and/or text)",
+            "t follow tail on/off     e errors  E previous error",
+            "d toggle diagnostics",
+            ":filter ... :tail [on|off] :errors [next|prev] :diagnostics",
             "Operator gates are never approved or submitted here.",
         ]
         return [self._line(raw, width) for raw in raw_lines]
@@ -1653,11 +2058,16 @@ class LiveTuiModel:
         return []
 
     def _input_lines(self, width: int) -> list[str]:
-        prompts = {"steer": "steer> ", "search": "search> ", "command": ": "}
+        prompts = {
+            "steer": "steer> ",
+            "search": "search> ",
+            "filter": "filter> ",
+            "command": ": ",
+        }
         if self.input_mode:
             raw = prompts.get(self.input_mode, "> ") + self.command_buffer + "_"
         else:
-            raw = "press s to steer, / to search, : for command"
+            raw = "press s to steer, / to search, f to filter, : for command"
         lines = [self._line(raw, width)]
         if self.status_message:
             lines.append(self._line(f"! {self.status_message}", width))
@@ -1669,8 +2079,17 @@ class LiveTuiModel:
             "i inbox  s steer  p pause  l livestream  ? help  q quit"
         )
 
+    def _footer_extra(self) -> str:
+        return (
+            "f filter  t tail  e errors  d diagnostics  "
+            ":filter :tail :errors :diagnostics"
+        )
+
     def _footer_compact(self) -> str:
-        return "Tab panes j/k scroll h hist / search s steer p pause l live q quit"
+        return (
+            "Tab panes j/k scroll h hist / search s steer p pause l live "
+            "f filter t tail e err d diag q quit"
+        )
 
     def _decorate(self, lines: list[str], color: bool) -> str:
         if color:
@@ -1696,7 +2115,10 @@ class LiveTuiModel:
             return self._render_compact(width, height, color)
         header = self._header_lines(width, False)
         input_lines = self._input_lines(width)
-        footer = [self._line(self._footer_text(), width)]
+        footer = [
+            self._line(self._footer_text(), width),
+            self._line(self._footer_extra(), width),
+        ]
         fixed = len(header) + len(input_lines) + len(footer)
         body_h = max(1, height - fixed)
 
@@ -1705,18 +2127,16 @@ class LiveTuiModel:
         right_w = max(1, width - left_w - 3)
 
         event_rows = self._event_rows(left_w)
+        filtered = self.filtered_events()
+        total_rows = len(filtered) if self.events else 0
         event_visible = max(1, body_h - 1)
         start = max(0, len(event_rows) - event_visible - self.scroll_offset)
         selected = event_rows[start : start + event_visible]
-        if event_rows:
-            range_text = f"{start + 1}-{start + len(selected)}/{len(event_rows)}"
+        if total_rows > 0 and selected:
+            range_text = f"{start + 1}-{start + len(selected)}/{total_rows}"
         else:
             range_text = "0/0"
-        left_lines = [
-            self._line(
-                f"EVENTS {range_text} scroll={self.scroll_offset}", left_w
-            )
-        ] + selected
+        left_lines = [self._events_header(range_text, left_w)] + selected
 
         side_visible = max(1, body_h - 1)
         side_body = self._side_lines(self.selected_pane, right_w, side_visible)
@@ -1745,18 +2165,16 @@ class LiveTuiModel:
         body_h = max(1, height - fixed)
         if self.selected_pane == "events":
             rows = self._event_rows(width)
+            filtered = self.filtered_events()
+            total_rows = len(filtered) if self.events else 0
             visible = max(1, body_h - 1)
             start = max(0, len(rows) - visible - self.scroll_offset)
             selected = rows[start : start + visible]
-            if rows:
-                range_text = f"{start + 1}-{start + len(selected)}/{len(rows)}"
+            if total_rows > 0 and selected:
+                range_text = f"{start + 1}-{start + len(selected)}/{total_rows}"
             else:
                 range_text = "0/0"
-            body = [
-                self._line(
-                    f"EVENTS {range_text} scroll={self.scroll_offset}", width
-                )
-            ] + selected
+            body = [self._events_header(range_text, width)] + selected
         else:
             visible = max(1, body_h - 1)
             side = self._side_lines(self.selected_pane, width, visible)
@@ -1936,6 +2354,9 @@ class PlainLiveView:
             f"findings={self.model.findings_count} "
             f"inbox={self.model.open_inbox_count}"
         )
+        raw += f" tail={'on' if self.model.follow_tail else 'off'}"
+        if self.model._event_filter_active():
+            raw += f" filter={self.model._filter_indicator()}"
         if self.model.paused:
             raw += " paused=true"
         if self.model.redaction_active:
@@ -1961,7 +2382,8 @@ class PlainLiveView:
             before = (self.model.status, self.model.iteration, self.model.cost_usd)
             ev = self.model.ingest(raw)
             ingested.append(ev)
-            self.emit_event(ev)
+            if self.model.event_matches_filter(ev):
+                self.emit_event(ev)
             after = (self.model.status, self.model.iteration, self.model.cost_usd)
             if after != before:
                 status_changed = True
@@ -2011,6 +2433,35 @@ class PlainLiveView:
             self._emit_prepared_lines(self.model._help_lines(self.width))
         elif name == "pane":
             self._write_raw(f"pane={action.get('pane', '')}")
+        elif name == "filter":
+            message = action.get("message") or (
+                f"filter matches={action.get('count', 0)}/"
+                f"{action.get('total', 0)}"
+            )
+            self._write_raw(message)
+            if action.get("count", 0) > 0:
+                self._emit_prepared_lines(self.model._event_rows(self.width))
+        elif name == "tail":
+            follow = bool(action.get("follow"))
+            self._write_raw(f"tail={'on' if follow else 'off'}")
+        elif name == "jump":
+            self._write_raw(
+                f"jump index={action.get('index', 0)} "
+                f"count={action.get('count', 0)} "
+                f"offset={action.get('offset', 0)} "
+                f"kind={action.get('kind', '')}"
+            )
+            events = self.model.filtered_events()
+            idx = action.get("index")
+            if isinstance(idx, int) and 0 <= idx < len(events):
+                self.emit_event(events[idx])
+        elif name == "diagnostics":
+            visible = bool(action.get("visible"))
+            self._write_raw(f"diagnostics={'visible' if visible else 'hidden'}")
+            if visible:
+                self._emit_prepared_lines(
+                    self.model.diagnostics_lines(self.width)
+                )
 
     def handle_line(self, line: str) -> Optional[dict[str, Any]]:
         raw = _text(line).strip()
@@ -2062,6 +2513,21 @@ class PlainLiveView:
             }
         elif raw.startswith(":"):
             action = self.model._run_command(raw[1:])
+        elif lowered == "filter" or lowered.startswith("filter "):
+            action = self.model._run_command(raw)
+        elif lowered == "tail" or lowered.startswith("tail "):
+            action = self.model._run_command(raw)
+        elif lowered in (
+            "errors",
+            "error",
+            "next-error",
+            "prev-error",
+            "next_error",
+            "prev_error",
+        ) or lowered.startswith(("errors ", "error ")):
+            action = self.model._run_command(raw)
+        elif lowered == "diagnostics" or lowered.startswith("diagnostics "):
+            action = self.model._run_command(raw)
         elif lowered.startswith("steer ") or lowered.startswith("steer:"):
             text = raw.split(":", 1)[1] if lowered.startswith("steer:") else raw[6:]
             message = self.model.steer(

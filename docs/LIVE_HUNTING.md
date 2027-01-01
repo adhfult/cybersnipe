@@ -31,11 +31,28 @@ LivePreflightReport(
     blockers: list[str],
     warnings: list[str],
     checked_at: str,
-)  # .to_dict() -> JSON-safe dict; .format_text() -> str
+    next_steps: list[dict] = [],   # .guidance is an alias
+)  # .to_dict() -> JSON-safe dict (includes next_steps/guidance); .format_text() -> str
 
 live_preflight(
     workspace, *, now=None, scope_path=None, grant_path=None
 ) -> LivePreflightReport
+
+readiness_guide(
+    workspace, *,
+    now=None,
+    scope_path=None,
+    grant_path=None,
+    active_testing=False,
+) -> dict  # read-only, zero-network JSON-safe workflow status
+
+format_readiness_guide(
+    workspace, *,
+    now=None,
+    scope_path=None,
+    grant_path=None,
+    active_testing=False,
+) -> str
 
 enable_live_hunting(
     workspace, *,
@@ -94,11 +111,54 @@ dict forms; `go-live` maps to `enable_live_hunting` with
 Reports and audit data never include tokens, auth headers, `.env` values, or
 other secrets.
 
+## Readiness guide and remediations
+
+`readiness_guide` and `format_readiness_guide` provide a repeatable, guided
+workflow for reaching readiness without enabling anything. Like preflight they
+are **read-only and make zero network calls**: they never write files, create
+scopes or grants, approve authorization, enable dispatch, connect to the proxy
+socket, or contact targets. Each failed or warning check has a bounded,
+sanitized, actionable `remediation` string (for example exact
+`bounty-hunter live-preflight --workspace ...`, `bounty-hunter doctor ...`,
+`bounty-hunter setup ...`, `bounty-hunter live-off ...`, and `chmod 700 ...`
+commands plus the expected scope/grant file paths). Preflight reports also
+carry ordered JSON-safe `next_steps` (aliased as `guidance`): blockers first,
+then warnings, followed by the explicit acknowledgement reminder.
+`format_preflight` prints this as a concise "Next steps" section.
+
+The readiness guide returns a JSON-safe dict with:
+
+- `ready`, `status`, and the `preflight` report plus `preflight_summary`;
+- `steps` (ordered remediation strings) and structured `next_steps`, ending
+  with the explicit enable/acknowledgement reminder;
+- `paths` and `paths_checked`: workspace config/state/marker/audit, scope
+  candidates, active-testing grant path, and expected proxy socket path;
+- `active_testing`, `active_testing_requested`,
+  `active_testing_requires_grant` (`grant_required`), reflecting whether active
+  testing (explicitly or via the scope/config) requires a valid
+  owner-approved grant;
+- `owner_approval_reminder` and `acknowledgement_required: true`.
+
+Passing `active_testing=True` evaluates preflight as if active testing were
+requested, so source-only scopes or missing/invalid/expired grants surface as
+actionable blockers. Explicit `scope_path`/`grant_path` values are carried into
+the remediation commands and inspected paths. Remediation text never asks the
+operator to fabricate, bypass, or disable a gate, and never includes secrets.
+Real-target testing still requires your own written authorization and explicit
+owner approval for every target; a ready guide is necessary, not permission by
+itself. Enabling remains an explicit `go-live` call with
+`--acknowledge-authorized-scope` (and `--active-testing` only when backed by a
+valid owner-approved grant).
+
 ## Enable / status / disable
 
 ```sh
 # Inspect state and preflight without changing anything
 bounty-hunter live-status --workspace "$WS" --json
+
+# Read-only readiness workflow with actionable next steps (no changes)
+bounty-hunter live-guide --workspace "$WS"
+bounty-hunter live-guide --workspace "$WS" --active-testing --json
 
 # Enable live dispatch only (source-only unless scope/grant allow otherwise)
 bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope
@@ -131,8 +191,9 @@ dispatch is enabled. Any verification failure rolls the config and marker back.
 Grants and scopes are never created or changed.
 
 `live_status` returns a compact, JSON-safe summary of config flags/dispatch
-gate, marker, preflight readiness/blocker count, and the last audited action
-time. It is read-only.
+gate, marker, preflight readiness/blocker count, a `guidance` summary with the
+owner-approval reminder and ordered next steps, and the last audited action
+time. It is read-only and performs no network I/O.
 
 ## Revocation
 
@@ -158,7 +219,10 @@ The audit log remains as a record of opt-in/opt-out.
 - Never creates, edits, or approves an active-testing grant or authorization.
 - Never bypasses `scope_guard`, the scope proxy, exact asset allowlists, rate
   limits, or the dispatch gate.
-- Never performs network I/O during preflight or audit/status calls, and never
-  auto-executes remediation commands.
+- Never performs network I/O during preflight, readiness-guide, or
+  audit/status calls, and never auto-executes remediation commands.
 - Never weakens fail-closed behavior on missing, stale, ambiguous, paused, or
   non-paying scope.
+- Never treats a ready preflight or readiness guide as authorization: explicit
+  written authorization/owner approval and `--acknowledge-authorized-scope`
+  remain mandatory.
