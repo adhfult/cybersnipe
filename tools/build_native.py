@@ -310,7 +310,7 @@ def pinned_go(compiler, folder, item):
 
 def app_files(files):
     prefixes = ("src/bounty_hunter/", "config/", "vendor/", "adapters/", "sandbox_backend/",
-                "scripts/", "ops/", "windows/", "docs/")
+                "scripts/", "ops/", "windows/", "docs/", "skills/")
     roots = {"pyproject.toml", "LICENSE", "README.md", "PIPELINE.md", "SECURITY.md", "CHANGELOG.md",
              "bounty_hourly_review.py", "bounty_progress_watch.py", "bounty_scout_tick.py",
              "dispatch_with_scopes.py", "install.sh", "sync_profiles.sh", "export_bundle.sh"}
