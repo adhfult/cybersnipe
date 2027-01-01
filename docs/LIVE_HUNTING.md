@@ -1,0 +1,164 @@
+# Guided live hunting: preflight, opt-in, and revocation
+
+Live hunting remains **off by default**. Safe defaults are unchanged:
+
+```yaml
+pipeline:
+  dispatch_enabled: false          # no live dispatch
+  cron_paused: true                # scheduled jobs stay paused
+  allow_active_testing_default: false
+```
+
+`state/scout_dispatch.enabled` stays absent unless dispatch is explicitly
+enabled, and must remain consistent with `dispatch_enabled`. Preflight is
+read-only and makes **zero network calls**. Enabling requires an explicit
+operator acknowledgement per invocation; nothing is enabled by setting a flag
+or running preflight.
+
+> Real-target testing requires your own written authorization/owner approval
+> for every target, plus fresh verified scope and (when active testing is
+> requested) a valid owner-approved active-testing grant. A green preflight is
+> necessary, not permission by itself.
+
+## Module API
+
+`bounty_hunter.autonomy.live_ops` provides:
+
+```python
+LivePreflightReport(
+    ready: bool,
+    checks: list[dict],
+    blockers: list[str],
+    warnings: list[str],
+    checked_at: str,
+)  # .to_dict() -> JSON-safe dict; .format_text() -> str
+
+live_preflight(
+    workspace, *, now=None, scope_path=None, grant_path=None
+) -> LivePreflightReport
+
+enable_live_hunting(
+    workspace, *,
+    acknowledge_authorized_scope=False,
+    enable_dispatch=True,
+    allow_active_testing=False,
+    now=None,
+    scope_path=None,
+    grant_path=None,
+    unpause_cron=False,
+) -> dict
+
+disable_live_hunting(workspace, *, now=None) -> dict
+
+live_status(workspace) -> dict
+
+format_preflight(report) -> str
+```
+
+The CLI exposes `bounty-hunter go-live`, `live-status`, `live-off`, and
+`live-preflight` as thin wrappers over these functions (`--json` returns the
+dict forms; `go-live` maps to `enable_live_hunting` with
+`--acknowledge-authorized-scope`, `--active-testing`, and `--unpause-cron`).
+
+## Preflight checks
+
+`live_preflight` inspects only local state and filesystem metadata:
+
+- **Workspace/state**: real workspace and `state/` directories; symlinks or
+  non-directories fail closed.
+- **Config**: existing `config/pipeline.yaml` (or `.json`) loads cleanly,
+  pipeline flags are boolean, and freshness limits satisfy the 24h ceiling.
+- **Marker consistency**: `state/scout_dispatch.enabled` agrees with
+  `dispatch_enabled`; unknown, symlinked, or mismatched marker state blocks.
+- **Scope**: one unambiguous fresh scope (verified within 24h, not past
+  `ends_at`) under `cases/<case>/researcher-scope.json` or `scope.json`, or
+  supplied via `scope_path`. Source-only scopes are accepted for source-only
+  dispatch; active-testing scopes must be `status: active`, cash-payable,
+  policy-evidenced, and carry exact `eligible_http_assets`.
+- **Active-testing grant**: required when active testing is requested (config
+  flag or `allow_active_testing: true` in scope). Validated read-only via
+  `security.active_grant` rules: owner-approved, unexpired (<=72h lifetime),
+  matching `program_key`/platform, hosts and exact assets covered by scope.
+  Preflight never creates, edits, or approves a grant.
+- **Loopback scope proxy**: configured proxy/egress settings are loopback
+  scope-proxy only; the per-case `proxy.sock` exists on disk inside an exclusive
+  private directory. Preflight never connects to or health-checks the socket.
+- **Warnings**: Bubblewrap availability, operator inbox, and redacted
+  livestream settings are reported as warnings where applicable; they do not
+  silently enable anything. Remediation text is guidance only and is never
+  auto-executed.
+- **Authorization acknowledgement**: always reported as a reminder; the
+  actual gate is the `acknowledge_authorized_scope=True` argument to
+  `enable_live_hunting`.
+
+Reports and audit data never include tokens, auth headers, `.env` values, or
+other secrets.
+
+## Enable / status / disable
+
+```sh
+# Inspect state and preflight without changing anything
+bounty-hunter live-status --workspace "$WS" --json
+
+# Enable live dispatch only (source-only unless scope/grant allow otherwise)
+bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope
+
+# Request active testing too (requires active scope + matching valid grant)
+bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope --active-testing
+
+# Optional: explicitly unpause scheduled jobs too (still off unless asked)
+bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope --unpause-cron
+
+# Revoke: restore safe defaults, remove marker, keep cron paused
+bounty-hunter live-off --workspace "$WS"
+```
+
+
+`enable_live_hunting` fails closed (`ok: false`) when:
+
+- `acknowledge_authorized_scope` is not `True`;
+- preflight has any blocker;
+- active testing is requested but prerequisites (active scope, grant, proxy)
+  are not ready;
+- the workspace/config/state/marker path is a symlink or otherwise unsafe.
+
+On success it atomically updates the existing config (line-preserving for YAML
+where possible, preserving comments/structure), writes a `0600` backup under
+`state/autonomy/backups/`, sets/removes the `0600` marker consistently, and
+appends an audit record to `state/autonomy/live_enable.json` (`0600`, atomic,
+symlink-rejecting). `cron_paused` stays `true` unless `unpause_cron=True` and
+dispatch is enabled. Any verification failure rolls the config and marker back.
+Grants and scopes are never created or changed.
+
+`live_status` returns a compact, JSON-safe summary of config flags/dispatch
+gate, marker, preflight readiness/blocker count, and the last audited action
+time. It is read-only.
+
+## Revocation
+
+`disable_live_hunting` (`live-off`) atomically sets:
+
+```yaml
+pipeline:
+  dispatch_enabled: false
+  allow_active_testing_default: false
+  cron_paused: true
+```
+
+It removes `state/scout_dispatch.enabled` safely, appends a `disable` audit
+record, and is idempotent (`changed: false` when already safe). For immediate
+containment, also stop any running per-case scope proxy and remove or replace
+the owner grant file under `state/active-testing/` and active scope if needed.
+The audit log remains as a record of opt-in/opt-out.
+
+## What live hunting never does
+
+- Never submits a report autonomously. Public submission still requires
+  independent review plus explicit per-report owner approval.
+- Never creates, edits, or approves an active-testing grant or authorization.
+- Never bypasses `scope_guard`, the scope proxy, exact asset allowlists, rate
+  limits, or the dispatch gate.
+- Never performs network I/O during preflight or audit/status calls, and never
+  auto-executes remediation commands.
+- Never weakens fail-closed behavior on missing, stale, ambiguous, paused, or
+  non-paying scope.

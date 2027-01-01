@@ -15,6 +15,7 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -624,15 +625,32 @@ def _livestream_redaction_enabled(root: Path) -> bool:
     return False
 
 
+_CAMPAIGN_LIVESTREAM_CHANNELS: dict[str, Any] = {}
+_CAMPAIGN_LIVESTREAM_LOCK = threading.Lock()
+
+
+def _campaign_livestream_channel(root: Path):
+    """Return a sticky per-workspace livestream channel (one-way activation)."""
+    from bounty_hunter.core.livestream import LivestreamChannel
+
+    key = str(Path(root).resolve())
+    with _CAMPAIGN_LIVESTREAM_LOCK:
+        channel = _CAMPAIGN_LIVESTREAM_CHANNELS.get(key)
+        if channel is None:
+            channel = LivestreamChannel(workspace=Path(root), strict=True)
+            _CAMPAIGN_LIVESTREAM_CHANNELS[key] = channel
+        if _livestream_redaction_enabled(Path(root)) and not channel.active:
+            channel.activate()
+        return channel
+
+
 def _append_campaign_log(root: Path, message: Any) -> None:
     line = _sanitize_text(message, 300)
     if not line:
         return
     try:
-        if _livestream_redaction_enabled(Path(root)):
-            from bounty_hunter.core.redaction import redact_for_livestream
-
-            line = redact_for_livestream(line)
+        channel = _campaign_livestream_channel(Path(root))
+        line = channel.render(line)
     except Exception:  # noqa: BLE001 — never emit raw text if redaction fails
         line = "[REDACTED: livestream redaction failed]"
     _ensure_private_dir(root / "state", 0o700)

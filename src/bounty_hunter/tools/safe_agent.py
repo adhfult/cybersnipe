@@ -1,17 +1,19 @@
 """Safe typed tool bridge for the NativeHarness autonomous researcher.
 
-Exposes the existing typed security SDKs plus contained file write/edit tools to
-an LLM through provider-neutral :class:`bounty_hunter.llm.types.ToolDef`
+Exposes the existing typed security SDKs plus contained general HTTP/file tools
+to an LLM through provider-neutral :class:`bounty_hunter.llm.types.ToolDef`
 definitions and an async ``execute(name, args)`` method matching NativeHarness.
 
 Safety model (fail closed):
-- Active network tools require a valid owner active grant **and** a valid
-  ``scope.json`` authorization for every target URL.  They are paced per host
-  through :class:`bounty_hunter.security.scope_guard.RateLimiter`.
-- Local static tools only operate on regular files/directories contained under
-  ``case_dir``/``workspace``.  Path traversal and symlinks are rejected.
-- File write/edit tools are contained under ``case_dir``, reject symlinks,
-  reject secret/config paths, and enforce a bounded size.
+- Active network tools (including ``http_request``) require a valid owner active
+  grant **and** a valid ``scope.json`` authorization for every target URL.  They
+  are paced per host through :class:`bounty_hunter.security.scope_guard.RateLimiter`
+  and always route through the grant's explicit loopback proxy.
+- Local read-only tools only operate on regular files/directories contained
+  under ``case_dir``/``workspace``.  Path traversal and symlinks are rejected;
+  listing skips symlinks and denied secret paths instead of following them.
+- File write/edit/move/delete tools are contained under ``case_dir``, reject
+  symlinks, reject secret/config/protected paths, and enforce bounded sizes.
 - Importing this module never resolves binaries or performs network I/O.
 """
 
@@ -20,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 import time
 import urllib.parse
@@ -63,6 +66,39 @@ MAX_EXTRA_ARGS = 30
 MAX_URLS = 50
 MAX_TARGETS = 20
 MAX_URL_LENGTH = 4096
+MAX_HTTP_BODY_BYTES = 256 * 1024
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024
+DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
+MIN_HTTP_TIMEOUT_SECONDS = 0.1
+MAX_HTTP_TIMEOUT_SECONDS = 60.0
+MAX_HTTP_HEADERS = 50
+MAX_HTTP_HEADER_NAME_LENGTH = 100
+MAX_HTTP_HEADER_VALUE_LENGTH = 4096
+MAX_RESPONSE_HEADERS = 100
+MAX_RESPONSE_HEADER_VALUE_CHARS = 2048
+DEFAULT_LIST_RESULTS = 200
+MAX_LIST_RESULTS = 1000
+MAX_GLOB_LENGTH = 300
+
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
+_FORBIDDEN_REQUEST_HEADERS = frozenset(
+    {
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "expect",
+    }
+)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
 
 _JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"})
 _JS_SKIP_DIRS = frozenset(
@@ -124,28 +160,152 @@ def _json_safe(value: Any) -> Any:
         return str(value)
 
 
-def _check_no_secret_path(parts: Sequence[str]) -> None:
+def _secret_path_reason(parts: Sequence[str]) -> Optional[tuple[str, str]]:
+    """Return ``(message, code)`` when *parts* names a denied secret/protected path."""
     lowered = tuple(str(p).lower() for p in parts if str(p) not in ("", "."))
     if not lowered:
-        return
+        return None
     base = lowered[-1]
     if base == ".env" or base.startswith(".env."):
-        raise SafeToolError(f"path {base!r} is a denied secret file", code="secret_path", status=403)
+        return (f"path {base!r} is a denied secret file", "secret_path")
     if base in _DENIED_BASENAMES:
-        raise SafeToolError(f"path {base!r} is a denied secrets/auth/config file", code="secret_path", status=403)
+        return (f"path {base!r} is a denied secrets/auth/config file", "secret_path")
     if any(base.endswith(suffix) for suffix in _DENIED_SUFFIXES):
-        raise SafeToolError(f"path {base!r} has a denied key/certificate suffix", code="secret_path", status=403)
+        return (f"path {base!r} has a denied key/certificate suffix", "secret_path")
     if "secrets" in lowered:
-        raise SafeToolError("paths under secrets/ are denied", code="secret_path", status=403)
+        return ("paths under secrets/ are denied", "secret_path")
     for idx in range(len(lowered) - 1):
         if (lowered[idx], lowered[idx + 1]) in _DENIED_PATH_PAIRS:
-            raise SafeToolError(
+            return (
                 f"path {'/'.join(lowered[idx:idx + 2])!r} is a denied protected state path",
-                code="secret_path",
-                status=403,
+                "secret_path",
             )
     if lowered in (("scope.json",), ("researcher-scope.json",)):
-        raise SafeToolError(f"path {lowered[0]!r} is a protected scope file", code="protected_path", status=403)
+        return (f"path {lowered[0]!r} is a protected scope file", "protected_path")
+    return None
+
+
+def _is_denied_secret_path(parts: Sequence[str]) -> bool:
+    return _secret_path_reason(parts) is not None
+
+
+def _check_no_secret_path(parts: Sequence[str]) -> None:
+    reason = _secret_path_reason(parts)
+    if reason is not None:
+        message, code = reason
+        raise SafeToolError(message, code=code, status=403)
+
+
+def _parse_http_headers(
+    raw: Any,
+    *,
+    label: str = "headers",
+    forbidden_names: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Validate a bounded string->string header mapping without secret leakage."""
+    if raw is None:
+        return {}
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Mapping):
+        raise SafeToolError(f"{label} must be an object of string header names to values", code="invalid_arguments", status=400)
+    if len(raw) > MAX_HTTP_HEADERS:
+        raise SafeToolError(f"too many {label} (limit {MAX_HTTP_HEADERS})", code="invalid_arguments", status=400)
+    clean: dict[str, str] = {}
+    seen_lower: set[str] = set()
+    for raw_name, raw_value in raw.items():
+        if not isinstance(raw_name, str) or not isinstance(raw_value, str):
+            raise SafeToolError(f"{label} names and values must be strings", code="invalid_arguments", status=400)
+        name = raw_name.strip()
+        if (
+            not name
+            or len(name) > MAX_HTTP_HEADER_NAME_LENGTH
+            or not _HEADER_NAME_RE.fullmatch(name)
+        ):
+            raise SafeToolError(f"invalid header name in {label}", code="invalid_arguments", status=400)
+        if (
+            len(raw_value) > MAX_HTTP_HEADER_VALUE_LENGTH
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_value)
+        ):
+            raise SafeToolError(f"invalid header value for {name!r}", code="invalid_arguments", status=400)
+        lower = name.lower()
+        if lower in seen_lower:
+            raise SafeToolError(f"duplicate header name {name!r}", code="invalid_arguments", status=400)
+        seen_lower.add(lower)
+        if lower in forbidden_names:
+            raise SafeToolError(
+                f"header {name!r} is forbidden or would override a safe-harbor header",
+                code="header_denied",
+                status=403,
+            )
+        clean[name] = raw_value
+    return clean
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < len(pattern) and pattern[i + 1] == "*":
+                i += 2
+                while i < len(pattern) and pattern[i] == "*":
+                    i += 1
+                if i < len(pattern) and pattern[i] == "/":
+                    out.append("(?:.*/)?")
+                    i += 1
+                else:
+                    out.append(".*")
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < len(pattern) and pattern[j] in "!^":
+                j += 1
+            if j < len(pattern) and pattern[j] == "]":
+                j += 1
+            while j < len(pattern) and pattern[j] != "]":
+                j += 1
+            if j >= len(pattern):
+                out.append(r"\[")
+                i += 1
+            else:
+                stuff = pattern[i + 1 : j]
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                elif stuff.startswith("^"):
+                    stuff = r"\^" + stuff[1:]
+                out.append("[" + stuff + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _parse_list_glob(raw: Any) -> Optional[tuple[re.Pattern[str], bool]]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise SafeToolError("glob must be a string", code="invalid_arguments", status=400)
+    pattern = raw.strip()
+    if not pattern or len(pattern) > MAX_GLOB_LENGTH or "\x00" in pattern or "\\" in pattern:
+        raise SafeToolError("glob must be a non-empty bounded relative pattern", code="invalid_arguments", status=400)
+    if pattern.startswith("/") or ".." in pattern.split("/"):
+        raise SafeToolError(f"glob must be relative without traversal: {raw!r}", code="path_denied", status=403)
+    return _glob_to_regex(pattern), "/" in pattern
+
+
+def _glob_matches(compiled: Optional[tuple[re.Pattern[str], bool]], rel_path: str) -> bool:
+    if compiled is None:
+        return True
+    regex, has_slash = compiled
+    if has_slash:
+        return bool(regex.fullmatch(rel_path))
+    return bool(regex.fullmatch(rel_path.rsplit("/", 1)[-1]) or regex.fullmatch(rel_path))
 
 
 def _parse_extra_args(raw: Any) -> tuple[str, ...]:
@@ -281,6 +441,7 @@ class SafeTypedTools:
         now: Optional[datetime] = None,
         sdk_overrides: Optional[Mapping[str, Any]] = None,
         max_file_bytes: int = MAX_WRITE_BYTES,
+        http_client_factory: Any = None,
     ) -> None:
         if case_dir is None and workspace is None:
             raise ValueError("SafeTypedTools requires case_dir and/or workspace")
@@ -311,6 +472,7 @@ class SafeTypedTools:
         self._sleep = sleep
         self._now = now
         self.max_file_bytes = min(max(1, int(max_file_bytes)), MAX_WRITE_BYTES)
+        self._http_client_factory = http_client_factory
 
         overrides = dict(sdk_overrides or {})
         self.nuclei_sdk = overrides.get("nuclei") or NucleiSDK()
@@ -718,6 +880,265 @@ class SafeTypedTools:
             limiter = self._limiter
         for host in hosts:
             limiter.wait(host)
+
+    # ------------------------------------------------------------------
+    # General active HTTP tool (proxy + grant + scope enforced)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_http_response(
+        response: Any,
+    ) -> tuple[int, dict[str, str], Optional[str], bytes, bool]:
+        try:
+            status = int(getattr(response, "status_code", 0) or 0)
+        except (TypeError, ValueError):
+            status = 0
+        raw_headers: list[tuple[Any, Any]] = []
+        headers_obj = getattr(response, "headers", None)
+        if headers_obj is not None:
+            if hasattr(headers_obj, "multi_items") and callable(headers_obj.multi_items):
+                raw_headers = list(headers_obj.multi_items())
+            elif isinstance(headers_obj, Mapping):
+                raw_headers = list(headers_obj.items())
+            elif hasattr(headers_obj, "items"):
+                try:
+                    raw_headers = list(headers_obj.items())
+                except Exception:  # noqa: BLE001 - malformed response headers are ignored
+                    raw_headers = []
+        response_headers: dict[str, str] = {}
+        for raw_key, raw_val in raw_headers:
+            key = str(raw_key).strip().lower()
+            if not key:
+                continue
+            value = redact_secrets(str(raw_val))[:MAX_RESPONSE_HEADER_VALUE_CHARS]
+            if key in response_headers:
+                combined = f"{response_headers[key]}, {value}"
+                response_headers[key] = combined[:MAX_RESPONSE_HEADER_VALUE_CHARS]
+            elif len(response_headers) < MAX_RESPONSE_HEADERS:
+                response_headers[key] = value
+        body = bytearray()
+        truncated = False
+        iter_bytes = getattr(response, "iter_bytes", None)
+        if callable(iter_bytes):
+            for chunk in iter_bytes():
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                else:
+                    chunk = bytes(chunk)
+                remaining = MAX_HTTP_RESPONSE_BYTES - len(body)
+                if remaining <= 0:
+                    truncated = True
+                    break
+                if len(chunk) > remaining:
+                    body.extend(chunk[:remaining])
+                    truncated = True
+                    break
+                body.extend(chunk)
+        else:
+            content = getattr(response, "content", b"")
+            if isinstance(content, str):
+                content = content.encode("utf-8", "replace")
+            content = bytes(content or b"")
+            if len(content) > MAX_HTTP_RESPONSE_BYTES:
+                truncated = True
+                content = content[:MAX_HTTP_RESPONSE_BYTES]
+            body.extend(content)
+        try:
+            declared = int(response_headers.get("content-length", ""))
+            if declared > len(body):
+                truncated = True
+        except (TypeError, ValueError):
+            pass
+        return status, response_headers, response_headers.get("location"), bytes(body), truncated
+
+    @staticmethod
+    def _classify_http_error(exc: Exception) -> SafeToolError:
+        name = type(exc).__name__
+        module = type(exc).__module__
+        low = name.lower()
+        if "timeout" in low:
+            code, status = "timeout", 504
+        elif "proxy" in low:
+            code, status = "proxy_error", 502
+        elif "connect" in low or "network" in low:
+            code, status = "connection_error", 502
+        else:
+            code, status = "request_error", 502
+        return SafeToolError(
+            f"http request failed ({module}.{name})",
+            code=code,
+            status=status,
+        )
+
+    def _http_send(
+        self,
+        *,
+        cfg: ActiveGrantConfig,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        data: Optional[bytes],
+        timeout: float,
+    ) -> tuple[int, dict[str, str], Optional[str], bytes, bool]:
+        client_kwargs = {
+            "proxy": cfg.proxy_url,
+            "follow_redirects": False,
+            "timeout": timeout,
+            "trust_env": False,
+        }
+        try:
+            if self._http_client_factory is not None:
+                client = self._http_client_factory(**client_kwargs)
+            else:
+                import httpx  # imported lazily: no I/O at module import time
+
+                client = httpx.Client(**client_kwargs)
+        except Exception as exc:  # noqa: BLE001 - setup failures are classified safely
+            raise SafeToolError(
+                f"http client setup failed ({type(exc).__name__})",
+                code="request_error",
+                status=502,
+            ) from exc
+        try:
+            stream = getattr(client, "stream", None)
+            if callable(stream):
+                with stream(method, url, headers=headers, content=data) as response:
+                    return self._extract_http_response(response)
+            response = client.request(method, url, headers=headers, content=data)
+            return self._extract_http_response(response)
+        except SafeToolError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak raw headers/secrets
+            raise self._classify_http_error(exc) from exc
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+
+    def _impl_http_request(
+        self,
+        url: Any = None,
+        method: Any = "GET",
+        headers: Any = None,
+        body: Any = None,
+        timeout_seconds: Any = None,
+    ) -> dict[str, Any]:
+        if not isinstance(url, str) or not url.strip():
+            raise SafeToolError("url must be a non-empty string", code="invalid_arguments", status=400)
+        raw_url = url.strip()
+        if len(raw_url) > MAX_URL_LENGTH or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw_url):
+            raise SafeToolError("invalid URL", code="invalid_arguments", status=400)
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise SafeToolError(
+                "url must be an absolute http(s) URL with a host",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        if method is None:
+            method = "GET"
+        if not isinstance(method, str):
+            raise SafeToolError("method must be a string", code="invalid_arguments", status=400)
+        clean_method = method.strip().upper()
+        if clean_method not in _SAFE_HTTP_METHODS:
+            raise SafeToolError(
+                f"unsupported HTTP method {method!r}",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        if timeout_seconds is None:
+            timeout = DEFAULT_HTTP_TIMEOUT_SECONDS
+        else:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise SafeToolError("timeout_seconds must be a number", code="invalid_arguments", status=400)
+            timeout = float(timeout_seconds)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise SafeToolError("timeout_seconds must be positive and finite", code="invalid_arguments", status=400)
+            timeout = min(max(timeout, MIN_HTTP_TIMEOUT_SECONDS), MAX_HTTP_TIMEOUT_SECONDS)
+
+        if body is None:
+            data: Optional[bytes] = None
+        else:
+            if not isinstance(body, str):
+                raise SafeToolError("body must be a UTF-8 string", code="invalid_arguments", status=400)
+            try:
+                data = body.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise SafeToolError("body is not valid UTF-8 text", code="invalid_arguments", status=400) from exc
+            if len(data) > MAX_HTTP_BODY_BYTES:
+                raise SafeToolError(
+                    f"body exceeds max size ({MAX_HTTP_BODY_BYTES} bytes)",
+                    code="size_limit",
+                    status=413,
+                )
+
+        model_headers = _parse_http_headers(
+            headers,
+            label="headers",
+            forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+        )
+        cfg, clean_urls = self._authorize_active_inputs([raw_url], method=clean_method)
+        try:
+            safe_harbor = _parse_http_headers(
+                cfg.safe_harbor_headers,
+                label="safe-harbor headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+        except SafeToolError as exc:
+            raise SafeToolError(
+                f"active grant safe-harbor headers invalid: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not safe_harbor:
+            raise SafeToolError(
+                "active grant requires non-empty safe_harbor_headers",
+                code="invalid_grant",
+                status=403,
+            )
+        harbor_lower = {name.lower() for name in safe_harbor}
+        for name in model_headers:
+            if name.lower() in harbor_lower:
+                raise SafeToolError(
+                    f"header {name!r} cannot override a safe-harbor header",
+                    code="header_denied",
+                    status=403,
+                )
+        merged_headers = {**model_headers, **safe_harbor}
+
+        self._pace(cfg, clean_urls)
+        status, response_headers, location, body_bytes, truncated = self._http_send(
+            cfg=cfg,
+            method=clean_method,
+            url=clean_urls[0],
+            headers=merged_headers,
+            data=data,
+            timeout=timeout,
+        )
+        redacted_body = redact_secrets(body_bytes.decode("utf-8", "replace"))
+        if len(redacted_body) > MAX_OUTPUT_CHARS:
+            redacted_body = redacted_body[:MAX_OUTPUT_CHARS]
+            truncated = True
+        return {
+            "ok": True,
+            "tool": "http_request",
+            "url": clean_urls[0],
+            "method": clean_method,
+            "status": status,
+            "status_code": status,
+            "headers": response_headers,
+            "location": location,
+            "redirected": False,
+            "body": redacted_body,
+            "bytes": len(body_bytes),
+            "truncated": truncated,
+        }
 
     # ------------------------------------------------------------------
     # Active SDK tools
@@ -1128,6 +1549,222 @@ class SafeTypedTools:
         }
 
     # ------------------------------------------------------------------
+    # Contained file listing / move / delete tools
+    # ------------------------------------------------------------------
+    def _resolve_list_target(self, raw_path: Any, *, default_path: str = ".") -> tuple[Path, Path, Path]:
+        """Resolve a read-only listing target under case_dir/workspace without tree symlink rejection."""
+        text = default_path if raw_path is None or raw_path == "" else raw_path
+        rel = self._validate_relative_path(text, allow_dot=True)
+        _check_no_secret_path(rel.parts)
+        found_existing: Optional[tuple[Path, Path]] = None
+        for root in self._roots:
+            candidate = self._resolve_in_root(root, rel, must_exist=False, want="any")
+            if os.path.lexists(candidate):
+                found_existing = (root, candidate)
+                break
+        if found_existing is None:
+            raise SafeToolError(
+                f"path does not exist under case_dir/workspace: {text!r}",
+                code="not_found",
+                status=404,
+            )
+        root, resolved = found_existing
+        st = os.lstat(resolved)
+        if stat.S_ISLNK(st.st_mode):
+            raise SafeToolError(f"symlink rejected: {resolved}", code="symlink", status=403)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise SafeToolError(f"special file rejected: {resolved}", code="path_denied", status=403)
+        return root.resolve(strict=False), resolved, rel
+
+    def _impl_list_files(
+        self,
+        path: Any = ".",
+        glob: Any = None,
+        max_results: Any = DEFAULT_LIST_RESULTS,
+        include_hidden: Any = False,
+    ) -> dict[str, Any]:
+        if isinstance(max_results, bool) or not isinstance(max_results, int):
+            raise SafeToolError("max_results must be an integer", code="invalid_arguments", status=400)
+        if max_results < 1:
+            raise SafeToolError("max_results must be >= 1", code="invalid_arguments", status=400)
+        limit = min(max_results, MAX_LIST_RESULTS)
+        if not isinstance(include_hidden, bool):
+            raise SafeToolError("include_hidden must be a boolean", code="invalid_arguments", status=400)
+        compiled_glob = _parse_list_glob(glob)
+        root_res, target, rel = self._resolve_list_target(path)
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+        try:
+            target_st = os.lstat(target)
+        except OSError:
+            target_st = None
+        if target_st is None:
+            raise SafeToolError(f"path does not exist: {rel.as_posix()}", code="not_found", status=404)
+
+        if stat.S_ISREG(target_st.st_mode):
+            target_rel = target.relative_to(root_res)
+            if not _is_denied_secret_path(target_rel.parts):
+                if include_hidden or not target.name.startswith("."):
+                    rel_s = target_rel.as_posix()
+                    if _glob_matches(compiled_glob, rel_s):
+                        entries.append(
+                            {
+                                "path": rel_s,
+                                "type": "file",
+                                "size": int(target_st.st_size),
+                            }
+                        )
+        else:
+            stack: list[Path] = [target]
+            scanned = 0
+            while stack and not truncated:
+                current = stack.pop()
+                try:
+                    names = sorted(os.listdir(current))
+                except OSError:
+                    continue
+                for name in names:
+                    child = current / name
+                    scanned += 1
+                    if scanned > MAX_TREE_ENTRIES:
+                        truncated = True
+                        break
+                    try:
+                        child_st = os.lstat(child)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(child_st.st_mode):
+                        continue
+                    is_file = stat.S_ISREG(child_st.st_mode)
+                    is_dir = stat.S_ISDIR(child_st.st_mode)
+                    if not (is_file or is_dir):
+                        continue
+                    child_rel = child.relative_to(root_res)
+                    if _is_denied_secret_path(child_rel.parts):
+                        continue
+                    if not include_hidden and name.startswith("."):
+                        continue
+                    rel_s = child_rel.as_posix()
+                    if _glob_matches(compiled_glob, rel_s):
+                        entries.append(
+                            {
+                                "path": rel_s,
+                                "type": "file" if is_file else "dir",
+                                "size": int(child_st.st_size),
+                            }
+                        )
+                    if is_dir:
+                        stack.append(child)
+
+        entries.sort(key=lambda item: item["path"])
+        if len(entries) > limit:
+            entries = entries[:limit]
+            truncated = True
+        return {
+            "ok": True,
+            "tool": "list_files",
+            "path": rel.as_posix(),
+            "entries": entries,
+            "count": len(entries),
+            "max_results": limit,
+            "truncated": truncated,
+        }
+
+    def _impl_move_file(
+        self,
+        source: Any = None,
+        destination: Any = None,
+        overwrite: Any = False,
+        create_parents: Any = True,
+    ) -> dict[str, Any]:
+        if not isinstance(overwrite, bool):
+            raise SafeToolError("overwrite must be a boolean", code="invalid_arguments", status=400)
+        if not isinstance(create_parents, bool):
+            raise SafeToolError("create_parents must be a boolean", code="invalid_arguments", status=400)
+        src, src_rel = self._resolve_write(source, must_exist=True)
+        src_st = os.lstat(src)
+        if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+            raise SafeToolError("move_file source must be a regular file", code="path_denied", status=403)
+        dest, dest_rel = self._resolve_write(destination, must_exist=False)
+        if src == dest:
+            raise SafeToolError("source and destination must differ", code="invalid_arguments", status=400)
+        existed = os.path.lexists(dest)
+        if existed:
+            dest_st = os.lstat(dest)
+            if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+                raise SafeToolError("move_file destination must be a regular file", code="path_denied", status=403)
+            if not overwrite:
+                raise SafeToolError(
+                    f"destination already exists: {dest_rel.as_posix()}",
+                    code="already_exists",
+                    status=409,
+                )
+        parent = dest.parent
+        if not parent.exists():
+            if not create_parents:
+                raise SafeToolError(
+                    f"parent directory does not exist (create_parents=false): {dest_rel.as_posix()}",
+                    code="not_found",
+                    status=400,
+                )
+            self._ensure_parents(parent)
+        src = self._resolve_in_root(self.case_root, src_rel, must_exist=True, want="file")
+        dest = self._resolve_in_root(self.case_root, dest_rel, must_exist=False, want="file")
+        existed = os.path.lexists(dest)
+        if existed:
+            dest_st = os.lstat(dest)
+            if stat.S_ISLNK(dest_st.st_mode) or not stat.S_ISREG(dest_st.st_mode):
+                raise SafeToolError("move_file destination must be a regular file", code="path_denied", status=403)
+            if not overwrite:
+                raise SafeToolError(
+                    f"destination already exists: {dest_rel.as_posix()}",
+                    code="already_exists",
+                    status=409,
+                )
+        try:
+            os.replace(src, dest)
+        except OSError as exc:
+            raise SafeToolError(
+                f"move failed: {exc.strerror or type(exc).__name__}",
+                code="move_error",
+                status=500,
+            ) from exc
+        return {
+            "ok": True,
+            "tool": "move_file",
+            "source": src_rel.as_posix(),
+            "destination": dest_rel.as_posix(),
+            "bytes": int(src_st.st_size),
+            "size": int(src_st.st_size),
+            "overwritten": existed,
+            "moved": True,
+        }
+
+    def _impl_delete_file(self, path: Any = None) -> dict[str, Any]:
+        target, rel = self._resolve_write(path, must_exist=True)
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SafeToolError("delete_file target must be a regular file", code="path_denied", status=403)
+        target = self._resolve_in_root(self.case_root, rel, must_exist=True, want="file")
+        try:
+            os.unlink(target)
+        except OSError as exc:
+            raise SafeToolError(
+                f"delete failed: {exc.strerror or type(exc).__name__}",
+                code="delete_error",
+                status=500,
+            ) from exc
+        return {
+            "ok": True,
+            "tool": "delete_file",
+            "path": rel.as_posix(),
+            "bytes": int(st.st_size),
+            "removed_bytes": int(st.st_size),
+            "deleted": True,
+        }
+
+    # ------------------------------------------------------------------
     # Error handling + public methods
     # ------------------------------------------------------------------
     def _call_impl(self, tool: str, impl: Any, **kwargs: Any) -> dict[str, Any]:
@@ -1229,6 +1866,65 @@ class SafeTypedTools:
 
     def edit_file(self, path: Any, old_string: Any, new_string: Any, **kwargs: Any) -> dict[str, Any]:
         return self._call_impl("edit_file", self._impl_edit_file, path=path, old_string=old_string, new_string=new_string, **kwargs)
+
+    def http_request(
+        self,
+        url: Any = None,
+        method: Any = "GET",
+        headers: Any = None,
+        body: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "http_request",
+            self._impl_http_request,
+            url=url,
+            method=method,
+            headers=headers,
+            body=body,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+
+    def list_files(
+        self,
+        path: Any = ".",
+        glob: Any = None,
+        max_results: Any = DEFAULT_LIST_RESULTS,
+        include_hidden: Any = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "list_files",
+            self._impl_list_files,
+            path=path,
+            glob=glob,
+            max_results=max_results,
+            include_hidden=include_hidden,
+            **kwargs,
+        )
+
+    def move_file(
+        self,
+        source: Any = None,
+        destination: Any = None,
+        overwrite: Any = False,
+        create_parents: Any = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "move_file",
+            self._impl_move_file,
+            source=source,
+            destination=destination,
+            overwrite=overwrite,
+            create_parents=create_parents,
+            **kwargs,
+        )
+
+    def delete_file(self, path: Any = None, **kwargs: Any) -> dict[str, Any]:
+        return self._call_impl("delete_file", self._impl_delete_file, path=path, **kwargs)
 
     # ------------------------------------------------------------------
     # NativeHarness execution convention
@@ -1485,11 +2181,125 @@ SAFE_TYPED_TOOL_DEFINITIONS: tuple[ToolDef, ...] = (
             "additionalProperties": False,
         },
     ),
+    ToolDef(
+        name="http_request",
+        description=(
+            "Send a bounded HTTP request to an in-scope URL through the active-grant loopback proxy "
+            "with authoritative safe-harbor headers. Never follows redirects (returns status and Location), "
+            "bounds the response to 16KB, and redacts secrets. Requires a valid owner active grant and scope authorization."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "In-scope absolute http(s) URL."},
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                    "default": "GET",
+                    "description": "HTTP method (default GET).",
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional request headers. Hop-by-hop/proxy-authorization/Host headers and "
+                        "overrides of safe-harbor headers are rejected."
+                    ),
+                },
+                "body": {"type": "string", "description": "Optional UTF-8 request body (max 256KB)."},
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 60,
+                    "description": "Optional bounded request timeout in seconds.",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="list_files",
+        description=(
+            "List contained files/directories under case_dir/workspace with optional glob filtering "
+            "(e.g. '**/*.py'). Skips symlinks and denied secret/protected paths, returns deterministic "
+            "sorted relative paths with type and size, and bounds results."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Contained relative directory or file path (default '.').",
+                },
+                "glob": {"type": "string", "description": "Optional relative glob pattern such as '**/*.py'."},
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "default": 200,
+                    "description": "Maximum entries to return (default 200, max 1000).",
+                },
+                "include_hidden": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include non-secret hidden entries (default false).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="move_file",
+        description=(
+            "Atomically move/rename a contained regular file under case_dir. Rejects absolute paths, "
+            "traversal, symlinks, secret/protected paths, directories, and special files; refuses "
+            "overwrites unless overwrite=true."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Contained relative source file path."},
+                "destination": {"type": "string", "description": "Contained relative destination file path."},
+                "overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Allow replacing an existing regular file (default false).",
+                },
+                "create_parents": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Create missing parent directories within case_dir (default true).",
+                },
+            },
+            "required": ["source", "destination"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="delete_file",
+        description=(
+            "Delete a contained regular non-symlink file under case_dir. Rejects directories, symlinks, "
+            "special files, secret/protected paths, and scope files."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Contained relative file path to delete."},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    ),
 )
 
 _TOOL_NAMES = frozenset(d.name for d in SAFE_TYPED_TOOL_DEFINITIONS)
 
 __all__ = [
+    "MAX_HTTP_BODY_BYTES",
+    "MAX_HTTP_RESPONSE_BYTES",
+    "MAX_LIST_RESULTS",
     "MAX_WRITE_BYTES",
     "SAFE_TYPED_TOOL_DEFINITIONS",
     "SafeToolError",

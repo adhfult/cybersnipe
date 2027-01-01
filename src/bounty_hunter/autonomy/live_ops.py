@@ -1,0 +1,2046 @@
+"""Guided, auditable live-hunting preflight and explicit opt-in/opt-out.
+
+Live hunting stays off by default: ``pipeline.dispatch_enabled`` is false,
+``pipeline.cron_paused`` is true, ``pipeline.allow_active_testing_default`` is
+false, and the private ``state/scout_dispatch.enabled`` marker is absent.
+
+This module adds explicit operator operations on top of those existing gates:
+
+* :func:`live_preflight` -- read-only, zero network I/O inspection of the
+  workspace configuration, dispatch marker consistency, fresh verified
+  cash-paying scope, matching owner-approved active-testing grant (when active
+  testing is requested), loopback scope-proxy socket on the filesystem, and
+  optional local warnings.
+* :func:`enable_live_hunting` / :func:`disable_live_hunting` -- atomic,
+  fail-closed, audited config/marker changes. Enabling requires the operator's
+  explicit ``acknowledge_authorized_scope=True`` acknowledgement and a clean
+  preflight; disabling restores safe defaults and is idempotent.
+
+This module never contacts a target, never opens or connects to a socket,
+never creates or approves an active-testing grant, never submits a report, and
+never writes secrets to reports, backups, or the audit log.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import stat
+import urllib.parse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from bounty_hunter.core.config_io import _stdlib_yaml_load, _unique
+from bounty_hunter.core.diagnostics import dispatch_marker, dispatch_policy
+from bounty_hunter.core.policy import limits
+from bounty_hunter.core.settings import load_workspace_config
+from bounty_hunter.security import active_grant, proxy_manager, scope_guard
+
+AUDIT_RELATIVE = Path("state") / "autonomy" / "live_enable.json"
+BACKUP_DIR_RELATIVE = Path("state") / "autonomy" / "backups"
+MARKER_RELATIVE = Path("state") / "scout_dispatch.enabled"
+PROXY_STATE_RELATIVE = Path("state") / "researcher-proxies"
+
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_JSON_BYTES = 1024 * 1024
+MAX_MARKER_BYTES = 64
+MAX_AUDIT_ACTIONS = 50
+MAX_MESSAGE_CHARS = 400
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+# ---------------------------------------------------------------------------
+# Timestamps, text sanitization, and filesystem helpers
+# ---------------------------------------------------------------------------
+
+def _is_posix_os() -> bool:
+    return getattr(os, "name", "") == "posix"
+
+
+def _coerce_now(now: Any) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now, str):
+        return scope_guard.parse_time(now, "now").astimezone(timezone.utc)
+    if isinstance(now, datetime):
+        if now.tzinfo is None:
+            return now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc)
+    raise ValueError("now must be an ISO-8601 string or a datetime")
+
+
+def _iso(stamp: datetime) -> str:
+    return stamp.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_text(value: Any, limit: int = MAX_MESSAGE_CHARS) -> str:
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ").replace("\x00", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\b\s*[:=]\s*\S+",
+        r"\1=<redacted>",
+        text,
+    )
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "<redacted>", text)
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*", "Bearer <redacted>", text)
+    return text[: max(0, int(limit))]
+
+
+def _lstat(path: Path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _same_open_file(info, opened) -> bool:
+    """Confirm an opened descriptor still matches the inspected path."""
+    if not stat.S_ISREG(opened.st_mode):
+        return False
+    if _is_posix_os():
+        try:
+            return bool(os.path.samestat(info, opened))
+        except (AttributeError, OSError, ValueError):
+            return False
+    dev_left = getattr(info, "st_dev", None)
+    dev_right = getattr(opened, "st_dev", None)
+    if dev_left not in (None, 0) and dev_right not in (None, 0) and dev_left != dev_right:
+        return False
+    ino_left = getattr(info, "st_ino", None)
+    ino_right = getattr(opened, "st_ino", None)
+    if ino_left not in (None, 0) and ino_right not in (None, 0):
+        return ino_left == ino_right
+    size_left = getattr(info, "st_size", None)
+    size_right = getattr(opened, "st_size", None)
+    if size_left is not None and size_right is not None:
+        return size_left == size_right
+    return True
+
+
+def _apply_fd_mode(fd: int, mode: int) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    if not callable(fchmod):
+        if _is_posix_os():
+            raise OSError("unable to secure file permissions: fchmod unavailable")
+        return
+    try:
+        fchmod(fd, mode)
+    except (OSError, NotImplementedError):
+        if _is_posix_os():
+            raise
+
+
+def _check_dir_chain(root: Path, parts: tuple[str, ...]) -> None:
+    """Reject symlink or non-directory components; missing components are allowed."""
+    cursor = Path(root)
+    for part in parts:
+        cursor = cursor / part
+        info = _lstat(cursor)
+        if info is None:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("private directory must not be a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("private path must be a directory")
+
+
+def _ensure_private_chain(root: Path, *parts: str, mode: int = 0o700) -> Path:
+    """Create private directories under *root*, refusing any symlink component."""
+    cursor = Path(root)
+    root_info = _lstat(cursor)
+    if root_info is None or stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError("workspace must be a real directory")
+    for part in parts:
+        cursor = cursor / part
+        info = _lstat(cursor)
+        if info is None:
+            try:
+                os.mkdir(cursor, mode)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ValueError("unable to create private directory") from exc
+            info = _lstat(cursor)
+        if info is None:
+            raise ValueError("unable to inspect private directory")
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("private directory must not be a symlink")
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("private path must be a directory")
+        try:
+            os.chmod(cursor, mode)
+        except (OSError, NotImplementedError, AttributeError) as exc:
+            if _is_posix_os():
+                raise ValueError("unable to secure private directory permissions") from exc
+    return cursor
+
+
+def _read_regular_bytes(path: Path, limit: int = MAX_JSON_BYTES) -> bytes:
+    path = Path(path)
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ValueError("unable to inspect file") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("refusing symlink file")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("refusing non-regular file")
+    if info.st_size > limit:
+        raise ValueError("file is too large")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("unable to read file") from exc
+    try:
+        opened = os.fstat(fd)
+        if not _same_open_file(info, opened):
+            raise ValueError("file changed while opening")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            data = stream.read(limit + 1)
+    except OSError as exc:
+        raise ValueError("unable to read file") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(data) > limit:
+        raise ValueError("file is too large")
+    return data
+
+
+def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Write a private regular file atomically, refusing symlink destinations."""
+    path = Path(path)
+    info = _lstat(path)
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("refusing symlink destination")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("refusing non-regular destination")
+    parent_info = _lstat(path.parent)
+    if parent_info is not None and stat.S_ISLNK(parent_info.st_mode):
+        raise ValueError("refusing symlink directory")
+    token = os.urandom(8).hex()
+    temp = path.with_name(f".{path.name}.tmp-{token}")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = None
+    try:
+        fd = os.open(temp, flags, mode)
+        _apply_fd_mode(fd, mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.close(fd)
+        fd = None
+        latest = _lstat(path)
+        if latest is not None:
+            if stat.S_ISLNK(latest.st_mode):
+                raise ValueError("refusing symlink destination")
+            if not stat.S_ISREG(latest.st_mode):
+                raise ValueError("refusing non-regular destination")
+        os.replace(temp, path)
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_private(path: Path, data: Any) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=False, allow_nan=False) + "\n").encode("utf-8")
+    _atomic_write_private(path, payload, 0o600)
+
+
+def _remove_regular_file(path: Path) -> bool:
+    info = _lstat(path)
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("refusing invalid file")
+    os.unlink(path)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Preflight report
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LivePreflightReport:
+    """Read-only preflight result; JSON-safe and free of secrets."""
+
+    ready: bool
+    checks: list[dict[str, Any]]
+    blockers: list[str]
+    warnings: list[str]
+    checked_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ready": bool(self.ready),
+            "checked_at": str(self.checked_at),
+            "timestamp": str(self.checked_at),
+            "checks": [
+                {
+                    "name": str(check.get("name", "")),
+                    "ok": bool(check.get("ok")),
+                    "severity": str(check.get("severity", "info")),
+                    "detail": str(check.get("detail", "")),
+                    "message": str(check.get("message", check.get("detail", ""))),
+                    "remediation": str(check.get("remediation", "")),
+                }
+                for check in self.checks
+                if isinstance(check, Mapping)
+            ],
+            "blockers": [str(item) for item in self.blockers],
+            "warnings": [str(item) for item in self.warnings],
+        }
+
+    def format_text(self) -> str:
+        return format_preflight(self)
+
+
+def format_preflight(report: LivePreflightReport | Mapping[str, Any]) -> str:
+    """Render a readable CLI preflight report with blockers and remediation commands."""
+    if isinstance(report, LivePreflightReport):
+        data = report.to_dict()
+    elif isinstance(report, Mapping):
+        data = dict(report)
+    else:
+        raise TypeError("format_preflight expects a LivePreflightReport or mapping")
+    ready = bool(data.get("ready"))
+    lines = [
+        f"Live hunting preflight: {'READY' if ready else 'NOT READY'}",
+        f"Checked at: {data.get('checked_at', '')}",
+        f"Checks ({len(data.get('checks') or [])}):",
+    ]
+    for check in data.get("checks") or []:
+        if not isinstance(check, Mapping):
+            continue
+        name = str(check.get("name", "?"))
+        ok = bool(check.get("ok"))
+        severity = str(check.get("severity", "info"))
+        detail = str(check.get("detail") or check.get("message") or "")
+        if ok:
+            tag = "PASS"
+        elif severity == "blocker":
+            tag = "BLOCKED"
+        elif severity == "warning":
+            tag = "WARN"
+        else:
+            tag = "INFO"
+        lines.append(f"  [{tag}] {name}: {detail}")
+        remediation = str(check.get("remediation") or "").strip()
+        if not ok and remediation:
+            lines.append(f"         fix: {remediation}")
+        elif ok and remediation and remediation != "No action required.":
+            lines.append(f"         next: {remediation}")
+    blockers = [str(item) for item in (data.get("blockers") or [])]
+    warnings = [str(item) for item in (data.get("warnings") or [])]
+    if blockers:
+        lines.append(f"Blockers ({len(blockers)}):")
+        lines.extend(f"  - {item}" for item in blockers)
+    if warnings:
+        lines.append(f"Warnings ({len(warnings)}):")
+        lines.extend(f"  - {item}" for item in warnings)
+    if ready:
+        lines.append(
+            "Result: ready to enable live hunting after explicit operator acknowledgement "
+            "(acknowledge_authorized_scope=True)."
+        )
+    else:
+        lines.append("Result: blocked; fix the blockers above. Preflight made no changes.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Workspace config, marker, backup, and audit helpers
+# ---------------------------------------------------------------------------
+
+def _pipeline_config_path(root: Path) -> Path:
+    config_dir = root / "config"
+    info = _lstat(config_dir)
+    if info is None or stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("config directory is missing or invalid")
+    yaml_path = config_dir / "pipeline.yaml"
+    json_path = config_dir / "pipeline.json"
+    yaml_exists = os.path.lexists(yaml_path)
+    json_exists = os.path.lexists(json_path)
+    if yaml_exists and json_exists:
+        raise ValueError("ambiguous pipeline settings")
+    path = yaml_path if yaml_exists else json_path if json_exists else None
+    if path is None:
+        raise ValueError("workspace is not initialized: missing config/pipeline.yaml or .json")
+    file_info = os.lstat(path)
+    if stat.S_ISLNK(file_info.st_mode):
+        raise ValueError("refusing symlink pipeline configuration")
+    if not stat.S_ISREG(file_info.st_mode):
+        raise ValueError("pipeline configuration must be a regular file")
+    return path
+
+
+def _yaml_comment_index(text: str) -> int | None:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or text[idx - 1].isspace():
+                return idx
+    return None
+
+
+def _parse_yaml_text(text: str) -> Any:
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return _stdlib_yaml_load(text)
+
+    class _StrictLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            return _unique(self.construct_pairs(node, deep=deep))
+
+    data = yaml.load(text, Loader=_StrictLoader)
+    return {} if data is None else data
+
+
+def _split_line_ending(raw: str) -> tuple[str, str]:
+    if raw.endswith("\r\n"):
+        return raw[:-2], "\r\n"
+    if raw.endswith("\n"):
+        return raw[:-1], "\n"
+    return raw, ""
+
+
+def _replace_yaml_pipeline_flags(text: str, updates: Mapping[str, bool]) -> str | None:
+    lines = text.splitlines(keepends=True)
+    pipeline_idx: int | None = None
+    for idx, raw in enumerate(lines):
+        body, _ending = _split_line_ending(raw)
+        if not body.strip() or body.lstrip().startswith("#"):
+            continue
+        if body[0].isspace():
+            continue
+        match = re.match(r"^pipeline\s*:\s*(.*)$", body)
+        if match:
+            rest = match.group(1)
+            comment_idx = _yaml_comment_index(rest)
+            value_part = rest[:comment_idx] if comment_idx is not None else rest
+            if value_part.strip():
+                return None  # inline mapping: use safe rewrite fallback
+            pipeline_idx = idx
+            break
+    if pipeline_idx is None:
+        return None
+
+    block_end = len(lines)
+    for idx in range(pipeline_idx + 1, len(lines)):
+        body, _ending = _split_line_ending(lines[idx])
+        if not body.strip() or body.lstrip().startswith("#"):
+            continue
+        if not body[0].isspace():
+            block_end = idx
+            break
+
+    child_indent: int | None = None
+    found: set[str] = set()
+    for key, enabled in updates.items():
+        target = "true" if enabled else "false"
+        for idx in range(pipeline_idx + 1, block_end):
+            body, ending = _split_line_ending(lines[idx])
+            if not body.strip() or body.lstrip().startswith("#"):
+                continue
+            indent = len(body) - len(body.lstrip(" "))
+            if child_indent is None:
+                child_indent = indent
+            if indent != child_indent:
+                continue
+            match = re.match(r"^(\s*)" + re.escape(key) + r"(\s*:\s*)(.*)$", body)
+            if not match:
+                continue
+            prefix = match.group(1) + key + match.group(2)
+            raw_value = match.group(3)
+            comment_idx = _yaml_comment_index(raw_value)
+            if comment_idx is None:
+                new_raw_value = target
+            else:
+                before = raw_value[:comment_idx]
+                after = raw_value[comment_idx:]
+                lead = before[: len(before) - len(before.lstrip())]
+                trail = before[len(before.rstrip()) :]
+                new_raw_value = f"{lead}{target}{trail}{after}"
+            lines[idx] = prefix + new_raw_value + ending
+            found.add(key)
+            break
+
+    missing = [key for key in updates if key not in found]
+    if missing:
+        indent = child_indent if child_indent is not None else 2
+        if not lines[pipeline_idx].endswith(("\n", "\r")):
+            lines[pipeline_idx] += "\n"
+        inserted = [
+            f"{' ' * indent}{key}: {'true' if updates[key] else 'false'}\n"
+            for key in missing
+        ]
+        lines[pipeline_idx + 1 : pipeline_idx + 1] = inserted
+    return "".join(lines)
+
+
+def _safe_rewrite_pipeline_text(text: str, updates: Mapping[str, bool], *, suffix: str) -> str:
+    if suffix == ".json":
+        data = json.loads(text, object_pairs_hook=_unique)
+        if not isinstance(data, dict):
+            raise ValueError("pipeline configuration must be a mapping")
+        pipeline = data.get("pipeline")
+        if not isinstance(pipeline, dict):
+            raise ValueError("pipeline configuration is missing a pipeline mapping")
+        for key, enabled in updates.items():
+            pipeline[key] = bool(enabled)
+        return json.dumps(data, indent=2) + "\n"
+
+    data = _parse_yaml_text(text)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("pipeline configuration must be a mapping")
+    pipeline = data.get("pipeline")
+    if not isinstance(pipeline, dict):
+        raise ValueError("pipeline configuration is missing a pipeline mapping")
+    for key, enabled in updates.items():
+        pipeline[key] = bool(enabled)
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise ValueError("YAML writer unavailable") from exc
+    return yaml.safe_dump(
+        data,
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+    )
+
+
+def _verify_pipeline_text(text: str, updates: Mapping[str, bool], *, suffix: str) -> bool:
+    try:
+        data = (
+            json.loads(text, object_pairs_hook=_unique)
+            if suffix == ".json"
+            else _parse_yaml_text(text)
+        )
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    pipeline = data.get("pipeline")
+    if not isinstance(pipeline, dict):
+        return False
+    for key, enabled in updates.items():
+        expected = True if enabled else False
+        if pipeline.get(key) is not expected:
+            return False
+    return True
+
+
+def _updated_pipeline_text(text: str, updates: Mapping[str, bool], *, suffix: str) -> str:
+    candidate: str | None = None
+    if suffix != ".json":
+        try:
+            candidate = _replace_yaml_pipeline_flags(text, updates)
+        except Exception:
+            candidate = None
+        if candidate is not None and _verify_pipeline_text(candidate, updates, suffix=suffix):
+            return candidate
+    candidate = _safe_rewrite_pipeline_text(text, updates, suffix=suffix)
+    if not _verify_pipeline_text(candidate, updates, suffix=suffix):
+        raise ValueError("pipeline configuration verification failed")
+    return candidate
+
+
+def _audit_path(root: Path) -> Path:
+    return Path(root) / AUDIT_RELATIVE
+
+
+def _check_audit_destination(root: Path) -> None:
+    _check_dir_chain(root, ("state",))
+    _check_dir_chain(root, ("state", "autonomy"))
+    _check_dir_chain(root, ("state", "autonomy", "backups"))
+    audit = _audit_path(root)
+    info = _lstat(audit)
+    if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+        raise ValueError("refusing invalid audit file")
+
+
+def _read_audit_document(root: Path) -> dict[str, Any] | None:
+    try:
+        _check_dir_chain(root, ("state",))
+        _check_dir_chain(root, ("state", "autonomy"))
+    except ValueError:
+        return None
+    path = _audit_path(root)
+    info = _lstat(path)
+    if info is None:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        raw = _read_regular_bytes(path, MAX_JSON_BYTES)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("actions"), list):
+        return None
+    return data
+
+
+def _append_audit(root: Path, entry: dict[str, Any], *, now: datetime) -> Path:
+    audit_path = _audit_path(root)
+    _ensure_private_chain(root, "state", "autonomy", mode=0o700)
+    existing_actions: list[Any] = []
+    existing = _lstat(audit_path)
+    if existing is not None:
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISREG(existing.st_mode):
+            raise ValueError("refusing invalid audit file")
+        raw = _read_regular_bytes(audit_path, MAX_JSON_BYTES)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("existing audit file is invalid") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("actions"), list):
+            raise ValueError("existing audit file is invalid")
+        existing_actions = list(data["actions"])
+    existing_actions.append(entry)
+    existing_actions = existing_actions[-MAX_AUDIT_ACTIONS:]
+    document = {
+        "version": 1,
+        "updated_at": _iso(now),
+        "last_action": entry.get("action"),
+        "last_action_at": entry.get("at"),
+        "actions": existing_actions,
+    }
+    _write_json_private(audit_path, document)
+    return audit_path
+
+
+def _write_config_backup(root: Path, original: bytes, suffix: str, *, now: datetime) -> Path:
+    directory = _ensure_private_chain(
+        root, *BACKUP_DIR_RELATIVE.parts, mode=0o700
+    )
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    token = os.urandom(4).hex()
+    path = directory / f"pipeline-{stamp}-{token}{suffix}"
+    _atomic_write_private(path, original, 0o600)
+    return path
+
+
+def _preflight_summary(report: LivePreflightReport) -> dict[str, Any]:
+    return {
+        "ready": bool(report.ready),
+        "blocker_count": len(report.blockers),
+        "warning_count": len(report.warnings),
+        "blockers": [_sanitize_text(item, 240) for item in report.blockers[:20]],
+        "warnings": [_sanitize_text(item, 240) for item in report.warnings[:20]],
+        "checks": [
+            {
+                "name": str(check.get("name", "")),
+                "ok": bool(check.get("ok")),
+                "severity": str(check.get("severity", "info")),
+            }
+            for check in report.checks
+            if isinstance(check, Mapping)
+        ],
+    }
+
+
+def _marker_path(root: Path) -> Path:
+    return Path(root) / MARKER_RELATIVE
+
+
+def _check_state_and_marker(root: Path) -> None:
+    _check_dir_chain(root, ("state",))
+    marker = _marker_path(root)
+    info = _lstat(marker)
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("refusing invalid dispatch marker")
+        if info.st_size > MAX_MARKER_BYTES:
+            raise ValueError("refusing invalid dispatch marker")
+
+
+def _write_marker(root: Path) -> None:
+    _ensure_private_chain(root, "state", mode=0o700)
+    marker = _marker_path(root)
+    info = _lstat(marker)
+    if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+        raise ValueError("refusing invalid dispatch marker")
+    _atomic_write_private(marker, b"enabled\n", 0o600)
+
+
+def _remove_marker_safe(root: Path) -> bool:
+    _check_dir_chain(root, ("state",))
+    marker = _marker_path(root)
+    info = _lstat(marker)
+    if info is None:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("refusing invalid dispatch marker")
+    os.unlink(marker)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Scope and active-testing grant validation (read-only)
+# ---------------------------------------------------------------------------
+
+def _resolve_input_path(root: Path, raw: Path | str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path(root) / path
+    return path
+
+
+def _discover_scope_path(root: Path, scope_path: Path | str | None) -> Path:
+    if scope_path is not None:
+        return _resolve_input_path(root, scope_path)
+
+    candidates: list[Path] = []
+    cases_dir = root / "cases"
+    cases_info = _lstat(cases_dir)
+    if cases_info is not None:
+        if stat.S_ISLNK(cases_info.st_mode) or not stat.S_ISDIR(cases_info.st_mode):
+            raise ValueError("cases directory must be a real directory")
+        try:
+            entries = sorted(cases_dir.iterdir(), key=lambda item: item.name)
+        except OSError as exc:
+            raise ValueError("unable to inspect cases directory") from exc
+        for entry in entries:
+            entry_info = _lstat(entry)
+            if entry_info is None:
+                continue
+            if stat.S_ISLNK(entry_info.st_mode):
+                raise ValueError("refusing symlink case directory")
+            if not stat.S_ISDIR(entry_info.st_mode):
+                continue
+            researcher_scope = entry / "researcher-scope.json"
+            scout_scope = entry / "scope.json"
+            if os.path.lexists(researcher_scope):
+                candidates.append(researcher_scope)
+            elif os.path.lexists(scout_scope):
+                candidates.append(scout_scope)
+
+    for name in ("researcher-scope.json", "scope.json"):
+        candidate = root / name
+        if os.path.lexists(candidate):
+            candidates.append(candidate)
+            break
+
+    if not candidates:
+        raise ValueError("no scope.json found under cases/<case>/ or the workspace root")
+    if len(candidates) > 1:
+        raise ValueError(f"ambiguous scope files found ({len(candidates)}); pass scope_path explicitly")
+    return candidates[0]
+
+
+def _selected_case_id(root: Path, selected_path: Path | None) -> str | None:
+    if selected_path is None:
+        return None
+    try:
+        rel = selected_path.relative_to(root / "cases")
+    except ValueError:
+        return None
+    if len(rel.parts) >= 2:
+        return rel.parts[0]
+    return None
+
+
+def _select_and_validate_scope(
+    root: Path,
+    *,
+    scope_path: Path | str | None,
+    now: datetime,
+    require_active_testing: bool = False,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "ok": False,
+        "scope": None,
+        "path": None,
+        "program_key": None,
+        "case_id": None,
+        "detail": "",
+        "remediation": "",
+    }
+    try:
+        path = _discover_scope_path(root, scope_path)
+    except ValueError as exc:
+        info["detail"] = _sanitize_text(exc)
+        info["remediation"] = (
+            f"Create or refresh exactly one verified scope at {root}/cases/<case>/scope.json "
+            f"(verified_at within 24h), or pass scope_path explicitly; inspect candidates with: "
+            f"find {root}/cases -name scope.json -o -name researcher-scope.json"
+        )
+        return info
+    info["path"] = path
+    info["case_id"] = _selected_case_id(root, path)
+    try:
+        file_info = _lstat(path)
+        if file_info is None:
+            raise ValueError("scope file not found")
+        if stat.S_ISLNK(file_info.st_mode):
+            raise ValueError("refusing symlink scope file")
+        if not stat.S_ISREG(file_info.st_mode):
+            raise ValueError("scope file must be a regular file")
+        raw = _read_regular_bytes(path, MAX_JSON_BYTES)
+        try:
+            scope = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("scope file is not valid JSON") from exc
+        if not isinstance(scope, dict):
+            raise ValueError("scope file must contain a JSON object")
+        scope_guard.validate_scope(scope)
+        verified = scope_guard.check_fresh(scope, now=now)
+        key = scope_guard.program_key(scope)
+        scope_active = scope.get("allow_active_testing") is True
+        if require_active_testing and not scope_active:
+            raise ValueError(
+                "active testing requested but scope is source-only (allow_active_testing is false)"
+            )
+        if scope_active:
+            if scope.get("status") != "active":
+                raise ValueError("active testing scope status is not active")
+            scope_guard.cash_eligible(scope)
+            scope_guard.eligible_assets(scope)
+            scope_kind = "active-testing"
+        else:
+            # Source-only researcher scopes intentionally omit cash fields and eligible
+            # assets. If payability fields are present, they must still be truthful.
+            if "cash_paying" in scope and scope.get("cash_paying") is not True:
+                raise ValueError("program is not verified as cash-paying")
+            if "cash_bounty_verified" in scope and scope.get("cash_bounty_verified") is not True:
+                raise ValueError("cash bounty eligibility is not verified")
+            if "policy_evidence" in scope:
+                evidence = scope.get("policy_evidence")
+                if not isinstance(evidence, str) or not evidence.strip():
+                    raise ValueError("program policy evidence is missing")
+            scope_kind = "source-only"
+        info["ok"] = True
+        info["scope"] = scope
+        info["program_key"] = key
+        info["detail"] = (
+            f"valid fresh {scope_kind} scope for {key} "
+            f"(status={scope.get('status')}, verified={_iso(verified)})"
+        )
+        info["remediation"] = "No action required."
+        return info
+    except ValueError as exc:
+        info["detail"] = _sanitize_text(exc)
+        info["remediation"] = (
+            f"Re-verify the program policy and write a fresh scope.json with verified_at within 24h "
+            f"(or pass a fresh scope_path), then rerun: bounty-hunter go-live --workspace {root} "
+            "--acknowledge-authorized-scope"
+        )
+        return info
+    except Exception:
+        info["detail"] = "scope could not be read or validated"
+        info["remediation"] = (
+            f"Check file ownership/permissions and validate the scope file manually; "
+            f"run: bounty-hunter doctor --workspace {root}"
+        )
+        return info
+
+
+def _validate_explicit_grant_document(raw: Any, *, program_key: str, now: datetime) -> dict[str, Any]:
+    """Validate a grant document from an explicit path, mirroring active_grant.load_grant."""
+    if not isinstance(raw, dict):
+        raise ValueError("grant must be a JSON object")
+    plat, handle = active_grant.parse_program_key(program_key)
+    expected_key = f"{plat}:{handle}"
+
+    raw_plat = raw.get("platform")
+    if raw_plat is not None:
+        if not isinstance(raw_plat, str) or raw_plat.strip().lower() != plat:
+            raise ValueError(f"grant platform does not match {plat!r}")
+    elif plat != "hackerone":
+        raise ValueError(f"non-hackerone grant must declare platform={plat!r}")
+    raw_key = raw.get("program_key")
+    if raw_key is not None:
+        if not isinstance(raw_key, str) or raw_key.strip().lower() != expected_key:
+            raise ValueError(f"grant program_key does not match {expected_key!r}")
+    granted_program = raw.get("program")
+    if not isinstance(granted_program, str) or not granted_program.strip():
+        raise ValueError("grant.program must name the program it authorizes")
+    if granted_program.strip().lower() not in (handle, expected_key):
+        raise ValueError(f"grant is for {granted_program!r}, not {expected_key!r}")
+    if raw.get("owner_approved") is not True:
+        raise ValueError("grant must carry owner_approved: true")
+    evidence = raw.get("policy_evidence")
+    if not isinstance(evidence, str) or not evidence.strip():
+        raise ValueError("grant must quote the policy sentence that authorizes testing")
+
+    granted_at = scope_guard.parse_time(raw.get("granted_at"), "grant.granted_at")
+    expires_at = scope_guard.parse_time(raw.get("expires_at"), "grant.expires_at")
+    if expires_at <= granted_at:
+        raise ValueError("grant expiry must be after it was granted")
+    if expires_at - granted_at > active_grant.MAX_GRANT_AGE:
+        raise ValueError("grant lifetime exceeds the 72h maximum")
+    if not now < expires_at:
+        raise ValueError("grant expired")
+    if granted_at - now > timedelta(minutes=5):
+        raise ValueError("grant is dated in the future")
+
+    in_scope = raw.get("in_scope")
+    if not isinstance(in_scope, list) or not in_scope:
+        raise ValueError("grant.in_scope must name at least one host")
+    hosts: list[str] = []
+    for host in in_scope:
+        if not isinstance(host, str) or not host.strip() or " " in host:
+            raise ValueError("grant.in_scope entries must be bare hostnames")
+        if "://" in host:
+            raise ValueError("in_scope takes hostnames, not URLs")
+        hosts.append(host.strip().lower())
+
+    assets_raw = raw.get("eligible_http_assets")
+    if not isinstance(assets_raw, list) or not assets_raw:
+        raise ValueError("grant.eligible_http_assets must name at least one exact asset")
+    assets: list[dict[str, Any]] = []
+    for item in assets_raw:
+        if not isinstance(item, dict):
+            raise ValueError("each eligible asset must be an object")
+        origin = active_grant._validate_origin(item.get("origin"))
+        paths = item.get("paths")
+        if not isinstance(paths, list) or not paths:
+            raise ValueError(f"asset {origin} must name at least one path prefix")
+        paths = [active_grant._validate_path_prefix(value) for value in paths]
+        excluded = item.get("excluded_paths") or []
+        if not isinstance(excluded, list):
+            raise ValueError(f"asset {origin} excluded_paths must be a list")
+        excluded = [active_grant._validate_path_prefix(value) for value in excluded]
+        assets.append(
+            {
+                "origin": origin,
+                "paths": paths,
+                "excluded_paths": excluded,
+                "bounty_eligible": item.get("bounty_eligible") is True,
+                "methods": active_grant._validate_methods(item.get("methods")),
+            }
+        )
+    if not any(asset["bounty_eligible"] for asset in assets):
+        raise ValueError("at least one eligible asset must be marked bounty_eligible")
+
+    rate_limits = raw.get("rate_limits")
+    if rate_limits is not None and not isinstance(rate_limits, dict):
+        raise ValueError("grant.rate_limits must be an object")
+    rate_limits = rate_limits if isinstance(rate_limits, dict) else {}
+    for key in ("requests_per_second", "min_interval_seconds"):
+        if key in rate_limits:
+            value = rate_limits[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"grant rate limit {key} must be positive and finite")
+
+    return {
+        "platform": plat,
+        "program_key": expected_key,
+        "program": granted_program.strip(),
+        "owner_approved": True,
+        "policy_evidence": evidence.strip(),
+        "granted_at": granted_at.isoformat(),
+        "expires_at": expires_at.isoformat(),
+        "in_scope": hosts,
+        "eligible_http_assets": assets,
+        "rate_limits": dict(rate_limits),
+        "notes": raw.get("notes") if isinstance(raw.get("notes"), str) else "",
+    }
+
+
+def _check_grant_matches_scope(scope: dict[str, Any], grant: Mapping[str, Any], *, now: datetime) -> None:
+    if grant.get("owner_approved") is not True:
+        raise ValueError("grant must carry owner_approved: true")
+    scope_key = scope_guard.program_key(scope)
+    if grant.get("program_key") != scope_key:
+        raise ValueError(
+            f"grant program_key {grant.get('program_key')!r} does not match scope {scope_key!r}"
+        )
+    if scope.get("status") != "active" or scope.get("allow_active_testing") is not True:
+        raise ValueError("scope does not allow active testing")
+    scope_guard.cash_eligible(scope)
+    scope_guard.min_interval(scope, now=now)
+    scope_assets = scope_guard.eligible_assets(scope)
+
+    scope_hosts = scope.get("in_scope") or []
+    for host in grant.get("in_scope") or []:
+        if not any(scope_guard.matches(host, pattern) for pattern in scope_hosts):
+            raise ValueError(f"grant host {host!r} is not covered by scope.in_scope")
+
+    for grant_asset in grant.get("eligible_http_assets") or []:
+        origin = grant_asset.get("origin")
+        candidates = [asset for asset in scope_assets if asset["origin"] == origin]
+        if not candidates:
+            raise ValueError(f"grant asset origin {origin!r} is not in scope eligible_http_assets")
+        allowed_methods: set[str] = set()
+        for asset in candidates:
+            methods = asset.get("methods") or ["GET", "HEAD"]
+            allowed_methods.update(str(method).upper() for method in methods)
+        for method in grant_asset.get("methods") or ["GET", "HEAD"]:
+            if str(method).upper() not in allowed_methods:
+                raise ValueError(f"grant method {method!r} is not permitted by the scope")
+        for prefix in grant_asset.get("paths") or []:
+            if not any(
+                any(prefix.startswith(scope_prefix) for scope_prefix in asset["paths"])
+                for asset in candidates
+            ):
+                raise ValueError(f"grant path prefix {prefix!r} is not covered by scope eligible assets")
+            if any(
+                prefix.startswith(excluded)
+                for asset in candidates
+                for excluded in asset.get("excluded_paths") or []
+            ):
+                raise ValueError(f"grant path prefix {prefix!r} falls in an excluded scope path")
+
+
+def _load_valid_grant(
+    root: Path,
+    *,
+    scope: dict[str, Any],
+    program_key: str,
+    grant_path: Path | str | None,
+    now: datetime,
+) -> dict[str, Any]:
+    if grant_path is not None:
+        path = _resolve_input_path(root, grant_path)
+        info = _lstat(path)
+        if info is None:
+            raise ValueError("grant file not found")
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("refusing symlink grant file")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("grant file must be a regular file")
+        raw = _read_regular_bytes(path, MAX_JSON_BYTES)
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("grant file is not valid JSON") from exc
+        grant = _validate_explicit_grant_document(document, program_key=program_key, now=now)
+    else:
+        canonical = active_grant.grant_path_for(program_key, workspace=root)
+        candidates = [canonical]
+        plat, handle = active_grant.parse_program_key(program_key)
+        if plat == "hackerone":
+            candidates.append(root / active_grant.GRANT_DIR / f"{handle}.json")
+        existing = [candidate for candidate in candidates if os.path.lexists(candidate)]
+        for candidate in existing:
+            info = _lstat(candidate)
+            if info is not None and (
+                stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+            ):
+                raise ValueError("refusing invalid active-testing grant file")
+        grant = active_grant.load_grant(program_key, workspace=root, now=now)
+    _check_grant_matches_scope(scope, grant, now=now)
+    return grant
+
+
+def _scope_proxy_candidates(scope_info: Mapping[str, Any], root: Path) -> list[Path]:
+    state_dir = root / PROXY_STATE_RELATIVE
+    case_id = scope_info.get("case_id")
+    if case_id:
+        return [proxy_manager.socket_for(str(case_id), state_dir)]
+    run_dir = state_dir / "run"
+    found: list[Path] = []
+    info = _lstat(run_dir)
+    if info is None:
+        return []
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("proxy run directory must be a real directory")
+    try:
+        entries = sorted(run_dir.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        raise ValueError("unable to inspect proxy run directory") from exc
+    for entry in entries:
+        entry_info = _lstat(entry)
+        if entry_info is None or stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+            continue
+        socket_path = entry / proxy_manager.PROXY_SOCKET_NAME
+        if proxy_manager.verify_exclusive_socket_dir(socket_path):
+            found.append(socket_path)
+    return found
+
+
+def _is_loopback_proxy_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    raw = value.strip()
+    if any(ch.isspace() for ch in raw):
+        return False
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in _PROXY_SCHEMES:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if not port:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    return True
+
+
+def _iter_config_values(value: Any, key: str, path: tuple[str, ...] = ()):
+    if isinstance(value, Mapping):
+        for child_key, child_value in value.items():
+            child_path = path + (str(child_key),)
+            if str(child_key) == key:
+                yield child_path, child_value
+            else:
+                yield from _iter_config_values(child_value, key, child_path)
+    elif isinstance(value, list):
+        for index, child_value in enumerate(value):
+            yield from _iter_config_values(child_value, key, path + (str(index),))
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+def _build_preflight(
+    root: Path,
+    *,
+    now: datetime,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+    require_active_testing: bool | None = None,
+) -> LivePreflightReport:
+    checks: list[dict[str, Any]] = []
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    def add(
+        name: str,
+        ok: bool,
+        severity: str,
+        detail: Any,
+        remediation: Any = "No action required.",
+    ) -> None:
+        safe_detail = _sanitize_text(detail)
+        safe_remediation = _sanitize_text(remediation, 500)
+        checks.append(
+            {
+                "name": name,
+                "ok": bool(ok),
+                "severity": severity,
+                "detail": safe_detail,
+                "message": safe_detail,
+                "remediation": safe_remediation,
+            }
+        )
+        if not ok:
+            if severity == "blocker":
+                blockers.append(f"{name}: {safe_detail}")
+            elif severity == "warning":
+                warnings.append(f"{name}: {safe_detail}")
+
+    # 1. Workspace root and state directory safety.
+    workspace_ok = False
+    try:
+        root_info = _lstat(root)
+        if root_info is None:
+            raise ValueError("workspace directory does not exist")
+        if stat.S_ISLNK(root_info.st_mode):
+            raise ValueError("workspace must not be a symlink")
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise ValueError("workspace path must be a directory")
+        workspace_ok = True
+        add("workspace", True, "blocker", "workspace is an existing real directory")
+    except ValueError as exc:
+        add(
+            "workspace",
+            False,
+            "blocker",
+            exc,
+            f"Create/select a real workspace directory and run: bounty-hunter setup --workspace {root}",
+        )
+
+    try:
+        if not workspace_ok:
+            raise ValueError("workspace is not usable")
+        state_info = _lstat(root / "state")
+        if state_info is None:
+            add("state_directory", True, "blocker", "state directory does not exist yet")
+        elif stat.S_ISLNK(state_info.st_mode):
+            raise ValueError("state directory must not be a symlink")
+        elif not stat.S_ISDIR(state_info.st_mode):
+            raise ValueError("state path must be a directory")
+        else:
+            add("state_directory", True, "blocker", "state directory is a real directory")
+    except ValueError as exc:
+        add(
+            "state_directory",
+            False,
+            "blocker",
+            exc,
+            f"Inspect and replace the state path with a real directory: ls -ld {root}/state",
+        )
+
+    # 2. Workspace configuration and flags.
+    cfg = None
+    pipe: dict[str, Any] = {}
+    flags: dict[str, bool | None] = {
+        "dispatch_enabled": None,
+        "cron_paused": None,
+        "allow_active_testing_default": None,
+    }
+    autonomy: dict[str, Any] = {}
+    config_ok = False
+    if workspace_ok:
+        try:
+            cfg = load_workspace_config(root, allow_example_fallback=False)
+            loaded_pipeline = cfg.pipeline.get("pipeline") if isinstance(cfg.pipeline, Mapping) else None
+            if not isinstance(loaded_pipeline, dict):
+                raise ValueError("workspace pipeline configuration is missing the pipeline mapping")
+            pipe = loaded_pipeline
+            for key in flags:
+                value = pipe.get(key)
+                if type(value) is not bool:
+                    raise ValueError(f"pipeline.{key} must be boolean")
+                flags[key] = value
+            try:
+                limits(cfg)
+            except ValueError as exc:
+                raise ValueError(_sanitize_text(exc)) from exc
+            raw_autonomy = cfg.pipeline.get("autonomy", {})
+            if raw_autonomy is None:
+                raw_autonomy = {}
+            if not isinstance(raw_autonomy, (dict, Mapping)):
+                raise ValueError("autonomy configuration must be a mapping")
+            autonomy = dict(raw_autonomy)
+            config_ok = True
+            add(
+                "config",
+                True,
+                "blocker",
+                "config valid: "
+                f"dispatch_enabled={str(flags['dispatch_enabled']).lower()}, "
+                f"cron_paused={str(flags['cron_paused']).lower()}, "
+                f"allow_active_testing_default={str(flags['allow_active_testing_default']).lower()}",
+            )
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, ValueError) else "configuration could not be loaded or is invalid"
+            # Parser exceptions can include raw configuration lines; never echo them.
+            if not isinstance(exc, ValueError):
+                detail = "configuration could not be loaded or is invalid"
+            add(
+                "config",
+                False,
+                "blocker",
+                detail,
+                f"Run setup or fix config/pipeline.yaml flags, then verify: bounty-hunter doctor --workspace {root}",
+            )
+    else:
+        add(
+            "config",
+            False,
+            "blocker",
+            "workspace is not valid",
+            f"Run: bounty-hunter setup --workspace {root}",
+        )
+
+    if config_ok:
+        aut_ok = True
+        add(
+            "autonomy_config",
+            aut_ok,
+            "blocker",
+            "autonomy config loaded: "
+            f"enabled={str(bool(autonomy.get('enabled', False))).lower()}, "
+            f"schedules_paused={str(bool(autonomy.get('schedules_paused', True))).lower()}, "
+            f"operator_inbox_enabled={str(bool(autonomy.get('operator_inbox_enabled', True))).lower()}, "
+            f"redacted_livestream={str(bool(autonomy.get('redacted_livestream', False))).lower()}",
+        )
+
+        if autonomy.get("operator_inbox_enabled", True) is False:
+            add(
+                "operator_inbox",
+                False,
+                "warning",
+                "autonomy.operator_inbox_enabled is false; parked human-approval items may not be recorded",
+                f"Set autonomy.operator_inbox_enabled: true in {root}/config/pipeline.yaml",
+            )
+        else:
+            add("operator_inbox", True, "warning", "operator inbox is enabled for parked human-approval items")
+
+        env_redact = os.environ.get("BOUNTY_REDACTED_LIVESTREAM", "").strip().lower() in _TRUTHY
+        if autonomy.get("redacted_livestream", False) is not True and not env_redact:
+            add(
+                "livestream_redaction",
+                False,
+                "warning",
+                "autonomy.redacted_livestream is not enabled; operator-facing logs may expose target details",
+                f"Set autonomy.redacted_livestream: true in {root}/config/pipeline.yaml",
+            )
+        else:
+            add("livestream_redaction", True, "warning", "redacted livestream/export output is enabled")
+
+    # 3. Dispatch marker consistency (read-only).
+    marker = "Unknown"
+    if workspace_ok:
+        try:
+            marker = dispatch_marker(root)
+        except Exception:
+            marker = "Unknown"
+    if not workspace_ok:
+        add(
+            "marker_consistency",
+            False,
+            "blocker",
+            "workspace is not valid",
+            f"Run: bounty-hunter setup --workspace {root}",
+        )
+    elif marker == "Unknown":
+        add(
+            "marker_consistency",
+            False,
+            "blocker",
+            "dispatch marker state is unknown (non-regular file, symlink, or unsafe state directory)",
+            f"Inspect and remove unsafe marker manually (never follow symlinks): ls -l {root}/state/scout_dispatch.enabled",
+        )
+    elif not config_ok or flags["dispatch_enabled"] is None:
+        add(
+            "marker_consistency",
+            False,
+            "blocker",
+            "dispatch marker cannot be reconciled because config is invalid",
+            f"Fix config first, then run: bounty-hunter doctor --workspace {root}",
+        )
+    else:
+        switch = "Disabled" if marker == "Absent" else marker
+        declared = "Enabled" if flags["dispatch_enabled"] is True else "Disabled"
+        if declared == switch:
+            add(
+                "marker_consistency",
+                True,
+                "blocker",
+                f"marker consistent (config dispatch={declared}, marker={marker})",
+            )
+        else:
+            add(
+                "marker_consistency",
+                False,
+                "blocker",
+                f"marker/config mismatch (config dispatch={declared}, marker={marker}); fail closed",
+                f"Reconcile with: bounty-hunter live-off --workspace {root} "
+                f"(then re-run go-live when ready)",
+            )
+
+    # 4. Scope discovery and validation.
+    scope_info: dict[str, Any] = {
+        "ok": False,
+        "scope": None,
+        "path": None,
+        "program_key": None,
+        "case_id": None,
+        "detail": "workspace is not valid",
+        "remediation": "",
+    }
+    config_active_requested = bool(flags.get("allow_active_testing_default") is True) or bool(
+        require_active_testing is True
+    )
+    if workspace_ok:
+        scope_info = _select_and_validate_scope(
+            root,
+            scope_path=scope_path,
+            now=now,
+            require_active_testing=config_active_requested,
+        )
+    add(
+        "scope",
+        bool(scope_info["ok"]),
+        "blocker",
+        scope_info["detail"],
+        scope_info["remediation"] or "No action required.",
+    )
+    scope = scope_info.get("scope") if scope_info["ok"] else None
+    program_key = scope_info.get("program_key") if scope_info["ok"] else None
+
+    # 5. Active-testing grant (only required when active testing is requested).
+    scope_allows_active = bool(
+        isinstance(scope, dict) and scope.get("allow_active_testing") is True
+    )
+    active_requested = (
+        scope_allows_active
+        or bool(flags.get("allow_active_testing_default") is True)
+        or bool(require_active_testing is True)
+    )
+
+    grant_info = ""
+    if not active_requested:
+        add(
+            "active_grant",
+            True,
+            "info",
+            "active testing not requested; source-only live hunting requires no active-testing grant",
+            "No action required.",
+        )
+    elif not isinstance(scope, dict) or not program_key:
+        add(
+            "active_grant",
+            False,
+            "blocker",
+            "cannot validate active-testing grant because no valid scope/program_key is available",
+            "Fix the scope blocker first, then author or renew the owner-approved grant.",
+        )
+    elif scope.get("allow_active_testing") is not True:
+        add(
+            "active_grant",
+            False,
+            "blocker",
+            "active testing requested but the valid scope is source-only (allow_active_testing is false)",
+            f"Derive a grant-backed researcher scope for {program_key}, or disable active testing; "
+            f"run: bounty-hunter doctor --workspace {root}",
+        )
+    else:
+        try:
+            grant = _load_valid_grant(
+                root,
+                scope=scope,
+                program_key=program_key,
+                grant_path=grant_path,
+                now=now,
+            )
+            grant_info = (
+                f"valid owner-approved grant for {grant['program_key']} "
+                f"expiring {grant['expires_at']}"
+            )
+            add("active_grant", True, "blocker", grant_info)
+            try:
+                expires = scope_guard.parse_time(grant.get("expires_at"), "grant.expires_at")
+                if expires - now <= timedelta(hours=1):
+                    add(
+                        "active_grant_expiry",
+                        False,
+                        "warning",
+                        f"active-testing grant expires within 1h ({_iso(expires)})",
+                        "Renew the owner-approved grant before live active testing.",
+                    )
+                else:
+                    add(
+                        "active_grant_expiry",
+                        True,
+                        "warning",
+                        f"active-testing grant has time remaining until {_iso(expires)}",
+                    )
+            except ValueError:
+                pass
+        except (ValueError, active_grant.GrantError) as exc:
+            detail = _sanitize_text(exc)
+            plat, handle = active_grant.parse_program_key(program_key)
+            grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
+            add(
+                "active_grant",
+                False,
+                "blocker",
+                detail,
+                f"Owner must author or renew an owner_approved:true, unexpired grant matching "
+                f"{program_key} at {grant_file} (or pass grant_path); preflight never creates or "
+                f"approves grants",
+            )
+        except Exception:
+            add(
+                "active_grant",
+                False,
+                "blocker",
+                "active-testing grant could not be validated",
+                "Owner must author or renew a valid grant; inspect with: "
+                f"bounty-hunter doctor --workspace {root}",
+            )
+
+    # 6. Loopback scope-proxy config and socket filesystem existence (no connect).
+    sandbox_cfg: Mapping[str, Any] = {}
+    if config_ok and cfg is not None and isinstance(cfg.sandboxes, Mapping):
+        sandbox_cfg = cfg.sandboxes
+    proxy_config_ok = True
+    proxy_config_detail = "no sandbox proxy overrides configured; per-case loopback socket checked directly"
+    if sandbox_cfg:
+        blocked_reason = ""
+        defaults = sandbox_cfg.get("defaults") if isinstance(sandbox_cfg.get("defaults"), Mapping) else {}
+        egress = defaults.get("egress_mode") if isinstance(defaults, Mapping) else None
+        if egress is not None and egress != "scope_proxy_only":
+            blocked_reason = "sandbox defaults.egress_mode must be scope_proxy_only"
+        if not blocked_reason:
+            for _path, value in _iter_config_values(sandbox_cfg, "proxy_url"):
+                if not _is_loopback_proxy_url(value):
+                    blocked_reason = "configured proxy_url must be an explicit loopback proxy with port and no credentials"
+                    break
+        if not blocked_reason:
+            for _path, value in _iter_config_values(sandbox_cfg, "scope_proxy_url"):
+                if not _is_loopback_proxy_url(value):
+                    blocked_reason = "configured scope_proxy_url must be an explicit loopback proxy with port and no credentials"
+                    break
+        if blocked_reason:
+            proxy_config_ok = False
+            proxy_config_detail = blocked_reason
+        else:
+            proxy_config_detail = "sandbox egress/proxy configuration is loopback scope-proxy only"
+    add(
+        "proxy_config",
+        proxy_config_ok,
+        "blocker",
+        proxy_config_detail,
+        f"Set sandboxes defaults.egress_mode: scope_proxy_only and use explicit loopback proxy URLs, "
+        f"then run: bounty-hunter doctor --workspace {root}",
+    )
+
+    proxy_socket_ok = False
+    proxy_detail = "workspace is not valid"
+    proxy_remediation = "No action required."
+    proxy_socket_path: Path | None = None
+    try:
+        if not workspace_ok:
+            raise ValueError("workspace is not valid")
+        if not isinstance(scope, dict):
+            raise ValueError("no valid scope to locate the per-case scope proxy socket")
+        candidates = _scope_proxy_candidates(scope_info, root)
+        if not candidates:
+            raise ValueError("missing per-case loopback scope proxy socket")
+        valid_sockets: list[Path] = []
+        for socket_path in candidates:
+            if len(str(socket_path).encode("utf-8")) > proxy_manager.MAX_UNIX_SOCKET_PATH:
+                raise ValueError("scope proxy socket path exceeds the 96-byte AF_UNIX limit")
+            if proxy_manager.verify_exclusive_socket_dir(socket_path):
+                valid_sockets.append(socket_path)
+        if len(valid_sockets) == 1:
+            proxy_socket_path = valid_sockets[0]
+            proxy_socket_ok = True
+            proxy_detail = f"exclusive loopback scope proxy socket exists: {proxy_socket_path}"
+            proxy_remediation = "No action required."
+        elif len(valid_sockets) > 1:
+            raise ValueError("ambiguous scope proxy sockets found; pass a case-scoped scope_path")
+        else:
+            expected = candidates[0]
+            raise ValueError(f"scope proxy socket missing or directory not exclusive: {expected}")
+    except ValueError as exc:
+        proxy_detail = _sanitize_text(exc)
+        proxy_remediation = (
+            f"Start the per-case loopback scope proxy so its socket directory contains only proxy.sock, "
+            f"and verify with: bounty-hunter doctor --workspace {root}"
+        )
+    add("proxy_socket", proxy_socket_ok, "blocker", proxy_detail, proxy_remediation)
+
+    if workspace_ok:
+        state_dir = root / PROXY_STATE_RELATIVE
+        info = _lstat(state_dir)
+        if info is not None and not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode):
+            try:
+                mode = stat.S_IMODE(info.st_mode)
+            except OSError:
+                mode = None
+            if mode is not None and _is_posix_os() and (mode & 0o077):
+                add(
+                    "proxy_permissions",
+                    False,
+                    "warning",
+                    f"proxy state directory permissions are {oct(mode)}; expected 0o700",
+                    f"chmod 700 {state_dir}",
+                )
+            else:
+                add("proxy_permissions", True, "warning", "proxy state directory permissions are private")
+
+    # 7. Cheap Bubblewrap check (warning only; never smoke-executes bwrap here).
+    bwrap_bin = shutil.which("bwrap")
+    if bwrap_bin:
+        add(
+            "bwrap",
+            True,
+            "warning",
+            "bwrap binary found; full sandbox isolation still requires scope-proxy verification",
+        )
+    else:
+        add(
+            "bwrap",
+            False,
+            "warning",
+            "bwrap binary not found; live hunting isolation is unavailable on this host",
+            f"Install Bubblewrap or use a Linux workspace, then check: bounty-hunter doctor --workspace {root}",
+        )
+
+    # 8. Explicit authorization acknowledgement reminder.
+    add(
+        "authorization_acknowledgement",
+        True,
+        "info",
+        "enable_live_hunting requires acknowledge_authorized_scope=True confirming written "
+        "authorization for every live target; preflight never grants authorization or contacts targets",
+        f"Explicit enable command (after reviewing preflight): bounty-hunter go-live --workspace {root} "
+        "--acknowledge-authorized-scope",
+    )
+
+    return LivePreflightReport(
+        ready=len(blockers) == 0,
+        checks=checks,
+        blockers=blockers,
+        warnings=warnings,
+        checked_at=_iso(now),
+    )
+
+
+def live_preflight(
+    workspace: Path | str,
+    *,
+    now: datetime | str | None = None,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+) -> LivePreflightReport:
+    """Read-only, zero-network preflight for live hunting."""
+    root = Path(workspace).expanduser()
+    now_dt = _coerce_now(now)
+    return _build_preflight(
+        root,
+        now=now_dt,
+        scope_path=scope_path,
+        grant_path=grant_path,
+        require_active_testing=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Explicit enable / disable / status
+# ---------------------------------------------------------------------------
+
+def _real_workspace(root: Path) -> None:
+    info = _lstat(root)
+    if info is None:
+        raise ValueError("workspace directory does not exist")
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("workspace must not be a symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("workspace path must be a directory")
+
+
+def _read_config_text(root: Path) -> tuple[Path, bytes, str]:
+    pipe_path = _pipeline_config_path(root)
+    original = _read_regular_bytes(pipe_path, MAX_CONFIG_BYTES)
+    try:
+        text = original.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("pipeline configuration is not valid UTF-8") from exc
+    return pipe_path, original, text
+
+
+def _restore_config_and_marker(
+    root: Path,
+    pipe_path: Path,
+    original_config: bytes,
+    marker_existed: bool,
+    original_marker: bytes | None,
+) -> None:
+    try:
+        _atomic_write_private(pipe_path, original_config, 0o600)
+    except Exception:
+        pass
+    try:
+        marker = _marker_path(root)
+        if marker_existed and original_marker is not None:
+            _ensure_private_chain(root, "state", mode=0o700)
+            _atomic_write_private(marker, original_marker, 0o600)
+        elif not marker_existed:
+            info = _lstat(marker)
+            if info is not None and stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                os.unlink(marker)
+    except Exception:
+        pass
+
+
+def _enable_failure(
+    root: Path,
+    preflight: LivePreflightReport,
+    error: str,
+    *,
+    now: datetime,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "enabled": False,
+        "error": _sanitize_text(error),
+        "audit_path": str(_audit_path(root)),
+        "preflight": preflight.to_dict(),
+        "at": _iso(now),
+    }
+
+
+def enable_live_hunting(
+    workspace: Path | str,
+    *,
+    acknowledge_authorized_scope: bool = False,
+    enable_dispatch: bool = True,
+    allow_active_testing: bool = False,
+    now: datetime | str | None = None,
+    scope_path: Path | str | None = None,
+    grant_path: Path | str | None = None,
+    unpause_cron: bool = False,
+) -> dict[str, Any]:
+    """Explicitly enable live hunting (dispatch and/or active testing), fail closed."""
+    root = Path(workspace).expanduser()
+    now_dt = _coerce_now(now)
+    preflight = _build_preflight(
+        root,
+        now=now_dt,
+        scope_path=scope_path,
+        grant_path=grant_path,
+        require_active_testing=bool(allow_active_testing),
+    )
+    if acknowledge_authorized_scope is not True:
+        return _enable_failure(
+            root,
+            preflight,
+            "explicit acknowledgement required: pass acknowledge_authorized_scope=True after "
+            "confirming written authorization for every live target",
+            now=now_dt,
+        )
+    if not enable_dispatch and not allow_active_testing:
+        return _enable_failure(
+            root,
+            preflight,
+            "no live capability requested (enable_dispatch and allow_active_testing are both false)",
+            now=now_dt,
+        )
+    if not preflight.ready:
+        return _enable_failure(
+            root,
+            preflight,
+            "preflight blocked: fix all blockers before enabling live hunting",
+            now=now_dt,
+        )
+
+    audit_path = _audit_path(root)
+    backup_path: Path | None = None
+    pipe_path: Path | None = None
+    original_config: bytes | None = None
+    marker_existed = False
+    original_marker: bytes | None = None
+    try:
+        _real_workspace(root)
+        _check_state_and_marker(root)
+        _check_audit_destination(root)
+        pipe_path, original_config, original_text = _read_config_text(root)
+
+        marker = _marker_path(root)
+        marker_info = _lstat(marker)
+        if marker_info is not None:
+            if stat.S_ISLNK(marker_info.st_mode) or not stat.S_ISREG(marker_info.st_mode):
+                raise ValueError("refusing invalid dispatch marker")
+            marker_existed = True
+            original_marker = _read_regular_bytes(marker, MAX_MARKER_BYTES)
+
+        dispatch_enabled = bool(enable_dispatch)
+        active_default = bool(allow_active_testing)
+        cron_paused = not (bool(unpause_cron) and dispatch_enabled)
+        updates = {
+            "dispatch_enabled": dispatch_enabled,
+            "allow_active_testing_default": active_default,
+            "cron_paused": cron_paused,
+        }
+        updated_text = _updated_pipeline_text(original_text, updates, suffix=pipe_path.suffix)
+
+        backup_path = _write_config_backup(root, original_config, pipe_path.suffix, now=now_dt)
+        _atomic_write_private(pipe_path, updated_text.encode("utf-8"), 0o600)
+        if dispatch_enabled:
+            _write_marker(root)
+        else:
+            _remove_marker_safe(root)
+
+        cfg = load_workspace_config(root, allow_example_fallback=False)
+        loaded_pipe = cfg.pipeline.get("pipeline") if isinstance(cfg.pipeline, Mapping) else None
+        if not isinstance(loaded_pipe, dict):
+            raise ValueError("pipeline configuration verification failed")
+        for key, expected in updates.items():
+            if loaded_pipe.get(key) is not (True if expected else False):
+                raise ValueError(f"pipeline configuration verification failed for {key}")
+        policy = dispatch_policy(cfg)
+        expected_gate = "Enabled" if dispatch_enabled else "Disabled"
+        if policy.get("effective") != expected_gate:
+            raise ValueError(
+                f"dispatch verification failed: expected {expected_gate}, got {policy.get('effective')}"
+            )
+
+        backup_rel = str(backup_path.relative_to(root)) if backup_path.is_relative_to(root) else str(backup_path)
+        entry = {
+            "action": "enable",
+            "at": _iso(now_dt),
+            "ok": True,
+            "flags": {
+                "dispatch_enabled": dispatch_enabled,
+                "allow_active_testing_default": active_default,
+                "cron_paused": cron_paused,
+            },
+            "marker": str(policy.get("marker") or "Unknown"),
+            "dispatch_gate": str(policy.get("effective") or "Blocked"),
+            "backup": backup_rel,
+            "preflight": _preflight_summary(preflight),
+        }
+        _append_audit(root, entry, now=now_dt)
+    except Exception as exc:
+        if pipe_path is not None and original_config is not None:
+            _restore_config_and_marker(
+                root,
+                pipe_path,
+                original_config,
+                marker_existed,
+                original_marker,
+            )
+        return _enable_failure(
+            root,
+            preflight,
+            str(exc) if isinstance(exc, ValueError) else "live hunting enable failed",
+            now=now_dt,
+        )
+
+    return {
+        "ok": True,
+        "enabled": True,
+        "dispatch_enabled": dispatch_enabled,
+        "allow_active_testing_default": active_default,
+        "cron_paused": cron_paused,
+        "dispatch_gate": str(policy.get("effective") or "Blocked"),
+        "marker": str(policy.get("marker") or "Unknown"),
+        "backup_path": str(backup_path) if backup_path is not None else None,
+        "audit_path": str(audit_path),
+        "preflight": preflight.to_dict(),
+        "at": _iso(now_dt),
+    }
+
+
+def disable_live_hunting(
+    workspace: Path | str,
+    *,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Atomically restore safe defaults: dispatch/active testing off, cron paused, marker removed."""
+    root = Path(workspace).expanduser()
+    now_dt = _coerce_now(now)
+    preflight_before = live_preflight(root, now=now_dt)
+    audit_path = _audit_path(root)
+
+    def failure(error: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "enabled": False,
+            "error": _sanitize_text(error),
+            "audit_path": str(audit_path),
+            "preflight": preflight_before.to_dict(),
+            "at": _iso(now_dt),
+        }
+
+    pipe_path: Path | None = None
+    original_config: bytes | None = None
+    marker_existed = False
+    original_marker: bytes | None = None
+    try:
+        _real_workspace(root)
+        _check_state_and_marker(root)
+        _check_audit_destination(root)
+        pipe_path, original_config, original_text = _read_config_text(root)
+
+        marker = _marker_path(root)
+        marker_info = _lstat(marker)
+        if marker_info is not None:
+            if stat.S_ISLNK(marker_info.st_mode) or not stat.S_ISREG(marker_info.st_mode):
+                raise ValueError("refusing invalid dispatch marker")
+            marker_existed = True
+            original_marker = _read_regular_bytes(marker, MAX_MARKER_BYTES)
+
+        updates = {
+            "dispatch_enabled": False,
+            "allow_active_testing_default": False,
+            "cron_paused": True,
+        }
+        updated_text = _updated_pipeline_text(original_text, updates, suffix=pipe_path.suffix)
+        updated_bytes = updated_text.encode("utf-8")
+        config_changed = updated_bytes != original_config
+        if config_changed:
+            _atomic_write_private(pipe_path, updated_bytes, 0o600)
+        marker_removed = _remove_marker_safe(root)
+
+        cfg = load_workspace_config(root, allow_example_fallback=False)
+        loaded_pipe = cfg.pipeline.get("pipeline") if isinstance(cfg.pipeline, Mapping) else None
+        if not isinstance(loaded_pipe, dict):
+            raise ValueError("pipeline configuration verification failed")
+        for key, expected in updates.items():
+            if loaded_pipe.get(key) is not (True if expected else False):
+                raise ValueError(f"pipeline configuration verification failed for {key}")
+        policy = dispatch_policy(cfg)
+        if policy.get("effective") != "Disabled":
+            raise ValueError(
+                f"dispatch verification failed: expected Disabled, got {policy.get('effective')}"
+            )
+
+        post_preflight = live_preflight(root, now=now_dt)
+        entry = {
+            "action": "disable",
+            "at": _iso(now_dt),
+            "ok": True,
+            "flags": {
+                "dispatch_enabled": False,
+                "allow_active_testing_default": False,
+                "cron_paused": True,
+            },
+            "marker": str(policy.get("marker") or "Unknown"),
+            "dispatch_gate": str(policy.get("effective") or "Blocked"),
+            "marker_removed": bool(marker_removed),
+            "preflight": _preflight_summary(post_preflight),
+        }
+        _append_audit(root, entry, now=now_dt)
+    except Exception as exc:
+        if pipe_path is not None and original_config is not None:
+            _restore_config_and_marker(
+                root,
+                pipe_path,
+                original_config,
+                marker_existed,
+                original_marker,
+            )
+        return failure(str(exc) if isinstance(exc, ValueError) else "live hunting disable failed")
+
+    return {
+        "ok": True,
+        "enabled": False,
+        "dispatch_enabled": False,
+        "allow_active_testing_default": False,
+        "cron_paused": True,
+        "dispatch_gate": str(policy.get("effective") or "Disabled"),
+        "marker": str(policy.get("marker") or "Unknown"),
+        "changed": bool(config_changed or marker_removed),
+        "audit_path": str(audit_path),
+        "preflight": post_preflight.to_dict(),
+        "at": _iso(now_dt),
+    }
+
+
+def live_status(workspace: Path | str) -> dict[str, Any]:
+    """Compact, JSON-safe live-hunting status summary (read-only)."""
+    root = Path(workspace).expanduser()
+    exists = False
+    try:
+        info = _lstat(root)
+        exists = bool(info is not None and not stat.S_ISLNK(info.st_mode) and stat.S_ISDIR(info.st_mode))
+    except OSError:
+        exists = False
+
+    config_data: dict[str, Any] = {
+        "loaded": False,
+        "dispatch_enabled": None,
+        "cron_paused": None,
+        "allow_active_testing_default": None,
+        "dispatch_gate": "Blocked",
+        "error": None,
+    }
+    cfg = None
+    try:
+        cfg = load_workspace_config(root, allow_example_fallback=False)
+        loaded_pipe = cfg.pipeline.get("pipeline") if isinstance(cfg.pipeline, Mapping) else None
+        if not isinstance(loaded_pipe, dict):
+            raise ValueError("pipeline configuration missing")
+        for key in ("dispatch_enabled", "cron_paused", "allow_active_testing_default"):
+            value = loaded_pipe.get(key)
+            config_data[key] = value if type(value) is bool else None
+        config_data["loaded"] = True
+        policy = dispatch_policy(cfg)
+        config_data["dispatch_gate"] = str(policy.get("effective") or "Blocked")
+    except Exception:
+        config_data["error"] = "configuration could not be loaded or is invalid"
+
+    try:
+        marker = dispatch_marker(root)
+    except Exception:
+        marker = "Unknown"
+    try:
+        report = live_preflight(root)
+        preflight_summary = {
+            "ready": bool(report.ready),
+            "blockers": len(report.blockers),
+            "warnings": len(report.warnings),
+        }
+    except Exception:
+        preflight_summary = {"ready": False, "blockers": 1, "warnings": 0}
+
+    audit = _read_audit_document(root)
+    last_action = audit.get("last_action") if audit else None
+    last_action_at = audit.get("last_action_at") if audit else None
+    updated_at = audit.get("updated_at") if audit else None
+    if not isinstance(last_action, str):
+        last_action = None
+    if not isinstance(last_action_at, str):
+        last_action_at = None
+    if not isinstance(updated_at, str):
+        updated_at = None
+
+    return {
+        "ok": exists,
+        "workspace": str(root),
+        "enabled": bool(
+            config_data["loaded"]
+            and config_data["dispatch_enabled"] is True
+            and config_data["dispatch_gate"] == "Enabled"
+        ),
+        "config": config_data,
+        "dispatch_enabled": config_data["dispatch_enabled"],
+        "cron_paused": config_data["cron_paused"],
+        "allow_active_testing_default": config_data["allow_active_testing_default"],
+        "dispatch_gate": config_data["dispatch_gate"],
+        "marker": marker,
+        "preflight": preflight_summary,
+        "preflight_ready": bool(preflight_summary["ready"]),
+        "preflight_blockers": int(preflight_summary["blockers"]),
+        "preflight_warnings": int(preflight_summary["warnings"]),
+        "audit": {
+            "path": str(_audit_path(root)),
+            "last_action": last_action,
+            "last_action_at": last_action_at,
+            "updated_at": updated_at,
+        },
+        "last_action": last_action,
+        "last_action_at": last_action_at,
+        "last_audit_action": last_action,
+        "last_audit_at": last_action_at,
+    }
+
+

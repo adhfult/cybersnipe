@@ -298,6 +298,8 @@ class NativeHarness(AgentHarness):
         "redacted_livestream": False,
         "operator_inbox_enabled": True,
         "typed_tools_enabled": True,
+        "history_enabled": True,
+        "notes_enabled": True,
     }
 
     @staticmethod
@@ -339,6 +341,21 @@ class NativeHarness(AgentHarness):
         if isinstance(meta_cfg, Mapping):
             cfg.update(meta_cfg)
         return cfg
+
+    def _effective_watchdog(self, workspace: Path) -> Watchdog:
+        if self._watchdog is not None:
+            return self._watchdog
+        section: Any = None
+        if (workspace / "config").is_dir():
+            try:
+                from bounty_hunter.core.settings import load_workspace_config
+
+                loaded = load_workspace_config(workspace, allow_example_fallback=False)
+                if isinstance(loaded.pipeline, Mapping):
+                    section = loaded.pipeline.get("watchdog")
+            except Exception:
+                section = None
+        return Watchdog.from_mapping(section if isinstance(section, Mapping) else None)
 
     @staticmethod
     def _skills_catalog(workspace: Path):
@@ -403,6 +420,7 @@ class NativeHarness(AgentHarness):
         autonomy_config: Optional[Mapping[str, Any]] = None,
         task_id: str = "",
         safe_tools: Any = None,
+        history_tools: Any = None,
     ) -> tuple[str, bool, Optional[int]]:
         """Execute a single tool inside sandbox/containment. Returns ``(output, has_progress, err_status)``."""
         args = dict(tc.arguments or {})
@@ -771,6 +789,24 @@ class NativeHarness(AgentHarness):
             if name in typed_names:
                 return await safe_tools.execute(name, args)
 
+        history_enabled = bool(acfg.get("history_enabled", True))
+        notes_enabled = bool(acfg.get("notes_enabled", True))
+        if history_tools is None and (history_enabled or notes_enabled):
+            try:
+                from bounty_hunter.autonomy.history_tools import (
+                    HISTORY_TOOL_DEFINITIONS,
+                    HistoryTools,
+                )
+
+                if name in {d.name for d in HISTORY_TOOL_DEFINITIONS}:
+                    history_tools = HistoryTools(ws, task_id, read_only=not notes_enabled)
+            except Exception:
+                history_tools = None
+        if history_tools is not None:
+            history_names = {getattr(d, "name", "") for d in history_tools.definitions()}
+            if name in history_names:
+                return await history_tools.execute(name, args)
+
         return f"error: unknown tool {name!r}", False, None
 
     async def execute(
@@ -801,7 +837,7 @@ class NativeHarness(AgentHarness):
         bridge = HarnessTelemetryBridge(
             task_id=req.task_id,
             branch_id=req.branch_id,
-            watchdog=self._watchdog or Watchdog(),
+            watchdog=self._effective_watchdog(autonomy_workspace),
             budget_scaler=self._budget_scaler or BudgetScaler(),
             on_event=on_event,
             clock=self._clock,
@@ -890,6 +926,7 @@ class NativeHarness(AgentHarness):
         tier_order = (BudgetTier.TIER_0, BudgetTier.TIER_1, BudgetTier.TIER_2, BudgetTier.TIER_3)
         tool_defs: tuple[ToolDef, ...] = tuple(NATIVE_TOOLS)
         safe_tools: Any = None
+        history_tools: Any = None
 
         sandbox = self._sandbox_factory(spec)
         try:
@@ -907,6 +944,20 @@ class NativeHarness(AgentHarness):
                 except Exception:
                     safe_tools = None
                     tool_defs = tuple(NATIVE_TOOLS)
+            if bool(autonomy_cfg.get("history_enabled", True)) or bool(
+                autonomy_cfg.get("notes_enabled", True)
+            ):
+                try:
+                    from bounty_hunter.autonomy.history_tools import HistoryTools
+
+                    history_tools = HistoryTools(
+                        autonomy_workspace,
+                        req.task_id,
+                        read_only=not bool(autonomy_cfg.get("notes_enabled", True)),
+                    )
+                    tool_defs = tool_defs + tuple(history_tools.definitions())
+                except Exception:
+                    history_tools = None
 
             while True:
                 if tier_order.index(bridge.budget.tier) > tier_order.index(highest_tier):
@@ -1076,6 +1127,7 @@ class NativeHarness(AgentHarness):
                         autonomy_config=autonomy_cfg,
                         task_id=req.task_id,
                         safe_tools=safe_tools,
+                        history_tools=history_tools,
                     )
                     if tier_order.index(bridge.budget.tier) > tier_order.index(highest_tier):
                         highest_tier = bridge.budget.tier
@@ -1114,25 +1166,43 @@ class NativeHarness(AgentHarness):
                     )
 
                 if not branch_killed:
+                    reasoning_text = completion.content if isinstance(completion.content, str) else ""
                     wd_turn = await bridge.observe_turn(
                         has_progress=turn_progress,
                         turn=total_turns,
+                        reasoning=reasoning_text or None,
                     )
                     if wd_turn.action == WatchdogAction.KILL_BRANCH:
                         branch_killed = True
                         kill_reason = wd_turn.reason
+                    elif wd_turn.action == WatchdogAction.WARN:
+                        messages.append(
+                            ChatMessage(
+                                role="user",
+                                content=f"[WATCHDOG WARNING: {wd_turn.reason}. Change approach!]",
+                            )
+                        )
 
                 if session_store is not None:
                     try:
                         from bounty_hunter.autonomy.context import (
                             checkpoint_from_messages,
-                            compact_messages,
+                            compact_to_windows,
                         )
 
                         max_ctx = int(autonomy_cfg.get("context_max_tokens", 48000) or 48000)
-                        compacted = compact_messages(messages, max_ctx, keep_last=6)
+                        compacted_msgs, compacted = compact_to_windows(
+                            autonomy_workspace,
+                            req.task_id,
+                            messages,
+                            max_ctx,
+                            keep_last=6,
+                            turn=total_turns,
+                            branch_id=current_branch.branch_id,
+                            case_id=req.case_id,
+                        )
                         if compacted.compacted:
-                            messages = list(compacted.messages)
+                            messages = list(compacted_msgs)
                         session_store.save_session(
                             req.task_id,
                             checkpoint_from_messages(

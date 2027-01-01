@@ -121,6 +121,39 @@ _ASSIGNMENT_RE = re.compile(
 
 _PROTECTED_MARKER_RE = re.compile(r"\ue000PH\d+\ue001")
 
+_MANGLE_SEP = r"[\s._-]*"
+
+
+def _leet_extra(char: str) -> str:
+    return {
+        "a": "4@",
+        "b": "8",
+        "e": "3",
+        "g": "69",
+        "i": "1!|",
+        "l": "1|",
+        "o": "0",
+        "s": "5$",
+        "t": "7+",
+        "z": "2",
+    }.get(char, "")
+
+
+def _mangle_pattern(word: str) -> Optional[str]:
+    """Case/leet/separator-tolerant pattern for an operator extra term."""
+    core = [c for c in word if not c.isspace() and c not in "._-"]
+    if len(core) < 2:
+        return None
+    parts: list[str] = []
+    for char in core:
+        lower = char.lower()
+        extra = _leet_extra(lower) if lower.isascii() else ""
+        if extra:
+            parts.append("[" + re.escape(lower) + extra + "]")
+        else:
+            parts.append(re.escape(lower))
+    return _MANGLE_SEP.join(parts)
+
 _URL_RE = re.compile(r"(?i)(?P<url>[a-z][a-z0-9+.-]{0,20}://[^\s<>\"'`]+)")
 
 _EMAIL_RE = re.compile(
@@ -300,6 +333,8 @@ class Redactor:
         host_template: str = _DEFAULT_HOST_TEMPLATE,
         token_template: str = _DEFAULT_TOKEN_TEMPLATE,
         case_sensitive_terms: bool = False,
+        managed_secrets: Iterable[str] | str = (),
+        mangle_extra_terms: bool = False,
     ) -> None:
         self.strict = bool(strict)
         self.redact_hosts = bool(redact_hosts)
@@ -328,6 +363,7 @@ class Redactor:
         self.host_template = str(host_template)
         self.token_template = str(token_template)
         self.case_sensitive_terms = bool(case_sensitive_terms)
+        self.mangle_extra_terms = bool(mangle_extra_terms)
         # Validate templates early without echoing any user input.
         try:
             self._host_placeholder_re = _template_to_regex(
@@ -340,36 +376,176 @@ class Redactor:
             raise ValueError("invalid redaction placeholder template") from exc
 
         self._terms: list[tuple[str, str]] = []
+        self._term_keys: set[str] = set()
+        self._terms_regex: Optional[re.Pattern[str]] = None
         if redact_extra_terms:
-            raw_terms = [extra_terms] if isinstance(extra_terms, (str, os.PathLike)) else extra_terms
-            ordered: list[tuple[str, str]] = []
-            seen: set[str] = set()
-            try:
-                iterator = list(raw_terms)
-            except TypeError:
-                raise TypeError("extra_terms must be a string or iterable of strings") from None
-            for raw in iterator:
-                if raw is None:
-                    continue
-                if not isinstance(raw, (str, os.PathLike)):
-                    raise TypeError("extra_terms must contain only strings")
-                term = os.fspath(raw) if isinstance(raw, os.PathLike) else raw
-                term = term.strip()
-                if not term:
-                    continue
-                key = term if self.case_sensitive_terms else term.casefold()
-                if key in seen:
-                    continue
-                seen.add(key)
-                ordered.append((term, key))
-            # Longest first avoids a short term masking a longer overlapping term.
-            ordered.sort(key=lambda item: len(item[0]), reverse=True)
-            self._terms = ordered
+            self._add_terms(extra_terms, source="extra_terms", ignore_blank=True)
+            self._compile_terms_regex()
+
+        self._managed_terms: list[str] = []
+        self._managed_keys: set[str] = set()
+        self._managed_regex: Optional[re.Pattern[str]] = None
+        if managed_secrets:
+            self._add_managed_secrets(managed_secrets, strict_validation=False)
+            self._compile_managed_regex()
 
         self._maps: dict[tuple[str, str], str] = {}
         self._counters: dict[str, int] = {}
         self._counts: dict[str, int] = {}
         self._issued_placeholders: set[str] = set()
+
+    # -- term/secret registration ------------------------------------------------
+
+    def _add_terms(
+        self,
+        extra_terms: Iterable[str] | str,
+        *,
+        source: str = "extra_terms",
+        ignore_blank: bool = True,
+    ) -> int:
+        raw_terms = (
+            [extra_terms]
+            if isinstance(extra_terms, (str, os.PathLike))
+            else extra_terms
+        )
+        try:
+            iterator = list(raw_terms)
+        except TypeError:
+            raise TypeError(f"{source} must be a string or iterable of strings") from None
+        added = 0
+        for raw in iterator:
+            if raw is None:
+                continue
+            if not isinstance(raw, (str, os.PathLike)):
+                raise TypeError(f"{source} must contain only strings")
+            term = os.fspath(raw) if isinstance(raw, os.PathLike) else raw
+            term = term.strip()
+            if not term:
+                continue
+            key = term if self.case_sensitive_terms else term.casefold()
+            if key in self._term_keys:
+                continue
+            self._term_keys.add(key)
+            self._terms.append((term, key))
+            added += 1
+        if added:
+            # Longest first avoids a short term masking a longer overlapping term.
+            self._terms.sort(key=lambda item: len(item[0]), reverse=True)
+            self._compile_terms_regex()
+        return added
+
+    def _compile_terms_regex(self) -> None:
+        if not self._terms:
+            self._terms_regex = None
+            return
+        parts = [re.escape(term) for term, _ in self._terms]
+        if self.mangle_extra_terms and not self.case_sensitive_terms:
+            mangled: list[str] = []
+            for term, _ in self._terms:
+                pattern = _mangle_pattern(term)
+                if pattern:
+                    mangled.append(pattern)
+            mangled.sort(key=len, reverse=True)
+            parts.extend(mangled)
+        flags = 0 if self.case_sensitive_terms else re.I
+        try:
+            self._terms_regex = re.compile("|".join(parts), flags)
+        except re.error:
+            # Fail closed to exact literal matching if an exotic term cannot compile.
+            self._terms_regex = re.compile(
+                "|".join(re.escape(term) for term, _ in self._terms), flags
+            )
+
+    def _add_managed_secrets(
+        self, secrets: Iterable[str] | str, *, strict_validation: bool
+    ) -> int:
+        raw_secrets = (
+            [secrets] if isinstance(secrets, (str, os.PathLike)) else secrets
+        )
+        try:
+            iterator = list(raw_secrets)
+        except TypeError:
+            raise TypeError(
+                "managed_secrets must be a string or iterable of strings"
+            ) from None
+        added = 0
+        for raw in iterator:
+            if raw is None:
+                continue
+            if not isinstance(raw, (str, os.PathLike)):
+                raise TypeError("managed secrets must contain only strings")
+            value = os.fspath(raw) if isinstance(raw, os.PathLike) else raw
+            if not value or not value.strip():
+                if strict_validation:
+                    raise ValueError("managed secret must be non-empty")
+                continue
+            key = value.casefold()
+            if key in self._managed_keys:
+                continue
+            self._managed_keys.add(key)
+            self._managed_terms.append(value)
+            added += 1
+        if added:
+            self._compile_managed_regex()
+        return added
+
+    def _compile_managed_regex(self) -> None:
+        if not self._managed_terms:
+            self._managed_regex = None
+            return
+        ordered = sorted(self._managed_terms, key=len, reverse=True)
+        self._managed_regex = re.compile(
+            "|".join(re.escape(item) for item in ordered), re.I
+        )
+
+    def add_extra_terms(self, terms: Iterable[str] | str) -> int:
+        """Register additional custom terms (case/leet/separator tolerant)."""
+        return self._add_terms(terms, source="extra_terms")
+
+    def add_extra_term(self, term: str | os.PathLike[str]) -> bool:
+        if not isinstance(term, (str, os.PathLike)):
+            raise TypeError("extra term must be a string")
+        value = os.fspath(term) if isinstance(term, os.PathLike) else term
+        if not value or not value.strip():
+            raise ValueError("extra term must be non-empty")
+        return self._add_terms([value]) > 0
+
+    def register_secret(self, value: str | os.PathLike[str]) -> bool:
+        """Register one managed secret; always masked, even when inactive."""
+        if not isinstance(value, (str, os.PathLike)):
+            raise TypeError("managed secret must be a string")
+        raw = os.fspath(value) if isinstance(value, os.PathLike) else value
+        if not raw or not raw.strip():
+            raise ValueError("managed secret must be non-empty")
+        return self._add_managed_secrets([raw], strict_validation=True) > 0
+
+    def register_secrets(
+        self, secrets: Iterable[str] | str
+    ) -> int:
+        """Register managed secrets (bulk); returns count of newly added values."""
+        return self._add_managed_secrets(secrets, strict_validation=True)
+
+    def mask_managed_secrets(self, text: str) -> str:
+        """Mask only registered managed secrets (independent of strict mode)."""
+        if not isinstance(text, str):
+            raise TypeError("redaction input must be a string")
+        if self._managed_regex is None:
+            return text
+        try:
+            token, restore = self._protect_placeholders(text)
+
+            def repl(match: re.Match[str]) -> str:
+                value = match.group(0)
+                if self._is_placeholder(value):
+                    return value
+                return self._token("SECRET", value)
+
+            return restore(self._managed_regex.sub(repl, token))
+        except Exception:
+            try:
+                return self._token("TEXT", text)
+            except Exception:
+                return "[REDACTED]"
 
     # -- placeholder bookkeeping -------------------------------------------------
 
@@ -440,6 +616,10 @@ class Redactor:
             return self._token("HOST", host.lower())
         return host
 
+    def _path_token(self, path: str) -> str:
+        token = self._token("PATH", path)
+        return ("/" + token) if path.startswith("/") else token
+
     def _count(self, kind: str) -> None:
         self._counts[kind] = self._counts.get(kind, 0) + 1
 
@@ -504,15 +684,18 @@ class Redactor:
         if not self._terms:
             return text
         token, restore = self._protect_placeholders(text)
-        flags = 0 if self.case_sensitive_terms else re.I
-        alternation = "|".join(re.escape(term) for term, _ in self._terms)
+        regex = self._terms_regex
+        if regex is None:
+            flags = 0 if self.case_sensitive_terms else re.I
+            alternation = "|".join(re.escape(term) for term, _ in self._terms)
+            regex = re.compile(alternation, flags)
 
         def replace_term(match: re.Match[str]) -> str:
             matched = match.group(0)
             key = matched if self.case_sensitive_terms else matched.casefold()
             return self._token("TERM", key)
 
-        token = re.compile(alternation, flags).sub(replace_term, token)
+        token = regex.sub(replace_term, token)
         return restore(token)
 
     def _sub_token(self, pattern: re.Pattern[str], kind: str, text: str) -> str:
@@ -609,8 +792,7 @@ class Redactor:
             if self._is_path_placeholder(path):
                 path_out = path
             elif (self.redact_url_paths or local_sensitive_path) and path not in ("/", ""):
-                token = self._token("PATH", path)
-                path_out = ("/" + token) if path.startswith("/") else token
+                path_out = self._path_token(path)
             else:
                 path_out = path
         else:
@@ -740,7 +922,12 @@ class Redactor:
     def _redact_text_inner(self, text: str) -> str:
         if not text:
             return ""
-        result = self._redact_terms(text) if self.redact_extra_terms else text
+        result = (
+            self.mask_managed_secrets(text)
+            if self._managed_regex is not None
+            else text
+        )
+        result = self._redact_terms(result) if self.redact_extra_terms else result
 
         def private_key_repl(match: re.Match[str]) -> str:
             value = match.group(0)

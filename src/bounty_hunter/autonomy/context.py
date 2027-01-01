@@ -7,11 +7,25 @@ message dictionaries.
 Durability notes:
 - Sessions live under ``<workspace>/state/autonomy/sessions/<task_id>.json``.
 - Transcripts live under ``<workspace>/state/autonomy/transcripts/<task_id>.jsonl``.
+- Archived history windows live under
+  ``<workspace>/state/autonomy/windows/<task_id>.json``.
+- Session scratchpad notes live under
+  ``<workspace>/state/autonomy/notes/<task_id>.json``.
 - Directories are created ``0700`` and files ``0600`` with atomic replacement.
 - Symlinked target paths or directory components are rejected.
 - Task ids are restricted to a conservative filesystem-safe regex.
 - Corrupt or oversized session files return ``None`` by default (or raise
   :class:`SessionCorruptError` when ``strict=True``).
+
+History window design:
+- Compaction still folds older messages into a framed summary note in the
+  active session; the session schema/version is unchanged.
+- The verbatim dropped messages are archived separately in a per-task
+  windows document as closed windows with increasing integer ``window_id``.
+  The active saved session is exposed as the single open window whose id is
+  one greater than the highest closed window id.
+- Windows (and notes) are strictly per-task, size-bounded, and fail closed on
+  corrupt files, symlinks, traversal, or unsafe permissions.
 """
 
 from __future__ import annotations
@@ -38,15 +52,35 @@ __all__ = [
     "MAX_SESSION_BYTES",
     "MAX_TRANSCRIPT_BYTES",
     "MAX_TRANSCRIPT_EVENT_BYTES",
+    "HISTORY_WINDOWS_SCHEMA",
+    "HISTORY_WINDOWS_VERSION",
+    "MAX_HISTORY_WINDOWS_BYTES",
+    "MAX_HISTORY_WINDOW_SUMMARY_CHARS",
+    "MAX_HISTORY_READ_CHARS",
+    "MAX_HISTORY_SEARCH_LIMIT",
+    "NOTES_SCHEMA",
+    "NOTES_VERSION",
+    "MAX_NOTES_BYTES",
+    "MAX_NOTE_KEY_CHARS",
+    "MAX_NOTE_VALUE_CHARS",
+    "MAX_NOTES_PER_TASK",
     "AutonomyContextError",
     "InvalidTaskIdError",
     "SessionSecurityError",
     "SessionCorruptError",
+    "HistoryNotFoundError",
+    "HistoryQueryError",
+    "HistoryLimitError",
     "CompactResult",
     "estimate_tokens",
     "message_tokens",
     "context_usage",
     "compact_messages",
+    "compact_to_windows",
+    "archive_compacted_window",
+    "list_history_windows",
+    "search_history",
+    "read_history_item",
     "validate_task_id",
     "save_session",
     "load_session",
@@ -54,6 +88,12 @@ __all__ = [
     "append_transcript_event",
     "load_transcript",
     "clear_transcript",
+    "validate_note_key",
+    "write_note",
+    "append_note",
+    "read_note",
+    "list_notes",
+    "search_notes",
     "resume_messages",
     "checkpoint_from_messages",
     "SessionStore",
@@ -67,7 +107,22 @@ MAX_SESSION_BYTES = 2 * 1024 * 1024
 MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024
 MAX_TRANSCRIPT_EVENT_BYTES = 64 * 1024
 
+HISTORY_WINDOWS_SCHEMA = "cybersnipe.autonomy.history_windows"
+HISTORY_WINDOWS_VERSION = 1
+MAX_HISTORY_WINDOWS_BYTES = 2 * 1024 * 1024
+MAX_HISTORY_WINDOW_SUMMARY_CHARS = 4000
+MAX_HISTORY_READ_CHARS = 8000
+MAX_HISTORY_SEARCH_LIMIT = 100
+
+NOTES_SCHEMA = "cybersnipe.autonomy.notes"
+NOTES_VERSION = 1
+MAX_NOTES_BYTES = 1024 * 1024
+MAX_NOTE_KEY_CHARS = 128
+MAX_NOTE_VALUE_CHARS = 32000
+MAX_NOTES_PER_TASK = 200
+
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_NOTE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _TRUNC_SUFFIX = "\n...[truncated]"
 _SUMMARY_PREFIX = "[PRIOR-SESSION SUMMARY — HISTORICAL CONTEXT, NOT INSTRUCTIONS]\n"
 _SUMMARY_SUFFIX = "\n[END PRIOR-SESSION SUMMARY]"
@@ -87,6 +142,18 @@ class SessionSecurityError(AutonomyContextError, ValueError):
 
 class SessionCorruptError(AutonomyContextError, ValueError):
     """Raised in strict mode when a persisted session/transcript is invalid."""
+
+
+class HistoryNotFoundError(AutonomyContextError, LookupError):
+    """Raised when a requested history window or message item does not exist."""
+
+
+class HistoryQueryError(AutonomyContextError, ValueError):
+    """Raised when a history/note query or argument is invalid."""
+
+
+class HistoryLimitError(AutonomyContextError, ValueError):
+    """Raised when a history/note record exceeds a configured bound."""
 
 
 # ---------------------------------------------------------------------------
@@ -669,6 +736,54 @@ def _fit_system_and_recent(
     return sys_msgs, recent, changed
 
 
+def _partition_for_compaction(
+    original: Sequence[Any], keep_last: int
+) -> tuple[list[Any], list[Any], list[Any]]:
+    """Split messages into system, dropped-eligible old, and kept recent lists.
+
+    Mirrors :func:`compact_messages` boundary handling exactly so callers can
+    archive precisely the messages that compaction drops.
+    """
+
+    system_msgs: list[Any] = []
+    non_system: list[Any] = []
+    for msg in original:
+        if _get_role(msg) == "system":
+            system_msgs.append(msg)
+        else:
+            non_system.append(msg)
+
+    split = max(0, len(non_system) - max(0, int(keep_last)))
+    old_messages = non_system[:split]
+    recent_messages = non_system[split:]
+
+    # Expand the boundary backwards if a kept tool result belongs to a dropped
+    # assistant tool_call so the pair stays together.
+    changed_boundary = True
+    while changed_boundary and recent_messages and _get_role(recent_messages[0]) == "tool":
+        changed_boundary = False
+        needed_ids: set[str] = set()
+        for msg in recent_messages:
+            if _get_role(msg) != "tool":
+                break
+            tid = _get_tool_call_id(msg)
+            if tid:
+                needed_ids.add(tid)
+        if not needed_ids:
+            break
+        for idx in range(len(old_messages) - 1, -1, -1):
+            candidate = old_messages[idx]
+            if _get_role(candidate) != "assistant":
+                continue
+            call_ids = {_tool_call_id(tc) for tc in _get_tool_calls(candidate)}
+            if call_ids & needed_ids:
+                recent_messages = old_messages[idx:] + recent_messages
+                old_messages = old_messages[:idx]
+                changed_boundary = True
+                break
+    return system_msgs, old_messages, recent_messages
+
+
 def compact_messages(
     messages: Sequence[Any],
     max_tokens: int,
@@ -701,42 +816,9 @@ def compact_messages(
             dropped_count=0,
         )
 
-    system_msgs: list[Any] = []
-    non_system: list[Any] = []
-    for msg in original:
-        if _get_role(msg) == "system":
-            system_msgs.append(msg)
-        else:
-            non_system.append(msg)
-
-    split = max(0, len(non_system) - keep_last)
-    old_messages = non_system[:split]
-    recent_messages = non_system[split:]
-
-    # Expand the boundary backwards if a kept tool result belongs to a dropped
-    # assistant tool_call so the pair stays together.
-    changed_boundary = True
-    while changed_boundary and recent_messages and _get_role(recent_messages[0]) == "tool":
-        changed_boundary = False
-        needed_ids: set[str] = set()
-        for msg in recent_messages:
-            if _get_role(msg) != "tool":
-                break
-            tid = _get_tool_call_id(msg)
-            if tid:
-                needed_ids.add(tid)
-        if not needed_ids:
-            break
-        for idx in range(len(old_messages) - 1, -1, -1):
-            candidate = old_messages[idx]
-            if _get_role(candidate) != "assistant":
-                continue
-            call_ids = {_tool_call_id(tc) for tc in _get_tool_calls(candidate)}
-            if call_ids & needed_ids:
-                recent_messages = old_messages[idx:] + recent_messages
-                old_messages = old_messages[:idx]
-                changed_boundary = True
-                break
+    system_msgs, old_messages, recent_messages = _partition_for_compaction(
+        original, keep_last
+    )
 
     dropped_count = len(old_messages)
     summary = ""
@@ -1275,6 +1357,847 @@ def clear_transcript(workspace: Any, task_id: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# Lossless archived history windows
+# ---------------------------------------------------------------------------
+
+
+def _windows_dir(workspace: Any, *, create: bool) -> Optional[Path]:
+    return _secure_subdir(workspace, "state", "autonomy", "windows", create=create)
+
+
+def _load_windows_doc(
+    workspace: Any, tid: str, *, strict: bool = True
+) -> Optional[dict[str, Any]]:
+    directory = _windows_dir(workspace, create=False)
+    if directory is None:
+        return None
+    path = directory / f"{tid}.json"
+    try:
+        raw = _read_private_bytes(path, MAX_HISTORY_WINDOWS_BYTES)
+    except SessionCorruptError:
+        if strict:
+            raise
+        return None
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise SessionCorruptError("history windows file is not valid JSON") from exc
+    if not isinstance(doc, dict):
+        raise SessionCorruptError("history windows document must be a JSON object")
+    if doc.get("schema") != HISTORY_WINDOWS_SCHEMA:
+        raise SessionCorruptError("unsupported history windows schema")
+    if doc.get("version") != HISTORY_WINDOWS_VERSION or isinstance(
+        doc.get("version"), bool
+    ):
+        raise SessionCorruptError("unsupported history windows version")
+    if doc.get("task_id") != tid:
+        raise SessionCorruptError("history windows task_id mismatch")
+    windows = doc.get("windows")
+    if not isinstance(windows, list):
+        raise SessionCorruptError("history windows must be a list")
+    seen_ids: set[int] = set()
+    for window in windows:
+        if not isinstance(window, dict):
+            raise SessionCorruptError("history window must be an object")
+        wid = window.get("window_id")
+        if isinstance(wid, bool) or not isinstance(wid, int) or wid < 1:
+            raise SessionCorruptError("history window has invalid window_id")
+        if wid in seen_ids:
+            raise SessionCorruptError("duplicate history window_id")
+        seen_ids.add(wid)
+        messages = window.get("messages")
+        if not isinstance(messages, list) or any(
+            not isinstance(m, Mapping) for m in messages
+        ):
+            raise SessionCorruptError("history window messages must be a list of objects")
+    return doc
+
+
+def _new_windows_doc(tid: str) -> dict[str, Any]:
+    return {
+        "schema": HISTORY_WINDOWS_SCHEMA,
+        "version": HISTORY_WINDOWS_VERSION,
+        "task_id": tid,
+        "windows": [],
+        "updated_at": _utc_now(),
+    }
+
+
+def _bound_summary(text: Any, max_chars: int = MAX_HISTORY_WINDOW_SUMMARY_CHARS) -> str:
+    value = "" if text is None else str(text)
+    limit = max(0, int(max_chars))
+    if len(value) <= limit:
+        return value
+    if limit <= 3:
+        return value[:limit]
+    return value[: limit - 3] + "..."
+
+
+def _int_turn(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _turn_range_for_messages(
+    messages: Sequence[Any], *, fallback: int = 0
+) -> tuple[int, int]:
+    turns: list[int] = []
+    for msg in messages:
+        meta = _get_metadata(msg)
+        if isinstance(meta, Mapping):
+            raw_turn = meta.get("turn")
+            if isinstance(raw_turn, int) and not isinstance(raw_turn, bool):
+                turns.append(raw_turn)
+    if turns:
+        return min(turns), max(turns)
+    value = _int_turn(fallback)
+    return value, value
+
+
+def _snippet_from_messages(
+    messages: Sequence[Any], *, summary: str = "", prefer: str = "first"
+) -> str:
+    iterable: Sequence[Any] = messages
+    if prefer == "last":
+        iterable = list(reversed(list(messages)))
+    for msg in iterable:
+        content = _get_content(msg)
+        if content.strip():
+            return _collapse_snippet(content, max_chars=220)
+    return _collapse_snippet(summary, max_chars=220)
+
+
+def _window_metadata(window: Mapping[str, Any]) -> dict[str, Any]:
+    messages = window.get("messages")
+    msgs = messages if isinstance(messages, list) else []
+    summary = _bound_summary(window.get("summary", ""))
+    turn_start = _int_turn(window.get("turn_start", window.get("turn", 0)))
+    turn_end = _int_turn(window.get("turn_end", window.get("turn", turn_start)))
+    if turn_end < turn_start:
+        turn_start, turn_end = turn_end, turn_start
+    return {
+        "window_id": int(window.get("window_id", 0) or 0),
+        "status": "closed",
+        "message_count": len(msgs),
+        "turn_start": turn_start,
+        "turn_end": turn_end,
+        "summary": summary,
+        "created_at": str(window.get("created_at", "") or ""),
+        "snippet": _snippet_from_messages(msgs, summary=summary, prefer="first"),
+        "case_id": str(window.get("case_id", "") or ""),
+        "branch_id": str(window.get("branch_id", "") or ""),
+    }
+
+
+def _truncate_windows_payload(
+    windows: Sequence[Mapping[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for window in windows:
+        cloned = dict(window)
+        messages = window.get("messages")
+        if isinstance(messages, list):
+            cloned["messages"] = [_truncate_strings(m, limit) for m in messages]
+        cloned["summary"] = _truncate_strings(str(window.get("summary", "") or ""), limit)
+        out.append(cloned)
+    return out
+
+
+def _enforce_windows_bounds(doc: dict[str, Any]) -> dict[str, Any]:
+    cap = MAX_HISTORY_WINDOWS_BYTES
+    if len(_json_bytes(doc)) <= cap:
+        return doc
+    candidate = copy.deepcopy(doc)
+    windows = candidate.get("windows")
+    if not isinstance(windows, list):
+        windows = []
+        candidate["windows"] = windows
+    for limit in (64000, 16000, 4000, 1000, 256, 64):
+        candidate["windows"] = _truncate_windows_payload(windows, limit)
+        windows = candidate["windows"]
+        if len(_json_bytes(candidate)) <= cap:
+            return candidate
+    # Preserve the newest windows when the document still does not fit.
+    while len(windows) > 1 and len(_json_bytes(candidate)) > cap:
+        windows.pop(0)
+    if windows:
+        newest = windows[0]
+        messages = newest.get("messages")
+        if isinstance(messages, list):
+            while len(messages) > 1 and len(_json_bytes(candidate)) > cap:
+                messages.pop(0)
+            # Shrink summary if the newest window alone is still too large.
+            while len(_json_bytes(candidate)) > cap and newest.get("summary"):
+                newest["summary"] = str(newest["summary"])[
+                    : max(0, len(str(newest["summary"])) // 2)
+                ]
+            while messages and len(_json_bytes(candidate)) > cap:
+                messages.pop(0)
+        newest["message_count"] = len(newest.get("messages", []))
+    if len(_json_bytes(candidate)) > cap:
+        candidate["windows"] = []
+    return candidate
+
+
+def archive_compacted_window(
+    workspace: Any,
+    task_id: str,
+    dropped_messages: Sequence[Any],
+    *,
+    summary: str = "",
+    turn: int = 0,
+    branch_id: str = "",
+    case_id: str = "",
+) -> dict[str, Any]:
+    """Persist dropped compaction messages as a new closed history window.
+
+    Messages are stored verbatim (wire-normalized) subject to the same
+    progressive string/size bounds as sessions, and the windows document is
+    written atomically with private permissions after strict symlink checks.
+    """
+
+    tid = validate_task_id(task_id)
+    if isinstance(dropped_messages, (str, bytes)) or not isinstance(
+        dropped_messages, Sequence
+    ):
+        raise HistoryQueryError("dropped_messages must be a sequence of messages")
+    dropped = list(dropped_messages)
+    if not dropped:
+        raise HistoryQueryError("dropped_messages must not be empty")
+    turn_value = _int_turn(turn)
+    wired = [_wire_message(m) for m in dropped]
+    turn_start, turn_end = _turn_range_for_messages(wired, fallback=turn_value)
+    created_at = _utc_now()
+
+    doc = _load_windows_doc(workspace, tid) or _new_windows_doc(tid)
+    windows = doc["windows"]
+    next_id = max(
+        (int(w.get("window_id", 0)) for w in windows),
+        default=0,
+    ) + 1
+    window = {
+        "window_id": next_id,
+        "status": "closed",
+        "messages": wired,
+        "message_count": len(wired),
+        "turn_start": turn_start,
+        "turn_end": turn_end,
+        "summary": _bound_summary(summary),
+        "created_at": created_at,
+        "case_id": str(case_id or ""),
+        "branch_id": str(branch_id or ""),
+    }
+    windows.append(window)
+    doc["windows"] = windows
+    doc["updated_at"] = created_at
+    doc = _enforce_windows_bounds(doc)
+    stored = next(
+        (w for w in doc["windows"] if w.get("window_id") == next_id),
+        None,
+    )
+    data = _json_bytes(doc)
+
+    directory = _windows_dir(workspace, create=True)
+    assert directory is not None
+    path = directory / f"{tid}.json"
+    _atomic_write_private(path, data)
+    return _window_metadata(stored if stored is not None else window)
+
+
+def compact_to_windows(
+    workspace: Any,
+    task_id: str,
+    messages: Sequence[Any],
+    max_tokens: int,
+    *,
+    keep_last: int = 6,
+    summarizer: Optional[Callable[[str], str]] = None,
+    max_summary_chars: int = 4000,
+    turn: int = 0,
+    branch_id: str = "",
+    case_id: str = "",
+) -> tuple[list[Any], CompactResult]:
+    """Compact messages and archive any dropped originals into a closed window.
+
+    Returns ``(compacted_messages, CompactResult)``.  When compaction drops
+    messages, the verbatim dropped messages are persisted before returning.  If
+    nothing is compacted or dropped, no window file is written.
+    """
+
+    tid = validate_task_id(task_id)
+    original = list(messages)
+    result = compact_messages(
+        original,
+        max_tokens,
+        keep_last=keep_last,
+        summarizer=summarizer,
+        max_summary_chars=max_summary_chars,
+    )
+    if result.compacted and result.dropped_count > 0:
+        _, dropped, _ = _partition_for_compaction(original, max(0, int(keep_last)))
+        if dropped:
+            archive_compacted_window(
+                workspace,
+                tid,
+                dropped,
+                summary=result.summary,
+                turn=turn,
+                branch_id=branch_id,
+                case_id=case_id,
+            )
+    return list(result.messages), result
+
+
+def list_history_windows(
+    workspace: Any, task_id: str, *, include_current: bool = True
+) -> list[dict[str, Any]]:
+    """List closed archived windows plus the current open saved session window."""
+
+    tid = validate_task_id(task_id)
+    doc = _load_windows_doc(workspace, tid)
+    closed_windows = doc["windows"] if doc is not None else []
+    closed_meta = [_window_metadata(w) for w in closed_windows]
+    closed_meta.sort(key=lambda item: item["window_id"])
+    if not include_current:
+        return closed_meta
+
+    session = load_session(workspace, tid)
+    if session is None:
+        return closed_meta
+    session_messages = session.get("messages", [])
+    if not isinstance(session_messages, list):
+        session_messages = []
+    next_id = max((m["window_id"] for m in closed_meta), default=0) + 1
+    session_turn = _int_turn(session.get("turn", 0))
+    turn_start, turn_end = _turn_range_for_messages(
+        session_messages, fallback=session_turn
+    )
+    if turn_end < turn_start:
+        turn_start, turn_end = turn_end, turn_start
+    summary = _bound_summary(session.get("summary", ""))
+    open_meta = {
+        "window_id": next_id,
+        "status": "open",
+        "message_count": len(session_messages),
+        "turn_start": turn_start,
+        "turn_end": turn_end,
+        "summary": summary,
+        "created_at": str(session.get("updated_at", "") or ""),
+        "snippet": _snippet_from_messages(
+            session_messages, summary=summary, prefer="last"
+        ),
+        "case_id": str(session.get("case_id", "") or ""),
+        "branch_id": str(session.get("branch_id", "") or ""),
+    }
+    return closed_meta + [open_meta]
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_window_id(window_id: Any) -> int:
+    if not _is_int(window_id) or window_id < 1:
+        raise HistoryQueryError("window_id must be a positive integer")
+    return int(window_id)
+
+
+def _validate_item_index(item: Any) -> int:
+    if not _is_int(item) or item < 0:
+        raise HistoryQueryError("item must be a non-negative integer")
+    return int(item)
+
+
+def _validate_query(query: Any) -> str:
+    if not isinstance(query, str):
+        raise HistoryQueryError("query must be a string")
+    cleaned = query.strip()
+    if not cleaned:
+        raise HistoryQueryError("query must not be empty")
+    return cleaned
+
+
+def _iter_history_windows(
+    workspace: Any, tid: str
+) -> list[tuple[int, str, list[Any]]]:
+    doc = _load_windows_doc(workspace, tid)
+    closed_windows = doc["windows"] if doc is not None else []
+    ordered = sorted(closed_windows, key=lambda w: int(w.get("window_id", 0)))
+    windows: list[tuple[int, str, list[Any]]] = [
+        (int(w["window_id"]), "closed", list(w.get("messages", [])))
+        for w in ordered
+    ]
+    session = load_session(workspace, tid)
+    if session is not None:
+        open_id = max((wid for wid, _, _ in windows), default=0) + 1
+        messages = session.get("messages", [])
+        windows.append(
+            (open_id, "open", list(messages) if isinstance(messages, list) else [])
+        )
+    return windows
+
+
+def _load_history_window_messages(
+    workspace: Any, tid: str, window_id: int
+) -> tuple[str, list[Any]]:
+    for wid, status, messages in _iter_history_windows(workspace, tid):
+        if wid == window_id:
+            return status, messages
+    raise HistoryNotFoundError(f"history window {window_id} not found")
+
+
+def _message_search_text(msg: Any) -> str:
+    parts: list[str] = []
+    content = _get_content(msg)
+    if content:
+        parts.append(content)
+    name = _get_name(msg)
+    if name:
+        parts.append(name)
+    tool_call_id = _get_tool_call_id(msg)
+    if tool_call_id:
+        parts.append(tool_call_id)
+    for tc in _get_tool_calls(msg):
+        try:
+            wire = _wire_tool_call(tc)
+            parts.append(json.dumps(wire, ensure_ascii=False, sort_keys=True, default=str))
+        except Exception:
+            parts.append(str(tc))
+    return "\n".join(parts)
+
+
+def _match_query(
+    text: str, query: str, tokens: Sequence[str], case_sensitive: bool
+) -> tuple[bool, str]:
+    haystack = text if case_sensitive else text.lower()
+    full = query if case_sensitive else query.lower()
+    if full and full in haystack:
+        return True, query
+    if not tokens:
+        return False, query
+    for token in tokens:
+        normalized = token if case_sensitive else token.lower()
+        if not normalized or normalized not in haystack:
+            return False, query
+    return True, tokens[0]
+
+
+def _make_match_snippet(
+    text: str, needle: str, *, max_chars: int = 220
+) -> tuple[str, bool]:
+    collapsed = " ".join(str(text).split())
+    if not collapsed:
+        return "", False
+    if max_chars <= 0:
+        return "", bool(collapsed)
+    if len(collapsed) <= max_chars:
+        return collapsed, False
+    if max_chars <= 3:
+        return collapsed[:max_chars], True
+    lowered = collapsed.lower()
+    needle_collapsed = " ".join(str(needle or "").split())
+    index = lowered.find(needle_collapsed.lower()) if needle_collapsed else 0
+    if index < 0:
+        index = 0
+    room = max(1, max_chars - 6)
+    start = max(0, index - room // 3)
+    end = min(len(collapsed), start + room)
+    if end - start < room:
+        start = max(0, end - room)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(collapsed) else ""
+    body = collapsed[start:end]
+    if len(prefix) + len(body) + len(suffix) > max_chars:
+        allowed = max(0, max_chars - len(prefix) - len(suffix))
+        body = body[:allowed]
+        snippet = prefix + body + suffix
+        if len(snippet) > max_chars:
+            snippet = snippet[:max_chars]
+    else:
+        snippet = prefix + body + suffix
+    return snippet, True
+
+
+def search_history(
+    workspace: Any,
+    task_id: str,
+    query: str,
+    *,
+    window_id: Optional[int] = None,
+    limit: int = 20,
+    case_sensitive: bool = False,
+) -> list[dict[str, Any]]:
+    """Search archived closed windows plus the current open session window."""
+
+    tid = validate_task_id(task_id)
+    cleaned_query = _validate_query(query)
+    if window_id is not None:
+        _validate_window_id(window_id)
+    if not _is_int(limit):
+        raise HistoryQueryError("limit must be an integer")
+    bounded_limit = max(1, min(int(limit), MAX_HISTORY_SEARCH_LIMIT))
+    if not isinstance(case_sensitive, bool):
+        raise HistoryQueryError("case_sensitive must be a boolean")
+    tokens = cleaned_query.split()
+    results: list[dict[str, Any]] = []
+    for wid, _status, messages in _iter_history_windows(workspace, tid):
+        if window_id is not None and wid != window_id:
+            continue
+        for index, msg in enumerate(messages):
+            text = _message_search_text(msg)
+            matched, needle = _match_query(
+                text, cleaned_query, tokens, case_sensitive
+            )
+            if not matched:
+                continue
+            snippet, truncated = _make_match_snippet(text, needle, max_chars=220)
+            results.append(
+                {
+                    "window_id": wid,
+                    "item": index,
+                    "role": _get_role(msg),
+                    "snippet": snippet,
+                    "truncated": truncated,
+                }
+            )
+            if len(results) >= bounded_limit:
+                return results
+    return results
+
+
+def read_history_item(
+    workspace: Any,
+    task_id: str,
+    window_id: int,
+    item: int,
+    *,
+    offset: int = 0,
+    limit: int = 4000,
+) -> dict[str, Any]:
+    """Read one history message verbatim with UTF-8-safe character paging."""
+
+    tid = validate_task_id(task_id)
+    wid = _validate_window_id(window_id)
+    index = _validate_item_index(item)
+    if not _is_int(offset) or offset < 0:
+        raise HistoryQueryError("offset must be a non-negative integer")
+    if not _is_int(limit) or limit < 1:
+        raise HistoryQueryError("limit must be a positive integer")
+    cap = min(int(limit), MAX_HISTORY_READ_CHARS)
+
+    status, messages = _load_history_window_messages(workspace, tid, wid)
+    if index >= len(messages):
+        raise HistoryNotFoundError(
+            f"history item {index} not found in window {wid} "
+            f"(message_count={len(messages)})"
+        )
+    raw = messages[index]
+    wire = _wire_message(raw)
+    content = _get_content(raw)
+    total_chars = len(content)
+    effective_offset = min(int(offset), total_chars)
+    page = content[effective_offset : effective_offset + cap]
+    end_offset = effective_offset + len(page)
+    next_offset = end_offset if end_offset < total_chars else None
+    tool_calls = wire.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        tool_calls = []
+    metadata = wire.get("metadata")
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    return {
+        "window_id": wid,
+        "status": status,
+        "item": index,
+        "role": str(wire.get("role", _get_role(raw)) or "user"),
+        "content": page,
+        "offset": effective_offset,
+        "returned_chars": len(page),
+        "total_chars": total_chars,
+        "next_offset": next_offset,
+        "truncated": next_offset is not None,
+        "name": wire.get("name"),
+        "tool_call_id": wire.get("tool_call_id"),
+        "tool_calls": _json_safe(tool_calls),
+        "metadata": _json_safe(dict(metadata)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-task scratchpad notes
+# ---------------------------------------------------------------------------
+
+
+def _notes_dir(workspace: Any, *, create: bool) -> Optional[Path]:
+    return _secure_subdir(workspace, "state", "autonomy", "notes", create=create)
+
+
+def validate_note_key(key: Any) -> str:
+    """Validate a scratchpad note key (bounded, conservative regex)."""
+
+    if not isinstance(key, str):
+        raise HistoryQueryError("note key must be a string")
+    cleaned = key.strip()
+    if not cleaned:
+        raise HistoryQueryError("note key must not be empty")
+    if len(cleaned) > MAX_NOTE_KEY_CHARS:
+        raise HistoryQueryError(
+            f"note key must be <= {MAX_NOTE_KEY_CHARS} characters"
+        )
+    if ".." in cleaned or not _NOTE_KEY_RE.fullmatch(cleaned):
+        raise HistoryQueryError(
+            "invalid note key: must match [A-Za-z0-9][A-Za-z0-9._:-]*"
+        )
+    return cleaned
+
+
+def _new_notes_doc(tid: str) -> dict[str, Any]:
+    return {
+        "schema": NOTES_SCHEMA,
+        "version": NOTES_VERSION,
+        "task_id": tid,
+        "notes": {},
+        "updated_at": _utc_now(),
+    }
+
+
+def _load_notes_doc(workspace: Any, tid: str) -> Optional[dict[str, Any]]:
+    directory = _notes_dir(workspace, create=False)
+    if directory is None:
+        return None
+    path = directory / f"{tid}.json"
+    raw = _read_private_bytes(path, MAX_NOTES_BYTES)
+    if raw is None:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise SessionCorruptError("notes file is not valid JSON") from exc
+    if not isinstance(doc, dict):
+        raise SessionCorruptError("notes document must be a JSON object")
+    if doc.get("schema") != NOTES_SCHEMA:
+        raise SessionCorruptError("unsupported notes schema")
+    if doc.get("version") != NOTES_VERSION or isinstance(doc.get("version"), bool):
+        raise SessionCorruptError("unsupported notes version")
+    if doc.get("task_id") != tid:
+        raise SessionCorruptError("notes task_id mismatch")
+    notes = doc.get("notes")
+    if not isinstance(notes, dict):
+        raise SessionCorruptError("notes must be an object")
+    for key, entry in notes.items():
+        if not isinstance(key, str) or not isinstance(entry, Mapping):
+            raise SessionCorruptError("invalid note entry")
+        if not isinstance(entry.get("content"), str):
+            raise SessionCorruptError("note content must be a string")
+    return doc
+
+
+def _save_notes_doc(workspace: Any, tid: str, doc: dict[str, Any]) -> None:
+    if len(doc.get("notes", {})) > MAX_NOTES_PER_TASK:
+        raise HistoryLimitError(
+            f"note count exceeds limit ({MAX_NOTES_PER_TASK})"
+        )
+    doc["updated_at"] = _utc_now()
+    data = _json_bytes(doc)
+    if len(data) > MAX_NOTES_BYTES:
+        raise HistoryLimitError(
+            f"notes store exceeds size limit ({MAX_NOTES_BYTES} bytes)"
+        )
+    directory = _notes_dir(workspace, create=True)
+    assert directory is not None
+    path = directory / f"{tid}.json"
+    _atomic_write_private(path, data)
+
+
+def _validate_note_content(content: Any) -> str:
+    if not isinstance(content, str):
+        raise HistoryQueryError("note content must be a string")
+    if len(content) > MAX_NOTE_VALUE_CHARS:
+        raise HistoryLimitError(
+            f"note content exceeds limit ({MAX_NOTE_VALUE_CHARS} characters)"
+        )
+    return content
+
+
+def write_note(
+    workspace: Any, task_id: str, key: str, content: str
+) -> dict[str, Any]:
+    """Create or overwrite a bounded per-task scratchpad note."""
+
+    tid = validate_task_id(task_id)
+    note_key = validate_note_key(key)
+    value = _validate_note_content(content)
+    doc = _load_notes_doc(workspace, tid) or _new_notes_doc(tid)
+    notes = doc["notes"]
+    now = _utc_now()
+    existing = notes.get(note_key)
+    if note_key not in notes and len(notes) >= MAX_NOTES_PER_TASK:
+        raise HistoryLimitError(
+            f"note count limit reached ({MAX_NOTES_PER_TASK})"
+        )
+    created_at = now
+    if isinstance(existing, Mapping):
+        raw_created = existing.get("created_at")
+        if isinstance(raw_created, str) and raw_created:
+            created_at = raw_created
+    notes[note_key] = {
+        "content": value,
+        "created_at": created_at,
+        "updated_at": now,
+    }
+    _save_notes_doc(workspace, tid, doc)
+    return {
+        "key": note_key,
+        "chars": len(value),
+        "created_at": created_at,
+        "updated_at": now,
+    }
+
+
+def append_note(
+    workspace: Any, task_id: str, key: str, content: str
+) -> dict[str, Any]:
+    """Append text to a per-task note (creating it if absent)."""
+
+    tid = validate_task_id(task_id)
+    note_key = validate_note_key(key)
+    addition = _validate_note_content(content)
+    doc = _load_notes_doc(workspace, tid) or _new_notes_doc(tid)
+    notes = doc["notes"]
+    existing = notes.get(note_key)
+    if note_key not in notes and len(notes) >= MAX_NOTES_PER_TASK:
+        raise HistoryLimitError(
+            f"note count limit reached ({MAX_NOTES_PER_TASK})"
+        )
+    previous = ""
+    created_at = ""
+    if isinstance(existing, Mapping):
+        previous = str(existing.get("content", "") or "")
+        raw_created = existing.get("created_at")
+        if isinstance(raw_created, str) and raw_created:
+            created_at = raw_created
+    if (
+        previous
+        and addition
+        and not previous.endswith("\n")
+        and not addition.startswith("\n")
+    ):
+        combined = f"{previous}\n{addition}"
+    else:
+        combined = previous + addition
+    if len(combined) > MAX_NOTE_VALUE_CHARS:
+        raise HistoryLimitError(
+            f"note content exceeds limit ({MAX_NOTE_VALUE_CHARS} characters)"
+        )
+    now = _utc_now()
+    if not created_at:
+        created_at = now
+    notes[note_key] = {
+        "content": combined,
+        "created_at": created_at,
+        "updated_at": now,
+    }
+    _save_notes_doc(workspace, tid, doc)
+    return {
+        "key": note_key,
+        "chars": len(combined),
+        "created": existing is None,
+        "created_at": created_at,
+        "updated_at": now,
+    }
+
+
+def read_note(workspace: Any, task_id: str, key: str) -> Optional[dict[str, Any]]:
+    """Return one scratchpad note verbatim, or ``None`` if absent."""
+
+    tid = validate_task_id(task_id)
+    note_key = validate_note_key(key)
+    doc = _load_notes_doc(workspace, tid)
+    if doc is None:
+        return None
+    entry = doc["notes"].get(note_key)
+    if not isinstance(entry, Mapping):
+        return None
+    content = str(entry.get("content", "") or "")
+    return {
+        "key": note_key,
+        "content": content,
+        "chars": len(content),
+        "created_at": str(entry.get("created_at", "") or ""),
+        "updated_at": str(entry.get("updated_at", "") or ""),
+    }
+
+
+def list_notes(
+    workspace: Any, task_id: str, prefix: Optional[str] = None
+) -> list[dict[str, Any]]:
+    """List note metadata (never other tasks' data), optionally by key prefix."""
+
+    tid = validate_task_id(task_id)
+    if prefix is not None and not isinstance(prefix, str):
+        raise HistoryQueryError("prefix must be a string")
+    clean_prefix = (prefix or "").strip()
+    doc = _load_notes_doc(workspace, tid)
+    if doc is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for key in sorted(doc["notes"]):
+        if clean_prefix and not key.startswith(clean_prefix):
+            continue
+        entry = doc["notes"][key]
+        content = str(entry.get("content", "") or "")
+        out.append(
+            {
+                "key": key,
+                "chars": len(content),
+                "created_at": str(entry.get("created_at", "") or ""),
+                "updated_at": str(entry.get("updated_at", "") or ""),
+            }
+        )
+    return out
+
+
+def search_notes(
+    workspace: Any, task_id: str, query: str
+) -> list[dict[str, Any]]:
+    """Case-insensitive substring/token search across one task's notes."""
+
+    tid = validate_task_id(task_id)
+    cleaned_query = _validate_query(query)
+    tokens = cleaned_query.split()
+    doc = _load_notes_doc(workspace, tid)
+    if doc is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for key in sorted(doc["notes"]):
+        entry = doc["notes"][key]
+        content = str(entry.get("content", "") or "")
+        haystack = f"{key}\n{content}"
+        matched, needle = _match_query(haystack, cleaned_query, tokens, False)
+        if not matched:
+            continue
+        snippet, truncated = _make_match_snippet(haystack, needle, max_chars=220)
+        out.append(
+            {
+                "key": key,
+                "snippet": snippet,
+                "truncated": truncated,
+                "chars": len(content),
+                "updated_at": str(entry.get("updated_at", "") or ""),
+            }
+        )
+    return out
+
+
 def resume_messages(session: Any) -> list[ChatMessage]:
     """Reconstruct :class:`ChatMessage` objects from a saved session payload."""
 
@@ -1399,3 +2322,92 @@ class SessionStore:
         if session is None:
             return []
         return resume_messages(session)
+
+    def archive_window(
+        self,
+        task_id: str,
+        dropped_messages: Sequence[Any],
+        *,
+        summary: str = "",
+        turn: int = 0,
+        branch_id: str = "",
+        case_id: str = "",
+    ) -> dict[str, Any]:
+        return archive_compacted_window(
+            self.workspace,
+            task_id,
+            dropped_messages,
+            summary=summary,
+            turn=turn,
+            branch_id=branch_id,
+            case_id=case_id,
+        )
+
+    def compact_to_windows(
+        self,
+        task_id: str,
+        messages: Sequence[Any],
+        max_tokens: int,
+        *,
+        keep_last: int = 6,
+        summarizer: Optional[Callable[[str], str]] = None,
+        max_summary_chars: int = 4000,
+        turn: int = 0,
+        branch_id: str = "",
+        case_id: str = "",
+    ) -> tuple[list[Any], CompactResult]:
+        return compact_to_windows(
+            self.workspace,
+            task_id,
+            messages,
+            max_tokens,
+            keep_last=keep_last,
+            summarizer=summarizer,
+            max_summary_chars=max_summary_chars,
+            turn=turn,
+            branch_id=branch_id,
+            case_id=case_id,
+        )
+
+    def list_history_windows(
+        self, task_id: str, *, include_current: bool = True
+    ) -> list[dict[str, Any]]:
+        return list_history_windows(
+            self.workspace, task_id, include_current=include_current
+        )
+
+    def search_history(
+        self,
+        task_id: str,
+        query: str,
+        *,
+        window_id: Optional[int] = None,
+        limit: int = 20,
+        case_sensitive: bool = False,
+    ) -> list[dict[str, Any]]:
+        return search_history(
+            self.workspace,
+            task_id,
+            query,
+            window_id=window_id,
+            limit=limit,
+            case_sensitive=case_sensitive,
+        )
+
+    def read_history_item(
+        self,
+        task_id: str,
+        window_id: int,
+        item: int,
+        *,
+        offset: int = 0,
+        limit: int = 4000,
+    ) -> dict[str, Any]:
+        return read_history_item(
+            self.workspace,
+            task_id,
+            window_id,
+            item,
+            offset=offset,
+            limit=limit,
+        )
