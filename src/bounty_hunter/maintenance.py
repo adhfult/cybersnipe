@@ -35,6 +35,7 @@ def _parser(*, status_only=False):
     health.add_argument("--record", action="store_true", help="save aggregate measurements locally")
     if status_only:
         return parser
+    command("browse", "explore health and recent samples in a read-only terminal", output=False)
     prune = command("prune", "preview removal of diagnostic samples only")
     prune.add_argument("--days", type=int, default=30)
     prune.add_argument("--apply", action="store_true")
@@ -190,6 +191,62 @@ def _schedule(args):
     return int(failed)
 
 
+def _recent_samples(workspace):
+    from .core import history
+
+    try:
+        samples = history.recent(resolve_workspace(workspace) / "state/diagnostics.sqlite3", 10)["samples"]
+    except INPUT_ERRORS:
+        print("History unavailable. Saved samples require a private POSIX history file.")
+        return
+    if not samples:
+        print("No recorded samples. Browsing never records checks.")
+        return
+    print("Recent checks (UTC, newest first)")
+    for sample in samples:
+        stamp = datetime.fromtimestamp(sample["recorded"], timezone.utc)
+        health = "Healthy" if sample["healthy"] else "Needs attention"
+        print(f"{stamp:%Y-%m-%d %H:%M}  {sample['job']}  {health}  "
+              f"{sample['outcome']}  {sample['duration_ms']:.1f} ms")
+
+
+def _health_view(root):
+    report = status(root)
+    config, database = report["configuration"], report["database"]
+    health = "Healthy" if report["healthy"] else "Needs attention"
+    print(f"{health}  /  {report['elapsed_ms']:.1f} ms")
+    print(f"Configuration  {config['failures']} failures, {config['warnings']} warnings")
+    print("Database  " + database["state"].replace("_", " "))
+    if "bytes" in database:
+        print(f"Size  {database['bytes']:,} bytes   Schema  {database['version']}")
+    return report["healthy"]
+
+
+def _browse(workspace):
+    if not all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout)):
+        print("Browse needs an interactive terminal. Use status --json for redirected output.", file=sys.stderr)
+        return 1
+    root = resolve_workspace(workspace)
+    print("Workspace health (read-only). Press Enter after each command.")
+    healthy = _health_view(root)
+    while True:
+        try:
+            command = input("r refresh, h history, d runtime, q quit > ").strip().casefold()
+        except EOFError:
+            break
+        if command == "r":
+            healthy = _health_view(root)
+        elif command == "h":
+            _recent_samples(root)
+        elif command == "d":
+            _print(_doctor(), False)
+        elif command == "q":
+            break
+        elif command != "?":
+            print("Unknown command. Choose one of the following keys.")
+    return int(not healthy)
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     # Frequent status checks only need the status subparser. Keep one flag definition.
@@ -197,6 +254,8 @@ def main(argv=None) -> int:
     now = datetime.now(timezone.utc)
     result = {"schema_version": 1, "operation": args.command, "at": now.isoformat()}
     try:
+        if args.command == "browse":
+            return _browse(args.workspace)
         if args.command == "dashboard":
             from .dashboard import serve
             serve(resolve_workspace(args.workspace), args.port, args.available_version,

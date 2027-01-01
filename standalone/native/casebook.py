@@ -127,14 +127,18 @@ class Casebook:
         case = self.db.get_case(case_id)
         if case.status == "Ready":
             return []
-        _, rows = assess(case.metadata["fields"])
+        return [line for _, line in self.describe(case.metadata["fields"])]
+
+    @staticmethod
+    def describe(fields):
+        _, rows = assess(fields)
         descriptions = {
             "Matched": "Both values for “{name}” are “{expected}”.",
             "Different": "You expected “{expected}” for “{name}” and recorded “{observed}”.",
             "Missing": "You expected “{expected}” for “{name}”. No value was recorded.",
             "Extra": "You recorded “{observed}” for “{name}” without an expected value.",
         }
-        return [descriptions[row["status"]].format(**row) for row in rows]
+        return [(row["status"], descriptions[row["status"]].format(**row)) for row in rows]
 
     def report(self, case_id):
         case = self.db.get_case(case_id)

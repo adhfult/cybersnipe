@@ -95,6 +95,40 @@ def test_palette_keyboard_filtering_focus_and_text_integrity(window):
     assert root.grab_current() is None and window._drawn_page == "health"
 
 
+def test_case_commands_follow_the_visible_selection(window):
+    import tkinter as tk
+    import desktop_controls as controls
+
+    def choose(query):
+        window.commands()
+        window.root.update()
+        search = next(descendants(window.root.grab_current(), tk.Entry))
+        search.insert(0, query)
+        search.focus_force()
+        window.root.update()
+        search.event_generate("<Return>")
+        window.root.update()
+        assert window.root.grab_current() is None
+
+    try:
+        choose("try examples")
+        search = next(descendants(window.panel, tk.Entry))
+        search.insert(0, "no such case")
+        window.root.update()
+        names = [name for name, *_ in controls._actions(window)]
+        assert "Compare pending" not in names and "Show case history" not in names
+        search.delete(0, "end")
+        search.insert(0, "Retention")
+        window.root.update()
+        choose("compare pending")
+        assert [len(window.cases.book.entry(key)["history"]) for key in window.cases.book.ids] == [1, 0, 0]
+        choose("case history")
+        history = next(descendants(window.root, tk.Toplevel))
+        assert "First recorded comparison" in next(descendants(history, tk.Text)).get("1.0", "end")
+    finally:
+        window.cases.close()
+
+
 def test_privacy_covers_existing_contents_and_requires_confirmation(window, monkeypatch):
     import tkinter as tk
     from tkinter import messagebox

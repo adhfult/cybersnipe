@@ -1,0 +1,30 @@
+name: Offline desktop measurements
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    name: Desktop on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Measure navigation and check the first session with fictional data
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=(python)
+          if [[ "$RUNNER_OS" == Linux ]]; then prefix=(xvfb-run -a python); fi
+          "${prefix[@]}" -I tools/bench_desktop.py --processes 7 --rounds 10 --idle-ms 800
+          "${prefix[@]}" -I tests/test_desktop_journey.py -v 2>&1 | tee journey.log
+          if grep -q skipped journey.log; then exit 1; fi

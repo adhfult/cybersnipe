@@ -63,6 +63,55 @@ workspace reads and background activity. OS file caches may already be warm.
 Measure the installed desktop separately on each supported device before
 making claims about actual cold launch or release performance.
 
+## Hosted Windows, macOS and Linux results
+
+The [desktop run](https://github.com/adhfult/cybersnipe/actions/runs/53149389888)
+used desktop source fingerprint `412e488c0475`, Python 3.13 and Tk 8.6 on
+GitHub-hosted runners. Each OS completed seven launches and 70 warm visits
+to each page. Times are in milliseconds. With seven launches the startup
+p95 is the single slowest sample.
+
+| OS | Startup median / p95 | First Cases median | First Health median | Warm Cases p95 | Warm Health p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Windows | 232.67 / 1273.37 | 76.17 | 66.91 | 15.77 | 22.30 |
+| macOS | 528.10 / 1631.31 | 28.10 | 29.59 | 31.00 | 31.98 |
+| Linux (Xvfb) | 103.60 / 544.84 | 27.67 | 17.92 | 2.68 | 3.20 |
+
+On all three systems the real Tk controls passed comparison, filtered save,
+reopen, history and unsaved-work checks using fictional cases and simulated
+file pickers. No installed builds, native file pickers, external services or
+personal workspaces were exercised. Machine configurations differ. Avoid
+ranking operating systems or estimating a speedup from these numbers.
+
+The Windows runner had animations disabled. On macOS the median process CPU
+sample while the bird moved was 16.80% of a logical CPU and 2.33% when paused.
+The [previous run](https://github.com/adhfult/cybersnipe/actions/runs/53148905228)
+also measured higher CPU during motion. These 800 ms samples include work
+soon after navigation. Check a longer steady interval on a physical Mac
+before changing the animation. First Windows Cases reached 138.68 ms in
+the slowest sample. Investigate the slow launches on actual devices too.
+
+Use the manual **Offline desktop measurements** workflow, or run these
+commands from a graphical session. For headless Linux, prefix both with
+`xvfb-run -a`. Treat any skipped desktop test as an incomplete result.
+
+```sh
+python3 -I tools/bench_desktop.py --processes 7 --rounds 10 --idle-ms 800
+python3 -I tests/test_desktop_journey.py -v
+```
+
+### Device checklist
+
+Use the same candidate on each test machine. Record the build ID, OS version,
+CPU architecture, display scale and motion preference. Keep OS security
+protections enabled. Record any installation or launch block and stop.
+Time the first launch after a restart from opening the app until a control
+responds. Record four subsequent launches separately. On a temporary workspace,
+complete the [first-session exercise](BETA_STUDY.md#for-testers), switch
+between Cases and Health ten times, then repeat with reduced motion. Check
+keyboard focus, clipping at 120% and any pauses. Record observed exits
+separately from interruption markers. Share timings only with consent.
+
 ## Linux desktop measurements
 
 The same harness ran on revision `02dd435` and the desktop accessibility
