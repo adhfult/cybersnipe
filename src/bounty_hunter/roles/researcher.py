@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from bounty_hunter.core.budget_scaler import BudgetScaler
 from bounty_hunter.core.checklist import HypothesisChecklist
@@ -79,15 +79,21 @@ class ResearcherRole:
         self.router = router
         self.watchdog = watchdog or Watchdog()
         self.budget_scaler = budget_scaler or BudgetScaler()
+        autonomy_cfg = None
+        pipeline_cfg = getattr(config, "pipeline", None) if config is not None else None
+        if isinstance(pipeline_cfg, Mapping) and isinstance(pipeline_cfg.get("autonomy"), Mapping):
+            autonomy_cfg = dict(pipeline_cfg["autonomy"])
         self.harness: AgentHarness = harness or NativeHarness(
             router=router,
             watchdog=self.watchdog,
             budget_scaler=self.budget_scaler,
+            autonomy_config=autonomy_cfg,
         )
         self.store = store
         self.fsm = fsm
         self.orchestrator = orchestrator
         self.job_name = job_name
+        self.workspace = Path(workspace).resolve() if workspace else None
         self.system_prompt = resolve_role_prompt(
             "researcher",
             router=router,
@@ -167,6 +173,7 @@ class ResearcherRole:
             system_prompt=self.system_prompt,
             max_turns=max_turns,
             timeout_seconds=timeout_seconds,
+            metadata={"autonomy_workspace": str(self.workspace)} if self.workspace else {},
         )
 
         outcome: WorkerOutcome = await self.harness.execute(req, on_event=on_event)

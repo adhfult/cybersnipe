@@ -42,6 +42,27 @@ discovery:
   # pinned_refs:
   #   https://github.com/org/repo: v1.2.3
 
+# Goal-driven autonomy, skills, persistent memory, operator handoff, and
+# scheduling. Safe defaults: no goal loop auto-starts, schedules are paused,
+# skills/memory are disabled unless an operator enables them, and every parked
+# approvable action remains strictly operator-gated (never auto-approved).
+autonomy:
+  enabled: false
+  max_iterations: 12
+  max_seconds: 3600
+  max_stagnation: 3
+  max_no_action: 2
+  max_unparseable: 2
+  forced_settlement: true
+  skills_enabled: false
+  memory_enabled: false
+  context_compaction_enabled: false
+  context_max_tokens: 48000
+  redacted_livestream: false
+  operator_inbox_enabled: true
+  schedules_paused: true
+  finding_gate_strict: false
+
 # Standing per-cron / per-job prompt overlays.
 # Pass `--job <name>` or set `BOUNTY_JOB_NAME=<name>` so every role running under that
 # scheduled job automatically loads its optimization instructions on top of the base contract.

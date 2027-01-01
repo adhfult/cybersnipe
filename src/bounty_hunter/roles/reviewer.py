@@ -46,11 +46,22 @@ class ReviewerRole:
         job_name: Optional[str] = None,
         workspace: Optional[Path | str] = None,
         config: Any = None,
+        finding_gate_strict: Optional[bool] = None,
     ) -> None:
         self.router = router
         self.sandbox_factory = sandbox_factory or _default_sandbox_factory
         self.role_name = role_name
         self.job_name = job_name
+        derived_strict: Any = None
+        pipeline = getattr(config, "pipeline", None) if config is not None else None
+        if isinstance(pipeline, dict):
+            autonomy_cfg = pipeline.get("autonomy")
+            if isinstance(autonomy_cfg, dict):
+                derived_strict = autonomy_cfg.get("finding_gate_strict")
+        if finding_gate_strict is None:
+            self.finding_gate_strict = bool(derived_strict) if derived_strict is not None else False
+        else:
+            self.finding_gate_strict = bool(finding_gate_strict)
         self.system_prompt = resolve_role_prompt(
             role_name,
             router=router,
@@ -112,6 +123,43 @@ class ReviewerRole:
             evidence_confirmed = True
         except Exception as exc:  # noqa: BLE001
             scope_notes.append(f"evidence check failed: {exc}")
+
+        # 2b. Deterministic finding quality gate (advisory unless strict)
+        gate_info: Optional[dict[str, Any]] = None
+        gate_ok = True
+        if finding_data:
+            try:
+                from bounty_hunter.roles.finding_gate import evaluate_finding, resolve_evidence_paths
+
+                try:
+                    ev_paths = resolve_evidence_paths(fdir, finding_data)
+                except ValueError:
+                    ev_paths = []
+                gate = evaluate_finding(
+                    finding_data,
+                    evidence_paths=ev_paths,
+                    finding_dir=fdir,
+                    strict=False,
+                )
+                gate_ok = bool(gate.ok)
+                gate_info = {
+                    "ok": gate.ok,
+                    "errors": list(gate.errors),
+                    "warnings": list(gate.warnings),
+                    "claimed_severity": gate.claimed_severity,
+                    "effective_severity": gate.effective_severity,
+                    "severity_cap": gate.severity_cap,
+                    "evidence_tier": gate.evidence_tier,
+                    "duplicate_ok": gate.duplicate_ok,
+                    "score": gate.score,
+                }
+                if self.finding_gate_strict and not gate.ok:
+                    scope_notes.append("finding gate failed: " + "; ".join(gate.errors))
+            except Exception as exc:  # noqa: BLE001
+                if self.finding_gate_strict:
+                    gate_ok = False
+                    scope_notes.append(f"finding gate error: {exc}")
+                gate_info = {"ok": False, "error": str(exc)}
 
         # 3. Mechanical duplicate check verification
         duplicate_check_confirmed = False
@@ -215,6 +263,7 @@ class ReviewerRole:
             and duplicate_check_confirmed
             and independent_reproduction
             and llm_verdict == "pass"
+            and (gate_ok if self.finding_gate_strict else True)
         )
         final_verdict = "pass" if all_ok else "fail"
         notes_combined = llm_notes if not scope_notes else f"{llm_notes} | Mechanical issues: {'; '.join(scope_notes)}"
@@ -235,6 +284,8 @@ class ReviewerRole:
             "scope_confirmed": scope_confirmed,
             "duplicate_check_confirmed": duplicate_check_confirmed,
             "evidence_confirmed": evidence_confirmed,
+            "finding_gate": gate_info,
+            "finding_gate_strict": self.finding_gate_strict,
             "notes": notes_combined,
             "reviewed_at": reviewed_at,
         }

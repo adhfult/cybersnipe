@@ -22,5 +22,22 @@
       "fix_bypass": true,
       "js_mining": false
     }
+  },
+  "autonomy": {
+    "enabled": false,
+    "max_iterations": 12,
+    "max_seconds": 3600,
+    "max_stagnation": 3,
+    "max_no_action": 2,
+    "max_unparseable": 2,
+    "forced_settlement": true,
+    "skills_enabled": false,
+    "memory_enabled": false,
+    "context_compaction_enabled": false,
+    "context_max_tokens": 48000,
+    "redacted_livestream": false,
+    "operator_inbox_enabled": true,
+    "schedules_paused": true,
+    "finding_gate_strict": false
   }
 }

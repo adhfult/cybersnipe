@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequen
 
 from bounty_hunter.core.store import Store
 from bounty_hunter.llm.cost_tracker import BudgetCaps, CostTracker
+from bounty_hunter.llm.pricing import load_rate_card_file, merge_pricing
 from bounty_hunter.llm.providers.anthropic import AnthropicProvider
 from bounty_hunter.llm.providers.base import (
     AuthLLMError,
@@ -222,6 +223,7 @@ class LLMRouter:
             sleep_fn=sleep_fn,
             max_retries=max_retries,
             backoff_base_seconds=backoff_base_seconds,
+            base_dir=Path(path).resolve().parent,
         )
 
     @classmethod
@@ -234,6 +236,7 @@ class LLMRouter:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         max_retries: int = 2,
         backoff_base_seconds: float = 0.5,
+        base_dir: Optional[Path | str] = None,
     ) -> LLMRouter:
         providers_raw = data.get("providers") or {}
         providers: dict[str, LLMProvider] = {}
@@ -308,26 +311,25 @@ class LLMRouter:
             stage_caps_usd={str(k): float(v) for k, v in (caps_raw.get("stage_caps_usd") or {}).items()},
             stage_caps_tokens={str(k): int(v) for k, v in (caps_raw.get("stage_caps_tokens") or {}).items()},
         )
-        pricing: dict[str, tuple[float, float]] = {}
         raw_pricing = data.get("pricing_per_million") or {}
-        if isinstance(raw_pricing, Mapping):
-            for key, value in raw_pricing.items():
-                rates: Optional[tuple[float, float]] = None
-                if isinstance(value, (list, tuple)) and len(value) == 2:
-                    try:
-                        rates = (float(value[0]), float(value[1]))
-                    except (TypeError, ValueError):
-                        rates = None
-                elif isinstance(value, Mapping):
-                    raw_in = value.get("input", value.get("input_per_million"))
-                    raw_out = value.get("output", value.get("output_per_million"))
-                    if raw_in is not None and raw_out is not None:
-                        try:
-                            rates = (float(raw_in), float(raw_out))
-                        except (TypeError, ValueError):
-                            rates = None
-                if rates is not None:
-                    pricing[str(key)] = rates
+        if not isinstance(raw_pricing, Mapping):
+            raw_pricing = {}
+        rate_card_pricing: Any = None
+        rate_card_file = data.get("rate_card_file")
+        if rate_card_file:
+            card_path = Path(str(rate_card_file)).expanduser()
+            if not card_path.is_absolute() and base_dir is not None:
+                card_path = Path(base_dir) / card_path
+            try:
+                rate_card_pricing = load_rate_card_file(card_path)
+            except (OSError, ValueError) as exc:
+                raise PermanentLLMError(f"Failed to load rate_card_file: {exc}") from exc
+        inline_rate_card = data.get("rate_card")
+        if inline_rate_card is not None:
+            if not isinstance(inline_rate_card, Mapping):
+                raise PermanentLLMError("rate_card must be a mapping")
+            rate_card_pricing = merge_pricing(inline_rate_card, rate_card_pricing)
+        pricing = merge_pricing(raw_pricing, rate_card_pricing)
         tracker = CostTracker(
             store=store,
             caps=caps,

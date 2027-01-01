@@ -564,6 +564,10 @@ def test_native_finding_draft_tool_valid_and_fail_closed(tmp_path: Path) -> None
         "bounty_eligible": True,
     }
     assert (case_dir / "findings" / "F-001" / "evidence" / "repro.txt").is_file()
+    gate_doc = json.loads(
+        (case_dir / "findings" / "F-001" / "gate.json").read_text(encoding="utf-8")
+    )
+    assert "ok" in gate_doc and isinstance(gate_doc["errors"], list)
 
     invalid_id, progress, _ = asyncio.run(
         harness._run_tool(

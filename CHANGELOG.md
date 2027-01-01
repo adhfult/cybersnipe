@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add opt-in goal-driven autonomy ([docs/AUTONOMY.md](docs/AUTONOMY.md)): a
+  code-owned stop engine and `hunt` loop, operator inbox with parking and
+  steering, methodology skill runbooks, workspace memory, context compaction
+  and resumable checkpoints, safe typed agent tools, a deterministic finding
+  gate, durable chain notes, paused-by-default schedules, cached-aware pricing,
+  redacted livestream output, and a loopback-only benchmark. All new behavior is
+  off or paused by default and preserves the fail-closed scope, proxy, dispatch
+  and owner-approval boundaries.
 - Browse [monthly statements](docs/STATEMENTS.md) with daily costs, invoice
   comparisons and CSV exports. Show local data choices in Privacy & storage.
 - Add [opt-in case recovery and portable backups](docs/CASE_RECOVERY.md),
