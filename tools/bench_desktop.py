@@ -13,6 +13,26 @@ from tempfile import TemporaryDirectory
 import time
 
 
+# Apply the same source-build targets independently on each operating system.
+TARGETS = {
+    "startup_ms": ("p95", 2000),
+    "first_cases_ms": ("median", 250),
+    "first_health_ms": ("median", 250),
+    "cases_ms": ("p95", 100),
+    "health_ms": ("p95", 100),
+    "peak_rss_mib": ("p95", 96),
+}
+
+
+def _targets(report):
+    results = {}
+    for key, (stat, limit) in TARGETS.items():
+        value = report.get(key, {}).get(stat)
+        results[key] = {"statistic": stat, "limit": limit,
+                        "passed": value <= limit if value is not None else None}
+    return results
+
+
 def _environment(home):
     keep = (
         "PATH", "LANG", "LC_ALL", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
@@ -26,7 +46,25 @@ def _environment(home):
     return env
 
 
-def _worker(rounds, idle_ms, settle_ms):
+def _hover(root, surface):
+    """Replay fixed animation phases, including buttons in both cached views."""
+    pending = [root]
+    count = 0
+    while pending:
+        widget = pending.pop()
+        pending.extend(widget.winfo_children())
+        if isinstance(widget, surface.Pill):
+            count += 1
+            for step in (*range(1, 11), *range(9, -1, -1)):
+                widget.value = step / 10
+                widget.paint()
+                root.update_idletasks()
+    if not count:
+        raise RuntimeError("No buttons in the desktop fixture")
+    return count
+
+
+def _worker(rounds, idle_ms, settle_ms, exercise_hover=False):
     source = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(source / "standalone" / "native"), str(source / "src")]
     import desktop
@@ -73,6 +111,8 @@ def _worker(rounds, idle_ms, settle_ms):
             drain("welcome")
             result = {"ready": time.perf_counter(), "motion": app.motion,
                       "tk": root.tk.call("info", "patchlevel"), "cases_ms": [], "health_ms": []}
+            result["startup_cpu_ms"] = 1000 * time.process_time()
+            result["welcome_peak_rss_mib"] = app.performance.snapshot().get("peak_rss_mib")
             app.status = {"initialized": True, "database": {"state": "Example"}}
             for index in range(rounds + 1):
                 for page in ("cases", "health"):
@@ -91,15 +131,21 @@ def _worker(rounds, idle_ms, settle_ms):
             app.flight_paused = True
             wait(100)
             result["paused_cpu_percent"] = sample_cpu()
+            result["peak_rss_mib"] = app.performance.snapshot().get("peak_rss_mib")
+            if exercise_hover:
+                result["buttons"] = _hover(root, surface)
+                result["hover_peak_rss_mib"] = app.performance.snapshot().get("peak_rss_mib")
             return result
         finally:
             root.destroy()
 
 
-def _run(rounds, idle_ms, settle_ms):
+def _run(rounds, idle_ms, settle_ms, exercise_hover=False):
     with TemporaryDirectory() as home:
         command = [sys.executable, "-I", "-S", str(Path(__file__).resolve()),
                    "--worker", "--rounds", str(rounds), "--idle-ms", str(idle_ms), "--settle-ms", str(settle_ms)]
+        if exercise_hover:
+            command.append("--exercise-hover")
         env = _environment(home)
         started = time.perf_counter()
         raw = subprocess.check_output(command, cwd=home, env=env, timeout=60 + (2 * idle_ms + settle_ms) / 1000)
@@ -121,22 +167,30 @@ def main():
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--idle-ms", type=int, default=1000, help="duration of each CPU sample")
     parser.add_argument("--settle-ms", type=int, default=300, help="wait before sampling CPU")
+    parser.add_argument("--exercise-hover", action="store_true", help="measure peak memory after button animations")
+    parser.add_argument("--check-targets", action="store_true", help="exit 1 if a performance target fails or is missing")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if min(args.processes, args.rounds, args.idle_ms, args.settle_ms) < 1:
         parser.error("all counts and delays must be positive")
     if args.worker:
-        print(json.dumps(_worker(args.rounds, args.idle_ms, args.settle_ms)))
+        print(json.dumps(_worker(args.rounds, args.idle_ms, args.settle_ms, args.exercise_hover)))
         return
-    rows = [_run(args.rounds, args.idle_ms, args.settle_ms) for _ in range(args.processes)]
+    rows = [_run(args.rounds, args.idle_ms, args.settle_ms, args.exercise_hover) for _ in range(args.processes)]
     report = {"python": platform.python_version(), "platform": sys.platform,
               "tk": rows[0]["tk"], "motion": rows[0]["motion"], "idle_ms": args.idle_ms, "settle_ms": args.settle_ms,
               "animated_processes": sum(row["animated"] for row in rows)}
-    for key in ("startup_ms", "first_cases_ms", "first_health_ms", "visible_cpu_percent", "paused_cpu_percent"):
+    for key in ("startup_ms", "startup_cpu_ms", "first_cases_ms", "first_health_ms", "visible_cpu_percent", "paused_cpu_percent"):
         report[key] = _summary([row[key] for row in rows])
+    for key in ("welcome_peak_rss_mib", "peak_rss_mib", "hover_peak_rss_mib", "buttons"):
+        if all(row.get(key) is not None for row in rows):
+            report[key] = _summary([row[key] for row in rows])
     for key in ("cases_ms", "health_ms"):
         report[key] = _summary([value for row in rows for value in row[key]])
+    report["targets"] = _targets(report)
     print(json.dumps(report, indent=2))
+    if args.check_targets and not all(result["passed"] for result in report["targets"].values()):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

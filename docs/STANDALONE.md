@@ -72,6 +72,14 @@ account totals, credits and subscription adjustments.
   The report reads local data only. It leaves the ledger and spending limits
   unchanged. Refresh Health to update a snapshot.
 
+### Monthly statements, privacy and recovery
+
+Open **Health → Statements** for the [daily chart, provider invoice comparison
+and statement exports](STATEMENTS.md). Use **About & Feedback → Privacy &
+storage** to review local recording and erasure choices. For interrupted
+sessions and moving projects, see [Cases → Recovery](CASE_RECOVERY.md).
+Enable recovery before editing. It saves completed case changes only.
+
 ### Saving and reporting desktop problems
 
 Unsaved Setup edits survive a refresh, a theme change or a trip to another

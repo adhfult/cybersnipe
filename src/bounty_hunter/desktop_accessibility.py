@@ -1,6 +1,7 @@
 """Expose visible Tk controls to the Linux accessibility bus via AccessKit."""
 
 import os
+import re
 import socket
 import sys
 import tkinter as tk
@@ -54,6 +55,27 @@ def _describe(widget):
             row = widget.selection()
             item = " ".join(widget.item(row[0], "values")).strip() if row else ""
         return "LIST_BOX", f"{name}, {item}" if item else f"{name}, no selection", ""
+
+
+def _selection(widget, value):
+    """Return selection endpoints in Python code points, including on Tcl 8.6."""
+    if isinstance(widget, tk.Text):
+        def offset(index):
+            return min(len(value), len(widget.get("1.0", index)))
+        selection = widget.tag_ranges("sel")
+    else:
+        def offset(index):
+            position = widget.index(index)
+            if widget.index("end") == len(value):
+                return position
+            # Older Tcl builds count a non-BMP character as two units.
+            return len(widget.tk.call("string", "range", value, 0, position - 1))
+        selection = ("sel.first", "sel.last") if widget.selection_present() else ()
+    cursor = offset("insert")
+    if not selection:
+        return cursor, cursor
+    start, end = map(offset, selection[:2])
+    return (end, start) if cursor == start else (start, end)
 
 
 def _disabled(widget):
@@ -192,6 +214,21 @@ class Bridge:
         left, top = widget.winfo_rootx() - x, widget.winfo_rooty() - y
         return self.ak.Rect(left, top, left + widget.winfo_width(), top + widget.winfo_height())
 
+    def _text_run(self, update, widget, node, value):
+        """AccessKit needs a text run for AT-SPI character and caret queries."""
+        ak = self.ak
+        key = widget._text_run_id
+        run = ak.Node(ak.Role.TEXT_RUN)
+        run.set_value(value)
+        run.set_bounds(node.bounds)
+        widths = b"\x01" * len(value) if value.isascii() else bytes(len(c.encode()) for c in value)
+        run.set_character_lengths(widths)
+        run.set_word_lengths(bytes(len(s) for s in re.findall(r"\w{1,255}|\W{1,255}", value)))
+        start, end = _selection(widget, value)
+        node.set_text_selection(ak.TextSelection(ak.TextPosition(key, start), ak.TextPosition(key, end)))
+        node.push_child(key)
+        update.nodes.append((key, run))
+
     def tree(self, scope, window, focus):
         ak = self.ak
         update = ak.TreeUpdate(0)
@@ -205,9 +242,12 @@ class Bridge:
             if not item:
                 continue
             role, name, value = item
-            if not hasattr(widget, "_access_id"):
+            # Once a modal or privacy screen removes a node, Orca marks its
+            # ID defunct. Reusing it on return silently loses the focus event.
+            if self.nodes.get(getattr(widget, "_access_id", None)) is not widget:
                 self.counter += 1
                 widget._access_id = self.counter
+                widget._text_run_id = None
             key = widget._access_id
             visible[key] = widget
             node = ak.Node(getattr(ak.Role, role))
@@ -226,6 +266,15 @@ class Bridge:
                 node.set_toggled(ak.Toggled.TRUE if checked else ak.Toggled.FALSE)
             if value:
                 node.set_value(value)
+            if role in ("TEXT_INPUT", "MULTILINE_TEXT_INPUT") and getattr(widget, "accessible_name", ""):
+                if widget._text_run_id is None:
+                    self.counter += 1
+                    widget._text_run_id = self.counter
+                self._text_run(update, widget, node, value)
+            else:
+                widget._text_run_id = None
+            if role == "COMBO_BOX" and value:
+                node.set_description(value)
             if role == "MULTILINE_TEXT_INPUT" and widget["state"] == "disabled":
                 node.set_read_only()
             if widget is focus:

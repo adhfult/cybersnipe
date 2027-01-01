@@ -17,7 +17,11 @@ def _amount(value):
         number = Decimal(str(value))
     except InvalidOperation:
         return None
-    return number if number.is_finite() and 0 <= number < 10**15 else None
+    if not number.is_finite() or not 0 <= number < 10**15:
+        return None
+    if not number:
+        return Decimal(0)
+    return number if number.adjusted() >= -100 else None
 
 
 def _money(value, *, detail=False):
@@ -84,6 +88,13 @@ class _Spend:
     missing: int = 0
     calls: int = 0
 
+    def combine(self, item):
+        self.recorded += item.recorded
+        self.estimated += item.estimated
+        self.estimates += item.estimates
+        self.missing += item.missing
+        self.calls += item.calls
+
     @property
     def total(self):
         return self.recorded + self.estimated
@@ -105,11 +116,19 @@ class _Spend:
                 self.estimates += 1
 
 
+def provider_label(provider):
+    if (re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}", provider)
+            and not re.fullmatch(r"[A-Za-z0-9]{32,}", provider)
+            and not provider.lower().startswith(("sk-", "sk_", "ghp_", "ghs_", "github_pat_",
+                                                 "xox", "aiza", "gsk_", "akia", "asia"))):
+        return provider
+    return "Other provider"
+
+
 def _provider_lines(groups, providers):
     aliases = {}
     for provider, account in sorted(groups.items()):
-        name = provider if (re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,47}", provider)
-                            and not provider.lower().startswith(("sk-", "sk_", "ghp_"))) else "Other provider"
+        name = provider_label(provider)
         alias = _mapping(providers.get(provider)).get("api_key_env")
         if isinstance(alias, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,54}_(?:KEY|TOKEN|PAT)", alias):
             aliases.setdefault(alias, []).append(name)
@@ -179,30 +198,43 @@ def _settings(version):
         return {}
 
 
-@lru_cache(maxsize=4)
-def _snapshot(root, day, generation, config_version):
+def _read_period(root, prefix, config_version):
+    """Group one UTC day or month in a single read transaction using the time index."""
     groups = {}
     providers = prices = {}
-    if generation[0] is not None:
-        with read_only(root / "state" / "pipeline.db") as db:
-            db.execute("PRAGMA busy_timeout=100")
-            # All ledger timestamps are canonical UTC since schema v4.
-            rows = db.execute("""
-                SELECT provider, model, cost_usd, input_tokens, output_tokens, cached_tokens
-                FROM cost_ledger WHERE created_at GLOB ?
-            """, (day + "T*",))
-            for provider, model, cost, *tokens in rows:
-                if not groups:
-                    settings = _settings(config_version)
-                    providers = _mapping(settings.get("providers"))
-                    prices = _mapping(settings.get("pricing_per_million"))
-                if not isinstance(provider, str) or not isinstance(model, str):
-                    raise ValueError("Invalid ledger identifiers")
-                local = _mapping(providers.get(provider)).get("local") is True
-                if provider not in groups:
-                    groups[provider] = _Spend()
-                groups[provider].add(cost, prices, local, provider, model, tokens)
-    return _report(day, groups, providers)
+    with read_only(root / "state" / "pipeline.db") as db:
+        db.execute("PRAGMA busy_timeout=100")
+        rows = db.execute("""
+            SELECT created_at, provider, model, cost_usd, input_tokens, output_tokens, cached_tokens
+            FROM cost_ledger WHERE created_at GLOB ?
+        """, (prefix + "*",))
+        for stamp, provider, model, cost, *tokens in rows:
+            if not groups:
+                settings = _settings(config_version)
+                providers = _mapping(settings.get("providers"))
+                prices = _mapping(settings.get("pricing_per_million"))
+            if not isinstance(provider, str) or not isinstance(model, str):
+                raise ValueError("Invalid ledger identifiers")
+            # Schema 4 writes canonical UTC timestamps, including migrated rows.
+            day = stamp[:10]
+            instant = datetime.fromisoformat(stamp)
+            if (stamp[10:11] != "T" or instant.date().isoformat() != day
+                    or instant.tzinfo != timezone.utc):
+                raise ValueError("Invalid ledger date")
+            local = _mapping(providers.get(provider)).get("local") is True
+            key = (day, provider)
+            if key not in groups:
+                groups[key] = _Spend()
+            groups[key].add(cost, prices, local, provider, model, tokens)
+    return groups, providers
+
+
+@lru_cache(maxsize=4)
+def _snapshot(root, day, generation, config_version):
+    if generation[0] is None:
+        return _report(day, {}, {})
+    rows, providers = _read_period(root, day + "T", config_version)
+    return _report(day, {name: row for (_, name), row in rows.items()}, providers)
 
 
 def daily_report(workspace, *, now=None):

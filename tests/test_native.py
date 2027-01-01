@@ -1917,6 +1917,7 @@ def test_desktop_rail_keyboard_scroll_and_compact_layout(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "standalone/native"))
     import desktop
     monkeypatch.setitem(sys.modules, "workspace_ui", SimpleNamespace(
+        _pref_dir=lambda: tmp_path / "preferences",
         workspace_initialized=lambda _: True,
         build_provider_editor_state=lambda _, **kwargs: {"providers": [], "roles": {}},
         read_pipeline=lambda _: {}, read_platforms=lambda _: {}))

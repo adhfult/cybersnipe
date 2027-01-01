@@ -48,8 +48,9 @@ def verify_admin(review: Path, signers: Path, identity: str, version: str, *, te
 
 
 def install_admin(review: Path, signers: Path, identity: str, version: str, destination: Path, *, test_only=False) -> dict:
-    """Verify a private copy and install only those bytes in a fresh local environment."""
+    """Install side by side. Roll back a failed trial without touching another installation."""
     import os
+    import shutil
     import sys
     import tempfile
     import venv
@@ -60,20 +61,53 @@ def install_admin(review: Path, signers: Path, identity: str, version: str, dest
     if target.resolve() != target or not target.parent.is_dir() or os.path.lexists(target):
         raise ValueError("choose an unused destination in a trusted directory")
     wheel = f"workspace_care-{version}-py3-none-any.whl"
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         stage = Path(folder)
         for name in (wheel, "SHA256SUMS", "SHA256SUMS.sig"):
             (stage / name).write_bytes(_read(review, name))
         result = verify_admin(stage, signers.resolve(strict=True), identity, version, test_only=test_only)
-        target.mkdir(mode=0o700)
-        venv.EnvBuilder(with_pip=True).create(target)
+        home = stage / "home"
+        home.mkdir(mode=0o700)
         python = target / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("PIP_", "PYTHON"))}
-        env["PIP_CONFIG_FILE"] = os.devnull
-        subprocess.run([python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-                        "install", "--no-index", "--no-deps", "--no-cache-dir", stage / wheel],
-                       cwd=stage, env=env, check=True, capture_output=True, timeout=90)
-    return dict(result, installed=True)
+        command = python.with_name("workspace-care.exe" if sys.platform == "win32" else "workspace-care")
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "COMSPEC") if k in os.environ}
+        env.update(dict.fromkeys(("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TMPDIR", "TMP", "TEMP",
+                                  "XDG_CONFIG_HOME", "XDG_CACHE_HOME"), str(home)))
+        env.update(PATH=str(python.parent) + os.pathsep + os.defpath, PIP_CONFIG_FILE=os.devnull)
+
+        # The launcher's interpreter path is absolute. Build in its final directory.
+        target.mkdir(mode=0o700)
+        created = target.lstat()
+
+        def owned():
+            return (target.is_dir() and target.resolve() == target
+                    and os.path.samestat(created, target.lstat()))
+
+        def run(*args):
+            if not owned():
+                raise ValueError("install destination changed")
+            return subprocess.run(args, cwd=home, env=env, stdin=subprocess.DEVNULL, check=True,
+                                  capture_output=True, timeout=90).stdout
+
+        try:
+            venv.EnvBuilder(with_pip=False).create(target)
+            # Run ensurepip with the same isolated environment as the installation.
+            run(python, "-I", "-m", "ensurepip", "--default-pip")
+            run(python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                "install", "--no-index", "--no-deps", "--no-cache-dir", stage / wheel)
+            installed = run(python, "-I", "-c", "from importlib.metadata import version; "
+                            "print(version('workspace-care'))")
+            if installed.strip() != version.encode("ascii"):
+                raise ValueError("installed version differs from signed version")
+            report = json.loads(run(command, "doctor", "--json"))
+            if (not owned() or not isinstance(report, dict) or report.get("operation") != "doctor"
+                    or report.get("version") != version or not report.get("sqlite") or "error" in report):
+                raise ValueError("installed maintenance self-check failed")
+        except BaseException:
+            if owned():
+                shutil.rmtree(target)
+            raise
+    return dict(result, installed=True, doctor_verified=True)
 
 
 def verify(review: Path, signers: Path, identity: str, *, artifacts: Path | None = None) -> dict:

@@ -89,8 +89,14 @@ def _entry(item):
         if not isinstance(run, dict) or set(run) != {"time", "fields"}:
             raise ValueError("Invalid comparison history.")
         stamp = clean(run["time"], 40)
-        if "\n" in stamp or datetime.fromisoformat(stamp).tzinfo is None:
+        instant = datetime.fromisoformat(stamp)
+        if "\n" in stamp or instant.tzinfo is None:
             raise ValueError("Invalid comparison time.")
+        # Canonical UTC keeps imported ISO dates portable across backup readers.
+        try:
+            stamp = instant.astimezone(timezone.utc).isoformat()
+        except OverflowError:
+            raise ValueError("Comparison time is outside the UTC date range.") from None
         history.append(dict(time=stamp, fields=validate(run["fields"])))
     return dict(fields=validate(item["fields"]), tags=tags(item["tags"]),
                 notes=clean(item["notes"], 1000), history=history)
@@ -106,13 +112,19 @@ def project_text(entries):
 
 
 def load_entries(path):
-    raw = read_text(path, limit=MAX_BYTES)
+    return decode_entries(read_text(path, limit=MAX_BYTES))
+
+
+def decode_entries(raw, *, project_only=False):
+    """Validate the bytes already read and checked, without reopening a file."""
     item = decode_case(raw)
     if isinstance(item, dict) and item.get("format") == FORMAT:
         if (set(item) != {"format", "cases"} or not isinstance(item["cases"], list)
                 or not 1 <= len(item["cases"]) <= MAX_CASES):
             raise ValueError("Invalid case project.")
         return [_entry(case) for case in item["cases"]]
+    if project_only or (isinstance(item, dict) and str(item.get("format", "")).startswith("cybersnipe-project-")):
+        raise ValueError("Unsupported project format. Keep the original file and check its version.")
     if len(raw.encode()) > 128 * 1024:
         raise ValueError("Case exceeds 128 KiB.")
     fields, notes = case_fields(item)

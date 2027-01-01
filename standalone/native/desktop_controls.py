@@ -67,6 +67,7 @@ def _actions(ui):
     yield "Appearance & accessibility", f"{MOD}+,", "contrast motion size text zoom", lambda: appearance(ui)
     if ui.mode == "live" and ui._drawn_page != "welcome":
         yield "Daily spend", "", "cost router usage providers price USD", ui.spend_details
+        yield "Monthly statements", "", "spend chart invoice export csv history", ui.statements
         for key, name, _ in ui.surface._SECTIONS:
             yield "Open " + name, "", "navigate page", lambda page=key: ui._show_page(page)
     elif ui.mode == "demo":
@@ -75,6 +76,8 @@ def _actions(ui):
     if (ui._drawn_page if ui.mode == "live" else ui.view) == "cases":
         cases = ui.cases
         yield "Open case or project", "", "files import", cases.load
+        if ui.mode == "live":
+            yield "Case recovery & backups", "", "restore portable project", cases.recovery
         if cases.active is None:
             yield "Try examples", "", "cases demo", cases.examples
         else:
@@ -87,6 +90,7 @@ def _actions(ui):
     yield "Switch to " + ("dark" if ui.light else "light") + " mode", "", "theme", ui.switch
     yield "Preview diagnostics", "", "performance report", lambda: ui.about(diagnostics=True)
     if ui.mode == "live":
+        yield "Privacy & storage", "", "data delete history feedback", lambda: privacy(ui)
         yield "Desktop diagnostic history", "", "timeline performance", lambda: ui.about(history=True)
     yield "About & Feedback", "", "version bug", ui.about
     yield "Setup guide", "F1", "help", ui.guide
@@ -309,3 +313,60 @@ def hide_workspace(ui):
     footer.pack(fill="x", padx=30, pady=22)
     ui.label(footer, "Only this window is covered. Background work continues.", 14, ui.muted).pack(side="left")
     ui.button(footer, "Reveal workspace", reveal).focus_set()
+
+
+def privacy(ui):
+    """Put retention choices and their current state together without displaying paths."""
+    from case_dialogs import Sheet
+
+    panel = Sheet(ui, "Privacy & storage", height=635)
+    panel.action("Done", panel.win.destroy, True).focus_set()
+    panel.text("Privacy & storage", title=True)
+    panel.text("These choices apply on this computer. Diagnostic exports and portable copies are unencrypted.")
+
+    def section(title, state, detail, label, action):
+        def manage():
+            panel.win.destroy()
+            action()
+
+        panel.text(f"{title}   ·   {state}", accent=True)
+        panel.text(detail)
+        row = tk.Frame(panel.body, bg=ui.card)
+        row.pack(anchor="w", pady=(0, 10))
+        button = ui.button(row, label, manage, side="left", padx=0)
+        button.bind("<FocusIn>", lambda _: panel.reveal(row), add="+")
+
+    history = ui.performance.history
+    history.restore()
+    state = "Read only" if history.unavailable else "On" if history.active else "Off"
+    section("Diagnostic history", state,
+            "Up to 48 local performance events across workspaces. Entries expire after 14 days and are "
+            "removed on the next write. Disable & erase deletes the timeline.",
+            "Manage history", lambda: ui.about(history=True))
+    section("Interruption check", "On" if ui.check_shutdown else "Off",
+            "The separate clean-exit flag stores one byte. Switching it off leaves a cleared flag. "
+            "This setting does not turn off diagnostic history.",
+            "Change preference", lambda: appearance(ui))
+    if ui._drawn_page != "welcome":
+        try:
+            slot = ui.cases.snapshot
+            state = "On" if slot.active else "Saved copy" if slot.generation() else "Off"
+        except (OSError, ValueError):
+            state = "Unavailable"
+
+        def recovery():
+            if ui._drawn_page != "cases":
+                ui._show_page("cases")
+            ui.cases.recovery()
+
+        section("Case recovery", state,
+                "Optional copies include notes and history. Stopping updates leaves the copy until you clear it. "
+                "Clearing it does not erase the local case database or your exported files.",
+                "Manage recovery", recovery)
+    section("Feedback", "Review before sharing",
+            "A diagnostic preview can include system details and counts. No statement, invoice or case content "
+            "is added automatically. Files you export and text you copy are outside these controls.",
+            "Review diagnostics", lambda: ui.about(diagnostics=True))
+    panel.text("Statements", accent=True)
+    panel.text("Imported invoice totals stay in the statement window. Close it to discard the comparison. "
+               "CSV exports include provider names and any invoice amounts. Delete those files separately.")

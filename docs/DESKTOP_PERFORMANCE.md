@@ -80,6 +80,7 @@ checkout. On headless Linux, prefix the benchmark command with `xvfb-run -a`.
 
 ```sh
 python3 tools/bench_desktop.py --processes 9 --rounds 12 --idle-ms 1500
+python3 tools/bench_desktop.py --processes 20 --rounds 10 --exercise-hover --check-targets
 python3 tools/bench_desktop.py --processes 2 --rounds 1 --settle-ms 11000 --idle-ms 5000
 python3 -m unittest discover -s tests -p test_desktop_metrics.py
 ```
@@ -93,7 +94,7 @@ each page. Short entrance animations can continue past the navigation timer.
 
 The final two CPU samples use the Health page, first with the configured motion
 preference and then with the bird paused. `animated_processes` counts workers
-where the bird phase actually changed during the first sample. The second
+where the bird phase actually changed during the first sample. The third
 command waits eleven seconds before sampling to capture the idle state after
 the bird lands. Pointer movement no longer restarts the animation. The CPU figures
 exclude the display server. Keep the window visible and use the same display
@@ -105,7 +106,88 @@ workspace reads and background activity. OS file caches may already be warm.
 Measure the installed desktop separately on each supported device before
 making claims about actual cold launch or release performance.
 
-## Hosted Windows, macOS and Linux results
+### Local performance targets
+
+Run the second command separately on Windows, macOS and Linux. Keep each
+machine's samples separate. These are proposed source timing targets. The
+benchmark reports the measured statistic, the target and whether it passed.
+With `--check-targets` a missed or unavailable target returns exit code 1.
+Use at least 20 process launches per OS for decisions about startup p95.
+
+| Metric | Target |
+| --- | ---: |
+| Process start to Welcome, p95 | ≤ 2,000 ms |
+| First Cases and first Health, median each | ≤ 250 ms |
+| Repeat visits to Cases and Health, p95 each | ≤ 100 ms |
+| Peak process memory through the CPU samples, p95 | ≤ 96 MiB |
+
+`startup_cpu_ms` measures process CPU time through Welcome. It excludes time
+spent waiting for resources. `welcome_peak_rss_mib` is the high-water mark at
+Welcome. `peak_rss_mib` is measured after the two CPU samples. An optional
+`--exercise-hover` pass paints 20 intermediate and resting frames per button
+in both cached views, without activating a control. It reports the button
+count and `hover_peak_rss_mib` after that extra work. This repeatable stress
+test includes parked buttons and deliberately paints frames even under
+reduced motion. Compare the same fixture and button count. These peaks are
+cumulative across the process, so a flat peak need not mean zero allocations.
+
+### Memory and navigation comparison
+
+Linux Xvfb, CPython 3.12.14 and Tk 9.0.4 ran 20 fresh processes per revision,
+alternating the launch order on each pair. The reference was `791bb2e`. The
+second fixture applied only the desktop performance changes to that revision
+so both had the same 16 buttons. Both used the updated benchmark with ten
+navigation rounds, 200 ms settling time, 250 ms CPU samples and the optional
+hover exercise. Motion was on.
+
+| Measurement | Reference | Updated |
+| --- | ---: | ---: |
+| Startup median / p95 (ms) | 717 / 1,048 | 786 / 1,143 |
+| First Cases / first Health median (ms) | 89 / 51 | 101 / 47 |
+| Warm Cases / Health p95 (ms), 200 visits per page | 16 / 16 | 11 / 16 |
+| Median peak before hover (MiB) | 27.93 | 27.68 |
+| Median peak after hover (MiB) | 34.06 | 28.05 |
+
+The desktop now releases intermediate animation images and shares resting
+images. The hover exercise reduced median peak memory by 6 MiB. Welcome
+and Cases defer the file picker and editor imports. Startup was slower in
+this shared-host sample, despite that reduction in work. One return to
+Health took 133 ms. The sample supports the memory improvement and leaves
+startup and occasional slow returns open for device testing.
+
+### Cross-platform source check for monthly statements and recovery
+
+The [hosted comparison](https://github.com/adhfult/cybersnipe/actions/runs/53156451438)
+ran the same benchmark on reference `791bb2e` then candidate desktop
+`89e99b8` on each machine. Each revision used 20 fresh processes, ten
+rounds per page and 800 ms CPU windows. Python 3.13.17 used Tk 8.6.15 on
+Windows and 8.6.18 on macOS. Both hosts had motion disabled. The separate
+hover exercise painted 16 buttons in the reference and 18 in the candidate.
+
+| Measurement | Windows reference | Windows candidate | macOS reference | macOS candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Startup median / p95 (ms) | 202 / 311 | 197 / 207 | 449 / 585 | 485 / 805 |
+| First Cases / Health median (ms) | 76 / 78 | 80 / 79 | 35 / 43 | 40 / 42 |
+| Repeat Cases / Health p95 (ms) | 23 / 29 | 17 / 23 | 21 / 18 | 24 / 19 |
+| Peak before hover p95 (MiB) | 41.18 | 43.22 | 123.77 | 125.86 |
+| Peak after hover p95 (MiB) | 46.58 | 43.83 | 131.47 | 128.38 |
+
+Both candidates met the timing goals. Both macOS revisions exceeded the
+96 MiB memory budget before the hover test. The updated desktop used more
+memory before the exercise and less afterward on both hosts. The fixed
+execution order and shared machines limit comparisons. The macOS startup
+regression needs repetition on physical hardware with alternating launch
+order. These hosts also passed the fictional first-session navigation test.
+The benchmark did not measure screen-reader speech or installed startup.
+
+On Linux Xvfb the integrated candidate used the same 20-process workload
+with Python 3.12.14, Tk 9.0.4 and motion enabled. Startup median / p95
+was 787 / 1,072 ms. First Cases and Health medians were 105 and 51 ms.
+Warm p95 was 17 ms for Cases and 19 ms for Health. One Cases visit took
+156 ms. Peak memory p95 was 28.93 MiB before and 29.43 MiB after hover.
+All Linux targets passed. These timings include normal shared-host variation.
+
+## Earlier hosted Windows, macOS and Linux results
 
 The [desktop run](https://github.com/adhfult/cybersnipe/actions/runs/53149389888)
 used desktop source fingerprint `412e488c0475`, Python 3.13 and Tk 8.6 on

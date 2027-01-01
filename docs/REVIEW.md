@@ -40,6 +40,51 @@ export BOUNTY_WORKSPACE="$REVIEW_ROOT/workspace"
 "$REVIEW_ROOT/env/bin/workspace-care" status --json
 ```
 
+## Try an upgrade and roll back
+
+For each maintenance wheel, use a new `--install-to` directory beside the
+previous environment. Keep the old environment intact. Launchers refer to
+their original installation path, so leave both directories in place.
+
+After authenticating the wheel, the installer checks the installed version
+and runs the new `workspace-care doctor --json` with an empty temporary home
+and no workspace setting. Look for `installed` and `doctor_verified` set to
+`true`. This checks local capabilities only. Test the new launcher with a
+disposable workspace before choosing it for future use.
+
+On setup or self-check failure the installer attempts to remove only the
+new directory it created. If power loss or another process interrupts
+cleanup, keep using the previous launcher and retry in a fresh directory.
+To roll back after a successful trial, select the previous launcher again.
+Switching launchers cannot undo changes to workspace data.
+
+## Check a native backup verifier
+
+The optional checker kit includes Go source, the Go license and standalone
+executables for Linux, macOS (`darwin`) and Windows (`.exe`), each for amd64
+and arm64. Each executable has a detached OpenSSH test signature. Verify
+the archive and manifest first. This Linux example uses the x86-64 binary.
+Use a separately recorded backup digest in the final command.
+
+```sh
+tool=check-backup-linux-amd64
+ssh-keygen -Y verify -f test-signers -I cybersnipe-offline-test \
+  -n cybersnipe-backup-checker-test -s "$tool.sig" < "$tool"
+./"$tool" -expect "$TRUSTED_DIGEST" ./example.json
+```
+
+The verifier compares the project to both the adjacent checksum and the
+external digest. It independently checks the JSON structure, field limits
+and comparison timestamps. Check field semantics and restore behavior in
+the application using [Case recovery](CASE_RECOVERY.md). Preserve both
+original files until a trial restore succeeds.
+
+From a reviewed checkout, use `python -m tools.prepare_review review.zip
+--checkers` with Go 1.27, the local maintenance build dependencies and
+OpenSSH. Each invocation generates a new disposable signing key. The
+signatures exercise offline verification only. No Authenticode or Apple
+publisher identity is supplied.
+
 ## Independent reviewer checklist
 
 Use synthetic data only. Record the archive digest, reviewer identity, date,
@@ -48,6 +93,11 @@ platform, observed result, exceptions and residual risk for each item.
 - Confirm the kit contains no private key, live records or credentials.
 - Verify the signed manifest and wheel. On a disposable copy, append one
   byte to the wheel and confirm verification fails before installation.
+- If checkers are present, verify each signature. Change a copy and its
+  companion checksum together and check rejection against the original
+  digest. Try a clean restore and compare case and history counts.
+- Reconcile a small fictional month manually against [Statements](STATEMENTS.md).
+  Check partial prices, missing providers, invalid invoices and CSV privacy.
 - Confirm the standalone installation has no operational agents or adapters.
   Review the packaged Python sources in the wheel.
 - Follow ASSURANCE.md. Check that a malformed flag is reported, a change to

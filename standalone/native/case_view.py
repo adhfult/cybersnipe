@@ -2,14 +2,107 @@
 
 from collections import Counter
 from functools import cached_property
+import os
 from pathlib import Path
+import stat
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import messagebox, ttk
 
-from case_dialogs import editor
 from bounty_hunter.case_projects import (MAX_CASES, history_text, load_entries, matches, project_text,
                                          template_text, timeline)
 from bounty_hunter.local_cases import SAMPLES, from_files, private_write
+
+
+class _Recovery:
+    """One opt-in case snapshot per workspace, owned by at most one desktop."""
+
+    def __init__(self, workspace):
+        from hashlib import sha256
+        from performance import SessionMarker
+        from workspace_ui import _pref_dir
+
+        key = sha256(os.fsencode(os.path.normcase(workspace.absolute()))).hexdigest()[:32]
+        self.path = _pref_dir() / f"case-recovery-{key}.snapshot"
+        self.lock = SessionMarker()
+        self.lock.name = self.path.stem + ".lock"
+        self.previous = None
+
+    @property
+    def active(self):
+        return self.lock.file is not None
+
+    def generation(self):
+        try:
+            folder = self.path.parent.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(folder.st_mode) or not self._private(folder):
+            raise ValueError("Check the privacy of your recovery folder.")
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not self._private(info):
+            raise ValueError("Recovery needs a private, regular file.")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    @staticmethod
+    def _private(info):
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        return os.name != "posix" or (info.st_uid == os.getuid() and not info.st_mode & 0o077)
+
+    def _require_owner(self, expected):
+        if not self.lock.owns_lock() or self.generation() != expected:
+            raise ValueError("Another window is using recovery or the file changed. Reopen Recovery.")
+
+    def enable(self, entries):
+        if self.generation() != self.previous:
+            raise ValueError("Restore or clear the existing snapshot before enabling recovery.")
+        self.lock.start()
+        try:
+            self.save(entries)
+        except Exception:
+            self.lock.close()
+            raise
+
+    def save(self, entries):
+        from bounty_hunter.case_recovery import encode
+        from workspace_ui import _atomic_write_private
+
+        self._require_owner(self.previous)
+        if not entries:
+            return
+        data, checksum = encode(entries)
+        if self.previous is None:
+            private_write(self.path, (checksum + data).decode("utf-8"))
+        else:
+            _atomic_write_private(self.path, checksum + data)
+        self.previous = self.generation()
+
+    def read(self, expected):
+        from bounty_hunter.case_projects import MAX_BYTES
+        from bounty_hunter.case_recovery import DIGEST_BYTES, checked_entries
+        from workspace_ui import _read_regular_bytes
+
+        if expected is None or self.generation() != expected:
+            raise ValueError("Snapshot changed. Reopen Recovery.")
+        raw = _read_regular_bytes(self.path, MAX_BYTES + DIGEST_BYTES)
+        if self.generation() != expected:
+            raise ValueError("Snapshot changed. Reopen Recovery.")
+        return checked_entries(raw[DIGEST_BYTES:], raw[:DIGEST_BYTES])
+
+    def clear(self, expected):
+        if self.generation() != expected:
+            raise ValueError("Snapshot changed. Reopen Recovery.")
+        self.lock.start()
+        try:
+            self._require_owner(expected)
+            if expected is not None:
+                self.path.unlink()
+            self.previous = None
+        finally:
+            self.lock.close()
 
 
 class Cases:
@@ -29,8 +122,45 @@ class Cases:
         return Casebook(self.ui.workspace.parent / "local-cases")
 
     def close(self):
+        if "snapshot" in self.__dict__:
+            self.snapshot.lock.close()
         if "book" in self.__dict__:
             self.book.db.close()
+
+    @cached_property
+    def snapshot(self):
+        return _Recovery(self.ui.workspace)
+
+    def entries(self):
+        return [self.book.entry(key) for key in self.book.ids] if self.active else []
+
+    def recovery(self):
+        from case_dialogs import recovery
+        recovery(self)
+
+    def update_recovery(self):
+        if hasattr(self, "recovery_button") and self.recovery_button.winfo_exists():
+            present = os.path.lexists(self.snapshot.path)
+            self.recovery_button.configure(text="Recovery on" if self.snapshot.active else
+                                           "Recover cases" if present else "Recovery")
+
+    def _changed(self):
+        if "snapshot" in self.__dict__ and self.snapshot.active:
+            import sqlite3
+            try:
+                self.snapshot.save(self.entries())
+            except (ValueError, OSError, sqlite3.Error):
+                self.snapshot.lock.close()
+                self.notice = "Recovery stopped. Save your work to a new file and check Recovery."
+        self.ui.draw()
+
+    def restore(self, entries):
+        if len(self.book.ids) + len(entries) > MAX_CASES:
+            raise ValueError(f"Restoring would exceed {MAX_CASES} cases. Use an empty session.")
+        self.active = self.book.import_entries(entries)
+        self.reset_filter()
+        self.project_dirty = True
+        self.notice = "Restored as new cases. Check History and save the project to a new file."
 
     def reset_filter(self):
         # The caller redraws the queue. The old search must not select a
@@ -47,7 +177,7 @@ class Cases:
             self.book.save(sample)
         self.active = self.book.ids[0]
         self.notice = "Choose Compare pending, then check what changed in Retention review."
-        self.ui.draw()
+        self._changed()
 
     def run(self):
         self.reset_filter()
@@ -60,16 +190,18 @@ class Cases:
             "Needs evidence": "Edit the case to supply missing observations, then run again.",
             "Needs impact": "Describe the impact of the difference, then run again.",
         }[state]
-        self.ui.draw()
+        self._changed()
 
     def run_pending(self):
         counts = Counter(self.book.run(key) for key in self.pending)
         self.project_dirty = True
         self.reset_filter()
         self.notice = "  ·  ".join(f"{self.status_label(state)} ({count})" for state, count in counts.items())
-        self.ui.draw()
+        self._changed()
 
     def review(self, accept):
+        from tkinter import simpledialog
+
         note = simpledialog.askstring("Local review", "Record a reason for this decision.\n"
                                       "This is a local review only. Nothing will be submitted.",
                                       parent=self.ui.root)
@@ -83,13 +215,15 @@ class Cases:
         self.reset_filter()
         self.unsaved.add(self.active)
         self.notice = "Export the draft for review." if accept else "Edit the observations and rerun the comparison."
-        self.ui.draw()
+        self._changed()
 
     def _file_problem(self, title, error):
         detail = self.ui.file_error(error) if isinstance(error, OSError) else str(error)
         messagebox.showerror(title, detail, parent=self.ui.root)
 
     def load(self):
+        from tkinter import filedialog
+
         paths = filedialog.askopenfilenames(title="Open cases or projects",
                                             filetypes=[("CyberSnipe files", "*.json")])
         if not paths:
@@ -118,9 +252,11 @@ class Cases:
         verb = "Reopened" if reopen else "Added" if previous else "Opened"
         hint = "Choose History for saved comparisons." if entries[0]["history"] else "Compare the inputs to review them."
         self.notice = f"{verb} {len(entries)} {'case' if len(entries) == 1 else 'cases'}. {hint}"
-        self.ui.draw()
+        self._changed()
 
     def save_collection(self, template=False):
+        from tkinter import filedialog
+
         name = "template" if template else "project"
         path = filedialog.asksaveasfilename(title=f"Save {name} as a new file",
                                            initialfile=f"CyberSnipe-{name}.json", defaultextension=".json")
@@ -130,7 +266,7 @@ class Cases:
             if template:
                 text = template_text(self.book.entry(self.active)["fields"])
             else:
-                text = project_text([self.book.entry(key) for key in self.book.ids])
+                text = project_text(self.entries())
             private_write(Path(path), text)
         except (ValueError, OSError) as error:
             self._file_problem(f"Cannot save {name}", error)
@@ -146,6 +282,8 @@ class Cases:
         self.ui._plain_window("Comparison history   ·   Last 20 runs", content)
 
     def write(self, draft=False):
+        from tkinter import filedialog
+
         ext = ".txt" if draft else ".json"
         name = "CyberSnipe-draft" if draft else "CyberSnipe-case"
         path = filedialog.asksaveasfilename(title="Save to a new file", initialdir=Path.home(),
@@ -163,6 +301,8 @@ class Cases:
         self.ui.draw()
 
     def compare_files(self):
+        from tkinter import filedialog
+
         paths = []
         for label in ("expected", "observed"):
             path = filedialog.askopenfilename(title=f"Select {label} values · UTF-8 text")
@@ -223,10 +363,17 @@ class Cases:
             line.pack(anchor="w")
         ui.label(note, "See Guide for more commands.", 13, ui.muted).pack(anchor="w", pady=11)
 
+    def edit(self, fields=None):
+        from case_dialogs import editor
+        editor(self, fields, editing=fields is not None)
+
     def draw(self, top):
         ui = self.ui
-        ui.button(top, "New case", lambda: editor(self), True)
+        ui.button(top, "New case", self.edit, True)
         ui.button(top, "Open", self.load)
+        if ui.mode == "live":
+            self.recovery_button = ui.button(top, "Recovery", self.recovery)
+            self.update_recovery()
         if self.active is None:
             ui.label(top, "Offline cases", 21, weight="bold").pack(side="left")
             ui.surface.landscape(ui, top.master, "Compare two sets of values",
@@ -383,7 +530,7 @@ class Cases:
             ui.button(actions, "Export draft", lambda: self.write(True), True)
         elif case.status == "Ready":
             ui.button(actions, "Run comparison", self.run, True)
-        ui.button(actions, "Edit", lambda: editor(self, fields, editing=True))
+        ui.button(actions, "Edit", lambda: self.edit(fields))
         ui.button(actions, "Save inputs", self.write)
         inset = ui.surface.card(card, ui.page, radius=12, padx=14, pady=12)
         inset.pack(fill="both", expand=True)

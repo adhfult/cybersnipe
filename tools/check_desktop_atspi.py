@@ -4,6 +4,7 @@ Exit 0 for success, 1 for unmet accessibility requirements, 2 for an
 inconclusive run (for example, no working GTK/Orca positive control).
 """
 
+import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -51,16 +52,41 @@ CONTROLS = {
     "Appearance": "Text and control size",
     "cases": "Try examples",
     "health": "View diagnostics",
+    "Document": "Example statement",
     "Privacy": "Reveal workspace",
 }
+DOCUMENT = "Sample account · USD\nExpected $10.00\nObserved $12.00"
 OUTCOMES = {
-    0: "expected control and focus",
+    0: "AT-SPI control and focus matched",
     10: "expected named control missing or incorrect role",
     11: "no application node",
     12: "AT-SPI focus does not match Tk",
     13: "workspace content still accessible in Privacy",
     14: "About action unavailable",
+    15: "document text unavailable or incomplete",
 }
+
+
+def _announced(output, view, focus):
+    """Match a new focus event and a speech request for this control, even without audio."""
+    role = {"Commands": "entry", "Document": "entry", "Appearance": "combo box"}.get(view, "button")
+    focused = f"Locus of focus is [{role}: '{focus}']"
+    return focused in output and any(
+        f"SPEECH: Speak [{focus}," in line and f", {role}," in line
+        for line in output.splitlines()
+    )
+
+
+def _tab_to(root, label):
+    """Use keyboard navigation, not programmatic focus or a fixed tab count."""
+    seen = set()
+    while (widget := root.focus_get()) and widget not in seen:
+        if widget.winfo_class() == "Label" and widget.cget("text") == label:
+            return True
+        seen.add(widget)
+        widget.event_generate("<Tab>")
+        root.update()
+    return False
 
 
 def _probe(pid, view, focus):
@@ -92,13 +118,22 @@ def _probe(pid, view, focus):
             sys.exit(13)
     roles = {
         "Commands": (Atspi.Role.ENTRY, Atspi.Role.TEXT),
+        "Document": (Atspi.Role.ENTRY, Atspi.Role.TEXT),
         "Appearance": (Atspi.Role.COMBO_BOX,),
     }.get(view, (Atspi.Role.PUSH_BUTTON,))
     if not any(name == CONTROLS[view] and node.get_role() in roles for name, node in names):
         sys.exit(10)
-    focused = [name for name, node in names if node.get_state_set().contains(Atspi.StateType.FOCUSED)]
-    if not focus or focus not in focused:
+    focused = next((node for name, node in names
+                    if name == focus and node.get_role() in roles
+                    and node.get_state_set().contains(Atspi.StateType.FOCUSED)), None)
+    if not focused:
         sys.exit(12)
+    if view == "Document":
+        if "Text" not in focused.get_interfaces():
+            sys.exit(15)
+        count = Atspi.Text.get_character_count(focused)
+        if count != len(DOCUMENT) or Atspi.Text.get_text(focused, 0, count) != DOCUMENT:
+            sys.exit(15)
     if view == "welcome":
         about = next((node for name, node in names
                       if name == "About & Feedback" and node.get_role() == Atspi.Role.PUSH_BUTTON), None)
@@ -106,9 +141,28 @@ def _probe(pid, view, focus):
             sys.exit(14)
 
 
-def _views():
+def _check_installation():
+    """Reject fallback imports from the checkout or a caller's PYTHONPATH."""
+    import sysconfig
+    from importlib.metadata import version
+    import accesskit
+    from bounty_hunter import desktop_accessibility
+
+    locations = [Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")]
+    for module in (desktop_accessibility, accesskit):
+        path = Path(module.__file__).resolve()
+        if not any(path.is_relative_to(folder) for folder in locations):
+            raise RuntimeError(f"{module.__name__} was not installed in this interpreter")
+    print("Using installed Linux bridge and AccessKit", version("accesskit"), flush=True)
+
+
+def _views(log, mode):
     source = Path(__file__).resolve().parents[1]
-    sys.path[:0] = [str(source / "standalone" / "native"), str(source / "src")]
+    sys.path.insert(0, str(source / "standalone" / "native"))
+    if mode == "installed-bridge":
+        _check_installation()
+    else:
+        sys.path.insert(1, str(source / "src"))
     import desktop
 
     class Window(desktop.Desktop):
@@ -124,13 +178,33 @@ def _views():
     root = desktop._load_tk().Tk(baseName="cybersnipe", className="CyberSnipe")
     ui = Window(root, Path.home() / "offline-probe")
     failed = []
+    offset = log.stat().st_size
 
     def check(name, key=None, target=None):
+        nonlocal offset
         root.update()
+        expected_focus = "About & Feedback" if name == "Return" else CONTROLS[name]
+        if name in {"welcome", "cases", "health"} and not _tab_to(root, expected_focus):
+            failed.append(name + " keyboard traversal")
+            return
         if key:
             root.event_generate(key)
-        root.after(750, root.quit)
-        root.mainloop()
+        # Orca consumes the event asynchronously. Keep dispatching Tk and
+        # wait only for a fresh matching speech request after this transition.
+        deadline = time.monotonic() + 3
+        output = ""
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            while time.monotonic() < deadline:
+                root.after(80, root.quit)
+                root.mainloop()
+                output += stream.read().decode("utf-8", errors="replace")
+                if _announced(output, name, expected_focus):
+                    print(name, "Orca focus and speech request matched", flush=True)
+                    break
+            else:
+                failed.append(name + " Orca announcement")
+            offset = stream.tell()
         focus = root.focus_get()
         if not focus or not focus.winfo_viewable():
             raise RuntimeError(f"{name}: no visible focus target")
@@ -140,17 +214,8 @@ def _views():
             raise RuntimeError(f"Expected to see {name}")
         if name == "Privacy" and (ui.privacy_screen is None or ui.panel.winfo_viewable()):
             raise RuntimeError("Privacy did not hide the main panel")
-        if name in {"Commands", "Appearance", "About", "Privacy"}:
-            expected_focus = CONTROLS[name]
-        elif name == "Return":
-            expected_focus = "About & Feedback"
-        elif isinstance(focus, ui.surface.NavItem):
-            expected_focus = focus.itemcget(focus.title, "text")
-        elif focus.winfo_class() == "Label":
-            expected_focus = focus.cget("text")
-        else:
-            raise RuntimeError(f"{name}: unexpected focus target")
-        if focus.winfo_class() == "Label" and focus.cget("text") != expected_focus:
+        label = focus.cget("text") if focus.winfo_class() == "Label" else getattr(focus, "accessible_name", "")
+        if label != expected_focus:
             failed.append(name + " focus")
         # Keep pumping Tk while the separate AT-SPI client queries this process.
         with _child(_command("_probe", str(os.getpid()), name, expected_focus)) as probe:
@@ -170,7 +235,7 @@ def _views():
     try:
         root.update()
         root.focus_force()
-        check("welcome", "<Tab>")
+        check("welcome")
         if not failed:
             root.after(500, root.quit)
             root.mainloop()
@@ -192,14 +257,22 @@ def _views():
         ui.status = {"initialized": True, "database": {"state": "Example"}}
         for page in ("cases", "health"):
             ui._show_page(page)
-            check(page, "<Tab>")
+            check(page)
+        previous = root.focus_get()
+        ui._plain_window(CONTROLS["Document"], DOCUMENT)
+        check("Document", target="Text")
+        root.focus_get().event_generate("<Escape>")
+        root.update()
+        if root.focus_get() is not previous:
+            failed.append("return from document")
+            root.focus_force()
         check("Privacy", "<Control-Shift-P>")
     finally:
         root.destroy()
     return failed
 
 
-def _session():
+def _session(mode="source"):
     log = Path.home() / "orca.log"
     with _child(["orca", "--disable", "speech", "--disable", "braille",
                  "--debug", "--debug-file", str(log)]) as reader:
@@ -212,13 +285,13 @@ def _session():
                     raise RuntimeError("Orca stopped before the control check")
                 subprocess.run(["xdotool", "windowfocus", window, "key", "Tab"], check=True)
                 time.sleep(1)
-                if log.exists() and "Locus of focus is [button: 'Test button']" in log.read_text():
+                if log.exists() and _announced(log.read_text(), "GTK", CONTROLS["GTK"]):
                     break
             else:
                 raise RuntimeError("Orca did not report focus on the GTK control")
             subprocess.run(_command("_probe", str(control.pid), "GTK", CONTROLS["GTK"]), timeout=10, check=True)
             print("Orca and AT-SPI identified the GTK test button", flush=True)
-        failed = _views()
+        failed = _views(log, mode)
         if reader.poll() is not None:
             raise RuntimeError("Orca stopped during the check")
         if failed:
@@ -227,12 +300,16 @@ def _session():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed-bridge", action="store_true",
+                        help="Exercise installed bridge and AccessKit with source desktop views")
+    mode = "installed-bridge" if parser.parse_args().installed_bridge else "source"
     with TemporaryDirectory() as folder:
         env = {k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH", "GI_TYPELIB_PATH", "PYTHONPATH",
                                          "XDG_DATA_DIRS") if k in os.environ}
         env.update(HOME=folder, XDG_RUNTIME_DIR=folder, GSETTINGS_BACKEND="memory", LANG="C.UTF-8")
         try:
-            result = subprocess.run(["xvfb-run", "-a", "dbus-run-session", "--", *_command("_session")],
+            result = subprocess.run(["xvfb-run", "-a", "dbus-run-session", "--", *_command("_session", mode)],
                                     env=env, cwd=folder)
         except FileNotFoundError:
             print("Xvfb launcher unavailable", file=sys.stderr)

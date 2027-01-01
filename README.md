@@ -23,6 +23,7 @@
 </p>
 
 **Desktop beta by invitation** · [Availability and upgrade notes](#beta-status)
+· [Upcoming changes and known limitations](docs/RELEASE_NOTES.md)
 
 ## What CyberSnipe does
 
@@ -102,8 +103,8 @@ Type `1` for the retention example, `/backup` to filter or `q` to quit.
 | **Setup** | Choose a workspace and configure providers, models, roles, platforms, rules and discovery lanes. A fresh desktop workspace starts with no provider selected. |
 | **Autonomy** | Start or stop an autonomous campaign, watch live activity, and inspect task, finding and spending metrics. Check why work is blocked. |
 | **Findings** | Inspect evidence, review decisions and report drafts before anything goes to a program owner. |
-| **Cases** | Compare local files, filter cases and save history with the project. |
-| **Health** | Review local diagnostics and preview what an export will contain. |
+| **Cases** | Compare local files, save history and [recover or move a project](docs/CASE_RECOVERY.md). |
+| **Health** | Review diagnostics, [chart monthly spending and compare invoices](docs/STATEMENTS.md). |
 | **Maintenance** | Check workspace health, backups and restore drills, and optionally open the loopback maintenance dashboard. |
 | **About & Feedback** | Review, edit, copy or save a local problem report. Diagnostics are optional. |
 
@@ -116,6 +117,12 @@ Type `1` for the retention example, `/backup` to filter or `q` to quit.
 
 ## Trust and privacy
 
+- **Review local storage.** Open **About & Feedback → Privacy & storage**
+  to see diagnostic history, interruption checking and case recovery settings.
+  Keep exported statements and portable backups private. Both use plain text.
+- **Check the evidence.** Review the [desktop measurements](docs/DESKTOP_PERFORMANCE.md)
+  and [screen-reader checks](docs/DESKTOP_ACCESSIBILITY.md). Installed-build
+  reader testing and independent sign-off are still open.
 - **Hide the workspace before screen sharing.** Press **Ctrl+Shift+P**
   (**Cmd+Shift+P** on macOS) in the main window. Confirm the privacy banner
   is visible. Only the fictional comparison is shown. Other applications,
