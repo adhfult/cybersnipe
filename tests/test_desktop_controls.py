@@ -20,6 +20,8 @@ def descendants(parent, kind):
 @pytest.fixture
 def window(tmp_path, monkeypatch):
     tk = pytest.importorskip("tkinter")
+    # Unit tests must never connect to a developer's desktop accessibility bus.
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     monkeypatch.syspath_prepend(str(NATIVE))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -223,24 +225,65 @@ def test_health_reuses_only_matching_read_only_summary(window, monkeypatch):
     window._queue_snapshot.assert_called_once_with(delay=0)
 
 
-def test_flight_sleeps_and_wakes_without_overriding_user_pause(window):
+def test_spend_details_fit_and_show_current_snapshot_on_parked_health(window):
+    import tkinter as tk
+
+    window.scale = 120
+    window.status["spend_report"] = {"label": "<$0.01", "text": "Before"}
+    window._show_page("health")
+    window.root.update()
+    canvas = window.scroll.canvas
+    button = next(w for w in descendants(canvas, tk.Label) if w["text"] == "Daily spend")
+    assert button.winfo_width() == button.winfo_reqwidth()
+    assert any(w["text"] == "<$0.01" for w in descendants(canvas, tk.Label))
+    window._show_page("cases")
+    window.status["spend_report"] = {"label": "<$0.01", "text": "New snapshot"}
+    window._show_page("health")
+    window.root.update()
+    assert canvas is window.scroll.canvas
+    button.focus_force()
+    button.event_generate("<space>")
+    window.root.update()
+    dialog = next(descendants(window.root, tk.Toplevel))
+    text = next(descendants(dialog, tk.Text))
+    assert text.get("1.0", "end-1c") == "New snapshot" and text["state"] == "disabled"
+    text.event_generate("<Escape>")
+    window.root.update()
+    assert not dialog.winfo_exists()
+
+
+def test_flight_rests_until_explicit_replay_and_respects_user_pause(window):
+    import tkinter as tk
+    import surface
+
     if not window.motion:
         pytest.skip("System motion disabled")
     root = window.root
-    flight = root._flight
-    assert flight and flight.job is not None
-    flight.stop()
-    flight.active_until = 0
-    flight.tick()
-    assert flight.job is None
+    sky = next(c for c in descendants(root, tk.Canvas) if c.find_withtag("bird"))
+
+    def wait():
+        root.after(160, root.quit)
+        root.mainloop()
+
+    window.flight_time = surface._CIRCUIT - .01
+    wait()
+    assert window.flight_time == surface._CIRCUIT
     root.event_generate("<Motion>", x=25, y=40)
-    assert flight.job is not None
-    flight.toggle(None)
-    root.event_generate("<Motion>", x=28, y=42)
-    assert flight.job is None
-    window.switch()
+    sky.event_generate("<Motion>", x=40, y=20)
+    window._show_page("health")
     root.update()
-    assert not flight.canvas.winfo_exists() and root._flight is not flight
+    window._show_page("cases")
+    wait()
+    assert sky.winfo_viewable() and window.flight_time == surface._CIRCUIT
+    sky.event_generate("<Button-1>")
+    wait()
+    assert 0 < window.flight_time < surface._CIRCUIT
+    sky.event_generate("<Button-1>")
+    paused = window.flight_time
+    root.event_generate("<Motion>", x=28, y=42)
+    window.switch()
+    wait()
+    assert not sky.winfo_exists() and window.flight_paused and window.flight_time == paused
 
 
 def test_session_marker_is_exclusive_and_detects_interrupted_exit(tmp_path, monkeypatch):
@@ -268,3 +311,145 @@ def test_session_marker_is_exclusive_and_detects_interrupted_exit(tmp_path, monk
     path.write_bytes(b"unrelated")
     second.start()
     assert second.file is None and path.read_bytes() == b"unrelated"
+
+
+def test_accessibility_is_optional_without_bus_or_bindings(window, monkeypatch):
+    from bounty_hunter import desktop_accessibility as a11y
+
+    assert a11y.install(window) is None
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "test-only")
+    monkeypatch.setitem(sys.modules, "accesskit", None)
+    assert a11y.install(window) is None
+
+
+def test_accessibility_describes_only_explicitly_named_safe_text(window, monkeypatch):
+    import tkinter as tk
+    from tkinter import ttk
+    from bounty_hunter.desktop_accessibility import _describe
+
+    for widget in (tk.Entry(window.panel, show="*"), ttk.Entry(window.panel, show="*"),
+                   ttk.Combobox(window.panel, show="*")):
+        widget.accessible_name = "Masked input"
+        widget.insert(0, "PRIVATE")
+        monkeypatch.setattr(widget, "get", Mock(side_effect=AssertionError("Read masked text")))
+        assert _describe(widget) == ("PASSWORD_INPUT", "Masked input", "")
+    text = tk.Text(window.panel)
+    text.insert("1.0", "PRIVATE")
+    assert _describe(text) is None
+    field = tk.Entry(window.panel)
+    field.insert(0, "Example")
+    assert _describe(field) == ("TEXT_INPUT", "Text field", "")
+    field.accessible_name = "Search"
+    assert _describe(field) == ("TEXT_INPUT", "Search", "Example")
+
+
+@pytest.fixture
+def bridge(window, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip("AccessKit Unix bridge")
+    ak = pytest.importorskip("accesskit")
+    from bounty_hunter import desktop_accessibility as a11y
+
+    # Real nodes and Tk widgets, with no D-Bus connection.
+    monkeypatch.setattr(ak.unix, "Adapter", Mock())
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "test-only")
+    installed = a11y.install(window)
+    assert installed is not None
+    return installed
+
+
+def test_accessibility_tree_focus_roles_and_disabled_actions(window, bridge):
+    import tkinter as tk
+    from tkinter import ttk
+
+    root, ak = window.root, bridge.ak
+    enabled = tk.BooleanVar(root, True)
+    check = tk.Checkbutton(window.panel, variable=enabled, text="Synthetic option")
+    check.place(x=10, y=10)
+    field = tk.Entry(window.panel, state="disabled")
+    field.place(x=10, y=50)
+    choice = ttk.Combobox(window.panel)
+    choice.state(["disabled"])
+    choice.place(x=10, y=130)
+    disabled = window.button(window.panel, "Unavailable", Mock(), enabled=False, side=None)
+    disabled.place(x=10, y=90)
+    check.focus_force()
+    root.update()
+    bridge.active = True
+    bridge.refresh()
+    # The callback runs under the adapter lock. A later Tk change must not
+    # alter this snapshot or cause the callback to read Tk again.
+    snapshot = bridge.adapter.update_if_active.call_args.args[0]
+    enabled.set(False)
+    tree = snapshot()
+    nodes = dict(tree.nodes)
+    option = nodes[tree.focus]
+    assert option.role == ak.Role.CHECK_BOX and option.label == "Synthetic option"
+    assert option.toggled == ak.Toggled.TRUE and option.supports_action(ak.Action.CLICK)
+    for widget in (disabled, field, choice):
+        node = nodes[widget._access_id]
+        assert node.is_disabled, widget.winfo_class()
+        assert not node.supports_action(ak.Action.FOCUS)
+        assert not node.supports_action(ak.Action.CLICK)
+        bridge.perform(widget._access_id, True)
+        assert root.focus_get() is check
+    disabled.action.assert_not_called()
+    bridge.perform(tree.focus, True)
+    root.update()
+    assert enabled.get()
+
+
+def test_accessibility_revalidates_actions_after_ui_changes(window, bridge, monkeypatch):
+    import desktop_controls as controls
+
+    root = window.root
+    clicked = Mock()
+    button = window.button(window.panel, "Local test", clicked, side=None)
+    button.place(x=10, y=10)
+    root.update()
+    bridge.tree(root, root, root.focus_get())
+    key = button._access_id
+    bridge.perform(key, False)
+    assert root.focus_get() is button
+    clicked.assert_not_called()
+    bridge.perform(key, True)
+    clicked.assert_called_once()
+    clicked.reset_mock()
+
+    # A local action ID can outlive the view which first advertised it.
+    with monkeypatch.context() as patch:
+        patch.setattr(window, "_drawn_page", "other")
+        bridge.perform(key, True)
+        clicked.assert_not_called()
+        snapshot = bridge.tree(root, root, root.focus_get())
+        assert not dict(snapshot.nodes)[key].supports_action(bridge.ak.Action.CLICK)
+
+    button.configure(state="disabled")
+    bridge.perform(key, True)
+    clicked.assert_not_called()
+    button.configure(state="normal")
+    button.place_forget()
+    root.update()
+    bridge.perform(key, True)
+    clicked.assert_not_called()
+    button.place(x=10, y=10)
+    root.update()
+    window.commands()
+    root.update()
+    modal = root.grab_current()
+    assert modal and button.winfo_viewable()
+    bridge.perform(key, True)
+    clicked.assert_not_called()
+    assert root.focus_get().winfo_toplevel() is modal
+    modal.event_generate("<Escape>")
+    root.update()
+    controls.hide_workspace(window)
+    root.update()
+    assert window.privacy_screen and not button.winfo_viewable()
+    bridge.perform(key, True)
+    clicked.assert_not_called()
+    covered = bridge.tree(bridge._window(), root, root.focus_get())
+    assert key not in dict(covered.nodes)
+    assert dict(covered.nodes)[covered.focus].label == "Reveal workspace"
+    bridge.perform(key, True)
+    clicked.assert_not_called()

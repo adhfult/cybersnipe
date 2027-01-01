@@ -4,9 +4,14 @@
 
 - Reopen an unchanged saved case list without duplicating it. Show differences
   before matching fields and make case actions searchable in Commands.
-- Add read-only terminal browsers for local projects and workspace health.
-- Check first-session usability on three hosted operating systems and document
-  the Linux screen-reader limitation. Add a voluntary, local study summary.
+- Add searchable terminal commands, case filters, recorded comparisons and
+  screen-reader layouts for local projects and workspace health.
+- Show daily workspace spend by router, including sub-cent amounts, current
+  key names, estimates and unpriced calls. The day starts at midnight UTC.
+- Add opt-in desktop diagnostic history with local clear and erase controls.
+- Check first-session usability on three hosted operating systems and add
+  a voluntary local study summary. Expose control names and focus to AT-SPI
+  in Linux source installations with AccessKit.
 
 - Add searchable desktop commands, a keyboard shortcut reference, high contrast,
   adjustable text and control sizes, and reduced motion.
@@ -16,7 +21,8 @@
   The public issue form opens without any report content.
 - Add desktop timing and resource measurements, optional interrupted-session
   detection and an isolated toolkit comparison. Reuse unchanged Health summaries
-  and suspend bird animation after ten seconds of inactivity.
+  and let the bird land after eight seconds of visible flight. Respect the
+  macOS Reduce Motion preference and lower animation CPU use on small banners.
 
 - Identify LLM HTTP requests as `CyberSnipe/<version>` by default instead of
   relying on Python's `urllib`/`httpx` User-Agent, which Cloudflare-fronted

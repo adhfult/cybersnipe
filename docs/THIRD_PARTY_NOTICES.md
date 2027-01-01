@@ -14,6 +14,7 @@ beta, open **Licenses** to read the notices included with that build.
 | Vendored PyYAML | [MIT and copyright holders](../vendor/yaml/LICENSE.md) | `notices/PyYAML.txt` |
 | Go runtime in the launcher | [Go license](https://go.dev/LICENSE), BSD-style terms | `notices/Go.txt` |
 | CPython, Tcl/Tk and runtime components | [Python license history](https://docs.python.org/3/license.html) and component-specific notices from the pinned runtime | `notices/Runtime.txt` |
+| [AccessKit Python](https://pypi.org/project/accesskit/0.7.0/) | Apache-2.0 or MIT, with BSD-3-Clause components | Optional Linux source dependency. See the license files in the wheel. |
 
 ## Browser components by platform
 

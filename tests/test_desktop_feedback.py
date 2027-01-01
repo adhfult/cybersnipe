@@ -123,3 +123,60 @@ def test_feedback_previews_preserve_edits_and_send_nothing(tmp_path, monkeypatch
         assert not errors
     finally:
         root.destroy()
+
+
+def test_history_keyboard_details_clear_and_disable(tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    from tkinter import messagebox
+    from bounty_hunter.core.desktop_history import read_history, history_path
+
+    monkeypatch.syspath_prepend(str(NATIVE))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("CYBERSNIPE_REDUCED_MOTION", "1")
+    monkeypatch.setattr(messagebox, "askyesno", Mock(side_effect=[False, True, True]))
+    monkeypatch.setattr(messagebox, "showerror", Mock())
+    import desktop
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk display unavailable: {exc}")
+
+    def click(name):
+        button = next(w for w in _widgets(dialog, tk.Label) if w["text"] == name)
+        assert button.winfo_viewable()
+        button.action()
+        root.update()
+
+    errors = []
+    root.report_callback_exception = lambda *args: errors.append(args)
+    try:
+        ui = desktop.Desktop(root, tmp_path / "PRIVATE")
+        ui.about()
+        root.update()
+        dialog = root.grab_current()
+        dialog.geometry("390x330")
+        root.update()
+        click("History")
+        assert not history_path().exists()
+        click("Enable history")
+        click("Sample now")
+        box, = _widgets(dialog, tk.Listbox)
+        assert box.size() == 2 and box.accessible_name
+        box.focus_force()
+        root.update()
+        box.event_generate("<Down>")
+        root.update()
+        assert box.curselection() == (1,)
+        assert any("Session age" in label["text"] for label in _widgets(dialog, tk.Label))
+        assert "PRIVATE" not in history_path().read_text()
+        click("Clear")
+        assert len(read_history()) == 2
+        click("Clear")
+        assert read_history() == () and history_path().is_file()
+        click("Disable & erase")
+        assert not history_path().exists()
+        messagebox.showerror.assert_not_called()
+        assert not errors
+    finally:
+        root.destroy()

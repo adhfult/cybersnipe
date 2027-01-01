@@ -34,10 +34,10 @@ for **shortcuts** to see the keyboard reference.
 **Appearance & accessibility** offers three text and control sizes, light
 and dark themes, high contrast and reduced motion. Apply saves these choices
 locally in `~/.cybersnipe/appearance.json` in a regular desktop session.
-The toolbar theme button changes only the current session. Windows animation
-preferences and `CYBERSNIPE_REDUCED_MOTION=1` take precedence. The bird rests
-after ten seconds of inactivity and resumes on input. Click the animation or
-focus it and press Space to pause it until you explicitly resume it.
+The toolbar theme button changes only the current session. Windows and macOS
+motion preferences and `CYBERSNIPE_REDUCED_MOTION=1` take precedence. The bird
+lands after eight seconds of visible flight across pages. Click the animation
+or focus it and press Space or Return to pause, resume or replay it.
 
 **Privacy mode** replaces the main panel with a fictional comparison. Close
 other CyberSnipe windows first. Check the privacy banner before sharing.
@@ -49,6 +49,28 @@ ends when you close the app. It is a presentation feature, not a screen lock.
 The window uses CyberSnipe’s name and icon. On Windows it registers a dedicated
 taskbar identity before opening the first window. The bundled Python runtime
 can still appear in Task Manager.
+
+### Daily spend
+
+Open **Health → Daily spend** or search Commands for **Daily spend**. The
+cards show USD since midnight UTC for this workspace. The breakdown gives
+router totals, call counts and the names of currently configured key variables.
+Routers sharing a variable appear together under that name. No credential
+values are needed. A key rotation or an account shared between workspaces
+cannot be reconstructed from this ledger. Use your provider's invoice for
+account totals, credits and subscription adjustments.
+
+- A positive recorded amount counts once. It may already include an estimate.
+- **~** means the display also used today's configured token prices for
+  zero-amount calls. Provider-specific rates take priority over model rates.
+  The optional `cached_input` price per million applies to the cached subset
+  of input tokens. Otherwise the full input uses the standard rate.
+- **+** marks a subtotal with unpriced calls. **Unpriced** means there is no
+  positive subtotal to show. A configured local provider with zero recorded
+  cost needs no rate. **Unknown** means the ledger could not be read.
+- **<$0.01** keeps small charges visible. Open the breakdown for more precision.
+  The report reads local data only. It leaves the ledger and spending limits
+  unchanged. Refresh Health to update a snapshot.
 
 ### Saving and reporting desktop problems
 
