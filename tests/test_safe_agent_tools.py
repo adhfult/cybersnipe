@@ -41,6 +41,7 @@ EXPECTED_TOOLS = {
     "write_file",
     "edit_file",
     "http_request",
+    "protocol_scan",
     "list_files",
     "move_file",
     "delete_file",

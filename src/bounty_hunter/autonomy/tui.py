@@ -50,6 +50,8 @@ __all__ = [
 MAX_EVENTS_DEFAULT = 2000
 MAX_STATE_BYTES = 512 * 1024
 MAX_STATE_FILES = 64
+MAX_SCOPE_SUMMARY_BYTES = 256 * 1024
+MAX_FINDINGS_ITEMS = 50
 MAX_EVENT_MESSAGE_CHARS = 1600
 MAX_STEERING_RECENT = 20
 READ_PAGE_LINES = 10
@@ -494,6 +496,10 @@ class LiveTuiModel:
         self.event_filter_text = ""
         self.follow_tail = True
         self.diagnostics_visible = False
+        self.findings_items: list[dict[str, Any]] = []
+        self.findings_query = ""
+        self.findings_total = 0
+        self.scope_summary: Optional[dict[str, Any]] = None
 
         self.history_windows: list[Any] = []
         self.history_query = ""
@@ -1008,14 +1014,31 @@ class LiveTuiModel:
         self.status_message = "Steering queued"
         return message
 
-    def toggle_pause(self) -> bool:
-        self.paused = not self.paused
+    def set_paused(self, paused: bool) -> bool:
+        target = bool(paused)
+        previous = bool(self.paused)
         callback = self.pause_callback
         if callable(callback):
             try:
-                callback(self.paused)
+                callback(target)
             except Exception as exc:
+                self.paused = previous
                 self.status_message = f"Pause callback failed: {type(exc).__name__}"
+                return self.paused
+        self.paused = target
+        return self.paused
+
+    def toggle_pause(self) -> bool:
+        return self.set_paused(not self.paused)
+
+    def resume(self) -> bool:
+        if not self.paused:
+            self.status_message = "Hunt already running"
+            return False
+        self.status_message = ""
+        self.set_paused(False)
+        if not self.status_message:
+            self.status_message = "Hunt resumed"
         return self.paused
 
     def request_quit(self) -> None:
@@ -1422,6 +1445,294 @@ class LiveTuiModel:
         self.diagnostics_visible = not self.diagnostics_visible
         return self._diagnostics_action()
 
+    # -- read-only operator commands: status/findings/scope/resume ---------
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return {
+            "status": self.display_text(self.status or "idle"),
+            "paused": bool(self.paused),
+            "iteration": self.iteration,
+            "max_iterations": self.max_iterations,
+            "turn": self.turn,
+            "findings": self.findings_count,
+            "inbox": self.open_inbox_count,
+            "redaction_active": bool(self.redaction_active),
+            "follow_tail": bool(self.follow_tail),
+        }
+
+    def load_findings(self, query: str = "") -> dict[str, Any]:
+        raw_items: Any = []
+        try:
+            from bounty_hunter.autonomy import hunt_runtime
+
+            raw_items = hunt_runtime.scan_durable_findings(self.workspace)
+        except Exception:
+            raw_items = []
+        if not isinstance(raw_items, (list, tuple)):
+            try:
+                raw_items = list(raw_items)
+            except Exception:
+                raw_items = []
+
+        all_items: list[dict[str, Any]] = []
+        for raw in raw_items:
+            if not isinstance(raw, Mapping):
+                continue
+            finding_id = self.display_text(
+                _text(_first(raw, "id", "finding_id", default=""))
+            )[:120]
+            item: dict[str, Any] = {
+                "id": finding_id,
+                "finding_id": finding_id,
+                "case_id": self.display_text(_text(raw.get("case_id", "")))[:120],
+                "title": self.display_text(_text(raw.get("title", "")))[:300],
+                "severity": self.display_text(_text(raw.get("severity", "")))[:40],
+                "asset": self.display_text(_text(raw.get("asset", "")))[:500],
+                "report_ready": bool(raw.get("report_ready", False)),
+                "durable": bool(raw.get("durable", True)),
+            }
+            relative_json = _text(raw.get("finding_json", ""))
+            if relative_json and not Path(relative_json).is_absolute():
+                if ".." not in Path(relative_json).parts:
+                    item["finding_json"] = self.display_text(relative_json)[:300]
+            all_items.append(item)
+
+        needle = _text(query).strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for item in all_items:
+            if needle:
+                haystack = " ".join(
+                    _text(item.get(field, ""))
+                    for field in ("id", "finding_id", "title", "case_id", "severity", "asset")
+                ).lower()
+                if needle not in haystack:
+                    continue
+            filtered.append(item)
+            if len(filtered) >= MAX_FINDINGS_ITEMS:
+                break
+
+        self.findings_query = self.display_text(_text(query).strip())
+        self.findings_total = len(all_items)
+        self.findings_items = filtered
+        self.selected_pane = "findings"
+        if needle:
+            message = (
+                f"findings match={len(filtered)} total={len(all_items)} "
+                f"query={self.findings_query}"
+            )
+        else:
+            message = f"findings loaded={len(filtered)} total={len(all_items)}"
+        self.status_message = self.display_text(message)
+        return {
+            "action": "findings",
+            "count": len(filtered),
+            "total": len(all_items),
+            "message": self.status_message,
+        }
+
+    def _safe_scope_text(self, value: Any, limit: int) -> str:
+        text = self.display_text(_text(value).replace("\x00", "").strip())
+        if len(text) > limit:
+            text = text[:limit] + "..."
+        return text
+
+    def _discover_scope_candidate(self) -> tuple[Optional[Path], str]:
+        root = self.workspace
+        candidates: list[Path] = []
+        cases_dir = root / "cases"
+        cases_info = _lstat(cases_dir)
+        if cases_info is not None:
+            if stat.S_ISLNK(cases_info.st_mode) or not stat.S_ISDIR(cases_info.st_mode):
+                return None, "cases directory must be a real directory"
+            try:
+                with os.scandir(cases_dir) as entries:
+                    names = sorted(entry.name for entry in entries)
+            except OSError:
+                return None, "unable to inspect cases directory"
+            for name in names:
+                entry = cases_dir / name
+                entry_info = _lstat(entry)
+                if entry_info is None:
+                    continue
+                if stat.S_ISLNK(entry_info.st_mode):
+                    return None, "refusing symlink case directory"
+                if not stat.S_ISDIR(entry_info.st_mode):
+                    continue
+                researcher_scope = entry / "researcher-scope.json"
+                scout_scope = entry / "scope.json"
+                if os.path.lexists(researcher_scope):
+                    candidates.append(researcher_scope)
+                elif os.path.lexists(scout_scope):
+                    candidates.append(scout_scope)
+        for name in ("researcher-scope.json", "scope.json"):
+            candidate = root / name
+            if os.path.lexists(candidate):
+                candidates.append(candidate)
+                break
+        if not candidates:
+            return None, "no scope file found"
+        if len(candidates) > 1:
+            return None, f"ambiguous scope files found ({len(candidates)})"
+        return candidates[0], ""
+
+    def _scope_relative_path(self, path: Path) -> str:
+        try:
+            return path.relative_to(self.workspace).as_posix()
+        except ValueError:
+            return path.name
+
+    def _scope_unavailable(self, error: str, path: str = "") -> dict[str, Any]:
+        return {
+            "available": False,
+            "path": self.display_text(path),
+            "program_name": "",
+            "platform": "",
+            "program_key": "",
+            "status": "",
+            "allow_active_testing": False,
+            "verified_at": "",
+            "expires_at": "",
+            "cash_paying": False,
+            "cash_bounty_verified": False,
+            "in_scope_count": 0,
+            "eligible_http_assets_count": 0,
+            "error": self.display_text(error),
+        }
+
+    @staticmethod
+    def _scope_payload_error(payload: Mapping[str, Any]) -> str:
+        """Return a reason when a scope JSON object is unusable/malformed."""
+        if not isinstance(payload, Mapping):
+            return "scope file must be a JSON object"
+        for key in (
+            "program_name",
+            "platform",
+            "program_key",
+            "status",
+            "verified_at",
+            "expires_at",
+            "ends_at",
+        ):
+            value = payload.get(key)
+            if value is not None and not isinstance(value, str):
+                return f"scope field {key!r} must be a string"
+        identifier = any(
+            isinstance(payload.get(key), str) and payload[key].strip()
+            for key in ("program_name", "program_key")
+        )
+        if not identifier:
+            return "scope file is missing a valid program identifier"
+        for key in ("allow_active_testing", "cash_paying", "cash_bounty_verified"):
+            if key in payload and not isinstance(payload[key], bool):
+                return f"scope field {key!r} must be a boolean"
+        in_scope = payload.get("in_scope")
+        if in_scope is not None and (
+            not isinstance(in_scope, list)
+            or not all(isinstance(entry, str) for entry in in_scope)
+        ):
+            return "scope field 'in_scope' must be a list of strings"
+        assets = payload.get("eligible_http_assets")
+        if assets is not None and (
+            not isinstance(assets, list)
+            or not all(isinstance(entry, Mapping) for entry in assets)
+        ):
+            return "scope field 'eligible_http_assets' must be a list of objects"
+        return ""
+
+    def _build_scope_summary(self) -> dict[str, Any]:
+        path, error = self._discover_scope_candidate()
+        if path is None:
+            return self._scope_unavailable(error)
+        relative = self._scope_relative_path(path)
+        info = _lstat(path)
+        if info is None:
+            return self._scope_unavailable("scope file not found", relative)
+        if stat.S_ISLNK(info.st_mode):
+            return self._scope_unavailable("refusing symlink scope file", relative)
+        if not stat.S_ISREG(info.st_mode):
+            return self._scope_unavailable("scope file must be a regular file", relative)
+        if info.st_size > MAX_SCOPE_SUMMARY_BYTES:
+            return self._scope_unavailable("scope file too large", relative)
+        payload = _read_json_nofollow(path, max_bytes=MAX_SCOPE_SUMMARY_BYTES)
+        if payload is None:
+            return self._scope_unavailable("scope file is not valid JSON", relative)
+        malformed = self._scope_payload_error(payload)
+        if malformed:
+            return self._scope_unavailable(f"malformed scope file: {malformed}", relative)
+
+        platform = self._safe_scope_text(payload.get("platform"), 80)
+        scope_guard_module: Any = None
+        try:
+            from bounty_hunter.security import scope_guard as scope_guard_module
+        except Exception:
+            scope_guard_module = None
+        if not platform and scope_guard_module is not None:
+            try:
+                platform = self._safe_scope_text(
+                    scope_guard_module.infer_platform(payload), 80
+                )
+            except Exception:
+                platform = ""
+        program_key = self._safe_scope_text(payload.get("program_key"), 200)
+        if not program_key and scope_guard_module is not None:
+            try:
+                program_key = self._safe_scope_text(
+                    scope_guard_module.program_key(payload), 200
+                )
+            except Exception:
+                program_key = ""
+
+        in_scope = payload.get("in_scope")
+        eligible_assets = payload.get("eligible_http_assets")
+        expires_at = payload.get("expires_at")
+        if expires_at is None:
+            expires_at = payload.get("ends_at")
+        summary: dict[str, Any] = {
+            "available": True,
+            "path": relative,
+            "program_name": self._safe_scope_text(payload.get("program_name"), 160),
+            "platform": platform,
+            "program_key": program_key,
+            "status": self._safe_scope_text(payload.get("status"), 80),
+            "allow_active_testing": payload.get("allow_active_testing") is True,
+            "verified_at": self._safe_scope_text(payload.get("verified_at"), 80),
+            "expires_at": self._safe_scope_text(expires_at, 80),
+            "cash_paying": payload.get("cash_paying") is True,
+            "cash_bounty_verified": payload.get("cash_bounty_verified") is True,
+            "in_scope_count": len(in_scope) if isinstance(in_scope, list) else 0,
+            "eligible_http_assets_count": (
+                len(eligible_assets) if isinstance(eligible_assets, list) else 0
+            ),
+            "error": "",
+        }
+        for key in (
+            "path",
+            "program_name",
+            "platform",
+            "program_key",
+            "status",
+            "verified_at",
+            "expires_at",
+        ):
+            summary[key] = self.display_text(summary[key])
+        return summary
+
+    def load_scope_summary(self) -> dict[str, Any]:
+        summary = self._build_scope_summary()
+        self.scope_summary = summary
+        self.selected_pane = "scope"
+        if summary.get("available"):
+            program = summary.get("program_name") or summary.get("program_key") or "-"
+            message = f"scope available program={program} status={summary.get('status') or '-'}"
+        else:
+            message = f"scope unavailable: {summary.get('error') or 'unknown error'}"
+        self.status_message = self.display_text(message)
+        return {
+            "action": "scope",
+            "available": bool(summary.get("available")),
+            "message": self.status_message,
+        }
+
     def _clamp_scroll(self) -> None:
         maximum = max(0, self._visible_event_count() - 1)
         self.scroll_offset = max(0, min(maximum, self.scroll_offset))
@@ -1650,6 +1961,29 @@ class LiveTuiModel:
         if name == "pause":
             paused = self.toggle_pause()
             return {"action": "pause", "paused": paused}
+        if name in ("resume", "unpause"):
+            was_paused = bool(self.paused)
+            paused = self.resume()
+            changed = was_paused and not paused
+            action: dict[str, Any] = {
+                "action": "resume",
+                "paused": paused,
+                "changed": changed,
+            }
+            if was_paused and paused:
+                action["error"] = self.display_text(
+                    self.status_message or "Hunt resume failed"
+                )
+            return action
+        if name == "status":
+            self.selected_pane = "status"
+            self.status_message = "Status snapshot ready"
+            payload = self.status_snapshot()
+            return {"action": "status", **payload}
+        if name == "findings":
+            return self.load_findings(arg)
+        if name == "scope":
+            return self.load_scope_summary()
         if name == "livestream":
             self.enable_livestream()
             return {"action": "livestream", "active": True}
@@ -1752,8 +2086,11 @@ class LiveTuiModel:
             self.status_message = ""
             return None
         if lowered == "tab":
-            idx = PANES.index(self.selected_pane)
-            self.selected_pane = PANES[(idx + 1) % len(PANES)]
+            if self.selected_pane not in PANES:
+                self.selected_pane = PANES[0]
+            else:
+                idx = PANES.index(self.selected_pane)
+                self.selected_pane = PANES[(idx + 1) % len(PANES)]
             return {"action": "pane", "pane": self.selected_pane}
         if lowered in ("j", "down"):
             self._scroll_down()
@@ -2014,6 +2351,61 @@ class LiveTuiModel:
             lines.append(self._line(raw, width))
         return lines
 
+    def _findings_pane_lines(self, width: int, visible: int) -> list[str]:
+        limit = max(1, _int(visible, 1))
+        if not self.findings_items:
+            lines = [self._line("(no findings)", width)]
+            if self.status_message:
+                lines.append(self._line(f"! {self.status_message}", width))
+            return lines[:limit]
+        lines: list[str] = []
+        for item in self.findings_items:
+            if len(lines) >= limit:
+                break
+            severity = _text(item.get("severity", "")) or "-"
+            finding_id = _text(item.get("id", "")) or _text(item.get("finding_id", "")) or "?"
+            title = _text(item.get("title", "")) or "(untitled)"
+            case_id = _text(item.get("case_id", "")) or "-"
+            report = "ready" if item.get("report_ready") else "missing"
+            raw = f"- [{severity}] {finding_id} {title} (case={case_id} report={report})"
+            wrapped = self._wrap_lines(raw, width) or [""]
+            remaining = limit - len(lines)
+            lines.extend(wrapped[:remaining])
+        return lines[:limit]
+
+    def _scope_pane_lines(self, width: int) -> list[str]:
+        summary = self.scope_summary
+        if not isinstance(summary, Mapping):
+            return [self._line("(no scope loaded - run :scope)", width)]
+        if not summary.get("available"):
+            lines = [
+                self._line(
+                    f"unavailable: {summary.get('error') or 'scope not found'}", width
+                )
+            ]
+            if summary.get("path"):
+                lines.append(self._line(f"path: {summary.get('path')}", width))
+            return lines
+        active = "true" if summary.get("allow_active_testing") else "false"
+        cash = "true" if summary.get("cash_paying") else "false"
+        verified_cash = "true" if summary.get("cash_bounty_verified") else "false"
+        raw_lines = [
+            f"program: {summary.get('program_name') or '-'}",
+            f"platform: {summary.get('platform') or '-'}",
+            f"program_key: {summary.get('program_key') or '-'}",
+            f"status: {summary.get('status') or '-'}",
+            f"verified: {summary.get('verified_at') or '-'}",
+            f"expires: {summary.get('expires_at') or '-'}",
+            f"allow_active_testing: {active}",
+            f"cash_paying: {cash}  cash_bounty_verified: {verified_cash}",
+            f"in_scope: {summary.get('in_scope_count', 0)}  eligible_http_assets: {summary.get('eligible_http_assets_count', 0)}",
+            f"path: {summary.get('path') or '-'}",
+        ]
+        lines: list[str] = []
+        for raw in raw_lines:
+            lines.extend(self._wrap_lines(raw, width))
+        return lines
+
     def _help_lines(self, width: int) -> list[str]:
         raw_lines = [
             "q quit        ? help",
@@ -2029,6 +2421,8 @@ class LiveTuiModel:
             "f filter events (kind=<kind> and/or text)",
             "t follow tail on/off     e errors  E previous error",
             "d toggle diagnostics",
+            ":status snapshot  :findings [query]  :scope summary",
+            ":pause toggle hunt  :resume resume hunt (alias :unpause)",
             ":filter ... :tail [on|off] :errors [next|prev] :diagnostics",
             "Operator gates are never approved or submitted here.",
         ]
@@ -2042,6 +2436,10 @@ class LiveTuiModel:
             return self._line(f"HISTORY ({count})", width)
         if self.selected_pane == "inbox":
             return self._line(f"INBOX (open={self.open_inbox_count})", width)
+        if self.selected_pane == "findings":
+            return self._line(f"FINDINGS ({len(self.findings_items)})", width)
+        if self.selected_pane == "scope":
+            return self._line("SCOPE", width)
         if self.selected_pane == "help":
             return self._line("HELP", width)
         return self._line(self.selected_pane.upper(), width)
@@ -2053,6 +2451,10 @@ class LiveTuiModel:
             return self._history_pane_lines(width, visible)
         if pane == "inbox":
             return self._inbox_pane_lines(width)
+        if pane == "findings":
+            return self._findings_pane_lines(width, visible)
+        if pane == "scope":
+            return self._scope_pane_lines(width)
         if pane == "help":
             return self._help_lines(width)
         return []
@@ -2082,7 +2484,8 @@ class LiveTuiModel:
     def _footer_extra(self) -> str:
         return (
             "f filter  t tail  e errors  d diagnostics  "
-            ":filter :tail :errors :diagnostics"
+            ":filter :tail :errors :diagnostics "
+            ":status :findings :scope :resume"
         )
 
     def _footer_compact(self) -> str:
@@ -2099,7 +2502,9 @@ class LiveTuiModel:
                     styled.append(f"\x1b[1;36m{line}\x1b[0m")
                 elif self._livestream and LIVESTREAM_BADGE in line:
                     styled.append(f"\x1b[1;37;41m{line}\x1b[0m")
-                elif line.startswith(("EVENTS", "STATUS", "HISTORY", "INBOX", "HELP")):
+                elif line.startswith(
+                    ("EVENTS", "STATUS", "HISTORY", "INBOX", "FINDINGS", "SCOPE", "HELP")
+                ):
                     styled.append(f"\x1b[1m{line}\x1b[0m")
                 elif line.startswith("! "):
                     styled.append(f"\x1b[31m{line}\x1b[0m")
@@ -2403,6 +2808,42 @@ class PlainLiveView:
             self._write_raw(f"error: {action.get('message', '')}")
         elif name == "pause":
             self._write_raw(f"paused={bool(action.get('paused'))}")
+        elif name == "resume":
+            changed = action.get("changed")
+            if changed is None:
+                changed = action.get("resumed", True)
+            paused_now = bool(action.get("paused", False))
+            self._write_raw(
+                (
+                    f"paused={'true' if paused_now else 'false'} "
+                    f"resumed={'true' if bool(changed) else 'false'}"
+                )
+            )
+            if action.get("error"):
+                self._write_raw(f"error: {action.get('error')}")
+        elif name == "status":
+            snapshot = action if "status" in action else self.model.status_snapshot()
+            self._write_raw(
+                (
+                    f"status={snapshot.get('status', 'idle')} "
+                    f"paused={'true' if snapshot.get('paused') else 'false'} "
+                    f"iter={snapshot.get('iteration', 0)}/"
+                    f"{snapshot.get('max_iterations', 0) or '?'} "
+                    f"turn={snapshot.get('turn', 0)} "
+                    f"findings={snapshot.get('findings', 0)} "
+                    f"inbox={snapshot.get('inbox', 0)} "
+                    f"redaction={'on' if snapshot.get('redaction_active') else 'off'} "
+                    f"tail={'on' if snapshot.get('follow_tail') else 'off'}"
+                )
+            )
+        elif name == "findings":
+            self._write_raw(action.get("message", "findings loaded"))
+            self._emit_prepared_lines(
+                self.model._findings_pane_lines(self.width, 30)
+            )
+        elif name == "scope":
+            self._write_raw(action.get("message", "scope summary"))
+            self._emit_prepared_lines(self.model._scope_pane_lines(self.width))
         elif name == "livestream":
             self._write_raw(f"{LIVESTREAM_BADGE} enabled (sticky)")
         elif name == "steer":
@@ -2475,6 +2916,14 @@ class PlainLiveView:
         elif lowered in ("p", "pause"):
             paused = self.model.toggle_pause()
             action = {"action": "pause", "paused": paused}
+        elif lowered in ("resume", "unpause"):
+            action = self.model._run_command(lowered)
+        elif lowered in ("status",):
+            action = self.model._run_command("status")
+        elif lowered == "findings" or lowered.startswith("findings "):
+            action = self.model._run_command(raw)
+        elif lowered == "scope":
+            action = self.model._run_command("scope")
         elif lowered in ("l", "livestream"):
             self.model.enable_livestream()
             action = {"action": "livestream", "active": True}

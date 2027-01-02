@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset
 from bounty_hunter.llm.types import ToolDef
 from bounty_hunter.security import scope_guard
 from bounty_hunter.security.active_grant import GrantError
@@ -68,6 +69,7 @@ MAX_TARGETS = 20
 MAX_URL_LENGTH = 4096
 MAX_HTTP_BODY_BYTES = 256 * 1024
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024
+MAX_PROTOCOL_RESPONSE_BYTES = 128 * 1024
 DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 MIN_HTTP_TIMEOUT_SECONDS = 0.1
 MAX_HTTP_TIMEOUT_SECONDS = 60.0
@@ -158,6 +160,35 @@ def _json_safe(value: Any) -> Any:
         return value
     except TypeError:
         return str(value)
+
+
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(set-cookie|cookie)(\s*:\s*)([^;\r\n]+)")
+
+
+def _redact_finding_text(text: str) -> str:
+    """Redact secret tokens and raw cookie values from finding text."""
+    redacted = redact_secrets(text)
+    return _COOKIE_HEADER_RE.sub(r"\1\2[REDACTED:COOKIE]", redacted)
+
+
+def _redact_json_value(value: Any) -> Any:
+    """Recursively redact secrets from string keys and values in JSON-like data."""
+    if isinstance(value, Mapping):
+        return {
+            _redact_finding_text(str(k)): _redact_json_value(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_redact_json_value(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, str):
+        return _redact_finding_text(value)
+    if is_dataclass(value):
+        return _redact_json_value(asdict(value))
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    return _redact_json_value(_json_safe(value))
 
 
 def _secret_path_reason(parts: Sequence[str]) -> Optional[tuple[str, str]]:
@@ -887,7 +918,13 @@ class SafeTypedTools:
     @staticmethod
     def _extract_http_response(
         response: Any,
+        *,
+        max_body_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     ) -> tuple[int, dict[str, str], Optional[str], bytes, bool]:
+        try:
+            body_limit = max(0, min(int(max_body_bytes), MAX_PROTOCOL_RESPONSE_BYTES))
+        except (TypeError, ValueError):
+            body_limit = MAX_HTTP_RESPONSE_BYTES
         try:
             status = int(getattr(response, "status_code", 0) or 0)
         except (TypeError, ValueError):
@@ -926,7 +963,7 @@ class SafeTypedTools:
                     chunk = chunk.encode("utf-8", "replace")
                 else:
                     chunk = bytes(chunk)
-                remaining = MAX_HTTP_RESPONSE_BYTES - len(body)
+                remaining = body_limit - len(body)
                 if remaining <= 0:
                     truncated = True
                     break
@@ -940,9 +977,9 @@ class SafeTypedTools:
             if isinstance(content, str):
                 content = content.encode("utf-8", "replace")
             content = bytes(content or b"")
-            if len(content) > MAX_HTTP_RESPONSE_BYTES:
+            if len(content) > body_limit:
                 truncated = True
-                content = content[:MAX_HTTP_RESPONSE_BYTES]
+                content = content[:body_limit]
             body.extend(content)
         try:
             declared = int(response_headers.get("content-length", ""))
@@ -980,6 +1017,7 @@ class SafeTypedTools:
         headers: Mapping[str, str],
         data: Optional[bytes],
         timeout: float,
+        max_body_bytes: int = MAX_HTTP_RESPONSE_BYTES,
     ) -> tuple[int, dict[str, str], Optional[str], bytes, bool]:
         client_kwargs = {
             "proxy": cfg.proxy_url,
@@ -1004,9 +1042,11 @@ class SafeTypedTools:
             stream = getattr(client, "stream", None)
             if callable(stream):
                 with stream(method, url, headers=headers, content=data) as response:
-                    return self._extract_http_response(response)
+                    return self._extract_http_response(
+                        response, max_body_bytes=max_body_bytes
+                    )
             response = client.request(method, url, headers=headers, content=data)
-            return self._extract_http_response(response)
+            return self._extract_http_response(response, max_body_bytes=max_body_bytes)
         except SafeToolError:
             raise
         except Exception as exc:  # noqa: BLE001 - never leak raw headers/secrets
@@ -1139,6 +1179,295 @@ class SafeTypedTools:
             "bytes": len(body_bytes),
             "truncated": truncated,
         }
+
+    # ------------------------------------------------------------------
+    # Deterministic protocol exposure scanner (delegates to discovery)
+    # ------------------------------------------------------------------
+    def _impl_protocol_scan(
+        self,
+        target: Any = None,
+        urls: Any = None,
+    ) -> dict[str, Any]:
+        raw_urls = _collect_urls(target, urls, label="target", max_items=MAX_TARGETS)
+
+        cfg: Optional[ActiveGrantConfig] = None
+        clean_urls: list[str] = []
+        for raw_url in raw_urls:
+            cfg, clean = self._authorize_active_inputs([raw_url], method="GET")
+            clean_urls.extend(clean)
+        if cfg is None:
+            raise SafeToolError("at least one target URL is required", code="invalid_arguments", status=400)
+
+        try:
+            safe_harbor = _parse_http_headers(
+                cfg.safe_harbor_headers,
+                label="safe-harbor headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+        except SafeToolError as exc:
+            raise SafeToolError(
+                f"active grant safe-harbor headers invalid: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not safe_harbor:
+            raise SafeToolError(
+                "active grant requires non-empty safe_harbor_headers",
+                code="invalid_grant",
+                status=403,
+            )
+        harbor_lower = {name.lower() for name in safe_harbor}
+
+        if not isinstance(self.scope, Mapping) or not self.scope:
+            raise SafeToolError(
+                "active tool denied: missing or invalid scope authorization",
+                code="missing_scope",
+                status=403,
+            )
+        try:
+            scope_dict = dict(self.scope)
+            scope_guard.validate_scope(scope_dict)
+            key = scope_guard.program_key(scope_dict)
+            platform, handle = key.split(":", 1)
+            evaluated_assets = scope_guard.eligible_assets(scope_dict)
+            verified_at = scope_guard.parse_time(scope_dict.get("verified_at"), "scope.verified_at")
+            try:
+                scope_hash = scope_guard.scope_hash(scope_dict)
+            except (TypeError, ValueError):
+                scope_hash = ""
+            summary = ProgramSummary(
+                platform=platform,
+                handle=handle,
+                name=str(scope_dict.get("program_name") or ""),
+                program_url=str(scope_dict.get("program_url") or ""),
+                policy_url=str(scope_dict.get("policy_url") or ""),
+                submission_state="open",
+                offers_bounties=True,
+                has_live_surface=True,
+                updated_at=verified_at,
+            )
+            program_assets = tuple(
+                ScopeAsset(
+                    platform=platform,
+                    program_handle=handle,
+                    asset_type="http",
+                    identifier=str(asset["origin"]),
+                    origin=str(asset["origin"]),
+                    paths=tuple(asset.get("paths") or ()),
+                    excluded_paths=tuple(asset.get("excluded_paths") or ()),
+                    bounty_eligible=True,
+                )
+                for asset in evaluated_assets
+            )
+            raw_rate_limits = scope_dict.get("rate_limits")
+            program = ProgramDetail(
+                summary=summary,
+                policy_evidence=str(scope_dict.get("policy_evidence") or ""),
+                cash_paying=True,
+                cash_bounty_verified=True,
+                allow_active_testing=True,
+                rate_limits=dict(raw_rate_limits) if isinstance(raw_rate_limits, Mapping) else {},
+                required_headers=dict(safe_harbor),
+                assets=program_assets,
+                verified_at=verified_at,
+                scope_hash=scope_hash,
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            raise SafeToolError(
+                f"scope authorization invalid for protocol scan: {exc}",
+                code="scope_denied",
+                status=403,
+            ) from exc
+
+        def adapter_fetcher(
+            url: str,
+            *,
+            method: str = "GET",
+            headers: Optional[Mapping[str, str]] = None,
+            body: Any = None,
+            timeout: float = 12,
+        ) -> tuple[int, dict[str, str], str]:
+            raw_url = str(url or "").strip()
+            if not isinstance(method, str):
+                raise SafeToolError(
+                    "protocol scanner requested an invalid HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+            clean_method = method.strip().upper()
+            if clean_method not in _SAFE_HTTP_METHODS:
+                raise SafeToolError(
+                    f"protocol scanner requested unsupported HTTP method {method!r}",
+                    code="scope_denied",
+                    status=403,
+                )
+            # Revalidate the active grant (including its expiry) on every request so
+            # a long paced scan cannot keep sending after it lapses.
+            live_cfg = self._require_grant_config()
+            try:
+                live_cfg.validate_target_url(raw_url)
+            except ToolSafetyError as exc:
+                raise SafeToolError(
+                    f"active grant denied protocol scan request: {exc}",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            try:
+                scope_guard.authorize(scope_dict, raw_url, now=self._now, method=clean_method)
+            except (ValueError, TypeError) as exc:
+                # ProtocolScanner normalizes directory bases by stripping the trailing
+                # slash, so its base-relative probes can request a path prefix without
+                # the slash (e.g. "/api" for the granted "/api/"). Retry the equivalent
+                # slash-terminated in-scope directory URL only when both scope and grant
+                # authorize that actual request URL; otherwise fail closed.
+                alt_url = ""
+                try:
+                    parsed_request = urllib.parse.urlsplit(raw_url)
+                    if parsed_request.path and not parsed_request.path.endswith("/"):
+                        alt_url = urllib.parse.urlunsplit(
+                            (
+                                parsed_request.scheme,
+                                parsed_request.netloc,
+                                parsed_request.path + "/",
+                                parsed_request.query,
+                                "",
+                            )
+                        )
+                except ValueError:
+                    alt_url = ""
+                alt_authorized = False
+                if alt_url and alt_url != raw_url:
+                    try:
+                        live_cfg.validate_target_url(alt_url)
+                        scope_guard.authorize(scope_dict, alt_url, now=self._now, method=clean_method)
+                        alt_authorized = True
+                    except (ToolSafetyError, ValueError, TypeError):
+                        alt_authorized = False
+                if not alt_authorized:
+                    raise SafeToolError(
+                        f"scope denied protocol scan request: {exc}",
+                        code="scope_denied",
+                        status=403,
+                    ) from exc
+                raw_url = alt_url
+
+            request_headers = _parse_http_headers(
+                headers,
+                label="protocol scanner headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+            merged_headers = {
+                name: value
+                for name, value in request_headers.items()
+                if name.lower() not in harbor_lower
+            }
+            merged_headers.update(safe_harbor)
+
+            if body is None:
+                data: Optional[bytes] = None
+            elif isinstance(body, bytes):
+                data = body
+            elif isinstance(body, bytearray):
+                data = bytes(body)
+            elif isinstance(body, str):
+                try:
+                    data = body.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise SafeToolError(
+                        "protocol scanner request body is not valid UTF-8",
+                        code="invalid_arguments",
+                        status=400,
+                    ) from exc
+            else:
+                raise SafeToolError(
+                    "protocol scanner request body must be text or bytes",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            if data is not None and len(data) > MAX_HTTP_BODY_BYTES:
+                raise SafeToolError(
+                    f"protocol scanner request body exceeds max size ({MAX_HTTP_BODY_BYTES} bytes)",
+                    code="size_limit",
+                    status=413,
+                )
+
+            try:
+                timeout_value = float(timeout if timeout is not None else 12)
+            except (TypeError, ValueError):
+                timeout_value = 12.0
+            if not math.isfinite(timeout_value) or timeout_value <= 0:
+                timeout_value = 12.0
+            timeout_value = min(max(timeout_value, MIN_HTTP_TIMEOUT_SECONDS), MAX_HTTP_TIMEOUT_SECONDS)
+
+            self._pace(live_cfg, [raw_url])
+            try:
+                status, response_headers, _location, body_bytes, _truncated = self._http_send(
+                    cfg=live_cfg,
+                    method=clean_method,
+                    url=raw_url,
+                    headers=merged_headers,
+                    data=data,
+                    timeout=timeout_value,
+                    max_body_bytes=MAX_PROTOCOL_RESPONSE_BYTES,
+                )
+            except SafeToolError as exc:
+                # One probe's transport failure must not discard findings from other
+                # probes. Authorization denials still propagate and fail closed.
+                if exc.code in {"timeout", "proxy_error", "connection_error", "request_error"}:
+                    return 0, {}, ""
+                raise
+            return status, response_headers, body_bytes.decode("utf-8", "replace")
+
+        from bounty_hunter.discovery.protocol_scanner import ProtocolScanner
+
+        scanner = ProtocolScanner(http_fetcher=adapter_fetcher, throttle_seconds=0.0)
+
+        findings: list[dict[str, Any]] = []
+        seen_dedup: set[str] = set()
+        truncated_findings = False
+        for url in clean_urls:
+            allow_post = False
+            try:
+                self._authorize_active_inputs([url], method="POST")
+                allow_post = True
+            except SafeToolError:
+                allow_post = False
+            raw_findings = scanner.scan(url, program=program, allow_post=allow_post)
+            if isinstance(raw_findings, (str, bytes)) or not isinstance(raw_findings, (list, tuple)):
+                raise SafeToolError(
+                    "protocol scanner returned an unsupported findings result",
+                    code="sdk_error",
+                    status=500,
+                )
+            for raw_finding in raw_findings:
+                if not isinstance(raw_finding, Mapping):
+                    continue
+                item = _redact_json_value(_json_safe(dict(raw_finding)))
+                if not isinstance(item, dict):
+                    item = {"value": item}
+                dedup_key = item.get("dedup_key")
+                if isinstance(dedup_key, str) and dedup_key:
+                    if dedup_key in seen_dedup:
+                        continue
+                    seen_dedup.add(dedup_key)
+                if len(findings) >= MAX_FINDINGS_RETURNED:
+                    truncated_findings = True
+                    break
+                findings.append(item)
+            if truncated_findings:
+                break
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "tool": "protocol_scan",
+            "targets": clean_urls,
+            "scanned": len(clean_urls),
+            "findings": findings,
+            "findings_count": len(findings),
+        }
+        if truncated_findings:
+            result["findings_truncated"] = True
+        return result
 
     # ------------------------------------------------------------------
     # Active SDK tools
@@ -1887,6 +2216,20 @@ class SafeTypedTools:
             **kwargs,
         )
 
+    def protocol_scan(
+        self,
+        target: Any = None,
+        urls: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "protocol_scan",
+            self._impl_protocol_scan,
+            target=target,
+            urls=urls,
+            **kwargs,
+        )
+
     def list_files(
         self,
         path: Any = ".",
@@ -2215,6 +2558,28 @@ SAFE_TYPED_TOOL_DEFINITIONS: tuple[ToolDef, ...] = (
                 },
             },
             "required": ["url"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="protocol_scan",
+        description=(
+            "Run deterministic protocol exposure probes (GraphQL introspection, OpenAPI/Swagger exposure, "
+            "RFC 9116 security.txt, OIDC/OAuth well-known discovery, security headers/cookies) against "
+            "in-scope URLs through the scope proxy and safe-harbor headers. Requires a valid owner active "
+            "grant and scope authorization."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "In-scope base URL."},
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_TARGETS,
+                    "description": "Optional list of in-scope base URLs.",
+                },
+            },
             "additionalProperties": False,
         },
     ),
