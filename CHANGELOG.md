@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Add an authorization-gated source remediation workflow
+  (`bounty_hunter.security.remediation` and `bounty-hunter remediate`):
+  owner-approved grants bound to a finding, full pinned commit, allowed paths,
+  test command allowlist, branch, and expiry; verified `fix_guard` packets are
+  applied to a temporary clone, regression tests must fail before and pass
+  after the patch inside an offline sandbox, and only verified patch/test files
+  are committed on a `cybersnipe/...` branch. Dry-run is the default; pushing
+  and opening a GitHub PR require explicit grant flags plus `--apply` and
+  refuse existing remote branches, force-pushes, symlinks, path escapes, and
+  test-time repository tampering. Includes a deterministic stateful web
+  scenario engine (`stateful_scenarios`) plus scope/grant-gated typed
+  `stateful_scenario` and `browser_job` agent tools for multi-step auth/OAuth
+  chains, multi-tenant business logic, bounded race probes, and authenticated
+  browser inspection; adds companion skills for those bug classes, an isolated
+  exploit-lab runbook, and [advanced testing protocols](docs/ADVANCED_TESTING.md).
 - Add scope-gated deterministic protocol-depth exposure probes
   (`ProtocolScanner` and the typed `protocol_scan` agent tool) for GraphQL
   introspection, OpenAPI/Swagger specs, RFC 9116 `security.txt`, OIDC/OAuth

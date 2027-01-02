@@ -42,6 +42,8 @@ EXPECTED_TOOLS = {
     "edit_file",
     "http_request",
     "protocol_scan",
+    "stateful_scenario",
+    "browser_job",
     "list_files",
     "move_file",
     "delete_file",

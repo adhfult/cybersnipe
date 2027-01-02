@@ -69,7 +69,13 @@ enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
   `protocol_scan` probes (GraphQL introspection, OpenAPI/Swagger exposure,
   RFC 9116 `security.txt`, OIDC/OAuth well-known discovery, security
   headers/cookies) using the same proxy, safe-harbor headers, pacing, and
-  scope-gated (opt-in) POST handling, contained `list_files`, and
+  scope-gated (opt-in) POST handling, scope- and grant-gated `browser_job`
+  inspection (extract policy, collect endpoints, inspect DOM, verify client
+  sink; `submit`/draft-staging actions are denied), deterministic
+  `stateful_scenario` execution for multi-step auth/session/OAuth chains,
+  multi-tenant checks, and bounded race probes with per-identity jars,
+  redacted evidence, and per-request grant/scope/proxy revalidation, contained
+  `list_files`, and
   case-root-confined `move_file`/`delete_file` with protected-path filtering.
   Active tools fail closed without an active scope grant; static tools are
   confined under the case directory with symlink/traversal rejection and

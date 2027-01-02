@@ -36,6 +36,11 @@ from bounty_hunter.discovery.protocol_scanner import (
     ProtocolScanner,
 )
 from bounty_hunter.discovery.scope_diff_sniper import ScopeDiffSniper
+from bounty_hunter.discovery.stateful_scenarios import (
+    ScenarioValidationError,
+    StatefulScenarioEngine,
+    parse_scenario,
+)
 
 __all__ = [
     "AdvisoryCandidate",
@@ -58,11 +63,14 @@ __all__ = [
     "RepoSweepReport",
     "SECURITY_TXT_PATHS",
     "SECURITY_WORDS",
+    "ScenarioValidationError",
     "ScopeDiffSniper",
+    "StatefulScenarioEngine",
     "TAKEOVER_FINGERPRINTS",
     "UnifiedASTSweeper",
     "assess_repo_fixability",
     "compute_composite_ev",
     "extract_diff_files_and_symbols",
     "is_security_commit",
+    "parse_scenario",
 ]

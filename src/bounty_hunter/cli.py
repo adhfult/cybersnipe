@@ -2765,6 +2765,55 @@ def _run_field_trial(args: argparse.Namespace) -> int:
         return _field_trial_error("field-trial operation failed", as_json)
 
 
+def _run_remediation(args: argparse.Namespace) -> int:
+    from bounty_hunter.security import remediation
+
+    as_json = bool(getattr(args, "json", False))
+    try:
+        grant = remediation.load_grant_file(args.grant)
+        workflow = remediation.RemediationWorkflow()
+        outcome = workflow.run(
+            args.finding,
+            grant,
+            apply=bool(getattr(args, "apply", False)),
+            output_dir=getattr(args, "output", None),
+        )
+    except remediation.RemediationError as exc:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "stage": exc.stage,
+                        "error": "remediation_denied",
+                        "message": str(exc),
+                    }
+                )
+            )
+        else:
+            print(f"remediation failed at {exc.stage}: {exc}", file=sys.stderr)
+        return 1
+    except OSError:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "remediation_io_error"}))
+        else:
+            print("remediation failed: local I/O error", file=sys.stderr)
+        return 1
+    payload = {"ok": True, **outcome.to_dict()}
+    if as_json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        print(f"finding: {outcome.finding_id}")
+        print(f"commit: {outcome.commit_sha}")
+        print(f"branch: {outcome.head_branch}")
+        print(f"before/after: {outcome.before_exit_code}/{outcome.after_exit_code}")
+        if outcome.pr_url:
+            print(f"pr: {outcome.pr_url}")
+        elif outcome.dry_run:
+            print("mode: dry-run (no push or PR)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bounty-hunter",
@@ -3204,6 +3253,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ft_validate.add_argument("--record", required=True, help="Local record JSON path")
     p_ft_validate.add_argument("--json", action="store_true")
 
+    p_remediate = sub.add_parser(
+        "remediate",
+        help="Clone an authorized repo, verify a fix packet offline, commit, and optionally push/PR",
+    )
+    p_remediate.add_argument("--finding", required=True, help="Finding directory containing fix.json/fix.patch/fix-test")
+    p_remediate.add_argument("--grant", required=True, help="Owner-approved remediation grant JSON")
+    p_remediate.add_argument("--apply", action="store_true", help="Push/open a PR when the grant explicitly permits it")
+    p_remediate.add_argument("--output", help="Write remediation-report.json into this directory")
+    p_remediate.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -3220,6 +3279,8 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "field_trial_command", None) is None:
             parser.parse_args(["field-trial", "--help"])
         return _run_field_trial(args)
+    if cmd == "remediate":
+        return _run_remediation(args)
     env_ws = _default_workspace(getattr(args, "workspace", None))
     try:
         load_workspace_env(env_ws)
