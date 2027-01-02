@@ -603,10 +603,10 @@ GO_LIVE_SCOPE_LINES = (
     "targets or use active-testing methods.",
     "Active online testing also needs an owner-approved grant under state/active-testing/ "
     "matching the program, platform, hosts, assets, methods and rate limits: either an "
-    "unexpired grant (72 hours maximum) or a persistent grant derived from "
-    "BLANKET_APPROVAL.json with no expiry. Revoke persistent blanket approval immediately "
-    "by deleting BLANKET_APPROVAL.json, setting owner_approved: false, or setting "
-    "revoked: true / revoked_at.",
+    "unexpired grant (72 hours maximum) or persistent approval in BLANKET_APPROVAL.json "
+    "(no expiry). If no grant exists, the Go live page creates BLANKET_APPROVAL.json in "
+    "one step after your acknowledgement (GET/HEAD, 0.2 RPS); revoke it immediately by "
+    "deleting the file or setting owner_approved: false / revoked: true / revoked_at.",
     "A working loopback scope proxy socket and sandbox are required. Missing, "
     "stale, ambiguous, paused, non-paying or out-of-scope authorization fails closed.",
     "Public report submission is never automatic: every report still needs "
@@ -921,6 +921,15 @@ def go_live_overview(status) -> dict:
             700,
         ),
         "acknowledgement_required": bool(guide.get("acknowledgement_required", True)),
+        "persistent_approval_present": bool(
+            guide.get("persistent_approval_present")
+            or _mapping(guide.get("paths")).get("blanket_approval_present")
+        ),
+        "persistent_approval_valid": bool(guide.get("persistent_approval_valid")),
+        "can_create_persistent_approval": bool(
+            guide.get("can_create_persistent_approval")
+        ),
+        "one_click_setup_available": bool(guide.get("one_click_setup_available")),
         "read_only": guide.get("read_only") is not False,
         "network_io": bool(guide.get("network_io")) if available else False,
         "error": error,
@@ -950,6 +959,8 @@ def go_live_result_summary(result) -> dict:
             parts.append("active testing on")
         elif active is False:
             parts.append("active testing off")
+        if result.get("persistent_approval_created") is True:
+            parts.append("persistent approval created")
         if cron_paused is True:
             parts.append("schedules paused")
         elif cron_paused is False:
@@ -963,6 +974,7 @@ def go_live_result_summary(result) -> dict:
         "error": error,
         "enabled": result.get("enabled") is True,
         "unpause_cron_requested": result.get("unpause_cron_requested") is True,
+        "persistent_approval_created": result.get("persistent_approval_created") is True,
         "dispatch_enabled": dispatch if type(dispatch) is bool else None,
         "active_testing_enabled": active if type(active) is bool else None,
         "cron_paused": cron_paused if type(cron_paused) is bool else None,
@@ -978,6 +990,10 @@ def go_live_signature(status) -> dict:
         "status": overview["status"],
         "active_testing_evaluated": overview["active_testing_evaluated"],
         "active_testing_requires_grant": overview["active_testing_requires_grant"],
+        "can_create_persistent_approval": overview["can_create_persistent_approval"],
+        "one_click_setup_available": overview["one_click_setup_available"],
+        "persistent_approval_present": overview["persistent_approval_present"],
+        "persistent_approval_valid": overview["persistent_approval_valid"],
         "dispatch_enabled": overview["dispatch_enabled"],
         "active_testing_enabled": overview["active_testing_enabled"],
         "cron_paused": overview["cron_paused"],

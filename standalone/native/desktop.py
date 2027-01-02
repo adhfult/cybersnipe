@@ -3090,6 +3090,10 @@ class Desktop:
             "paths": [],
             "owner_approval_reminder": "Confirm written authorization and owner approval for every live target.",
             "acknowledgement_required": True,
+            "persistent_approval_present": False,
+            "persistent_approval_valid": False,
+            "can_create_persistent_approval": False,
+            "one_click_setup_available": False,
             "read_only": True,
             "network_io": False,
             "error": message,
@@ -3121,23 +3125,40 @@ class Desktop:
             return False
         if not bool(getattr(self, "_go_live_acknowledged", False)):
             return False
-        if not (overview.get("available") and overview.get("ready")):
+        if not overview.get("available"):
             return False
-        if (bool(getattr(self, "_go_live_opt_in_active", False))
-                and not bool(overview.get("active_testing_evaluated"))):
+        opt_active = bool(getattr(self, "_go_live_opt_in_active", False))
+        if opt_active and not bool(overview.get("active_testing_evaluated")):
             return False
-        return True
+        if overview.get("ready"):
+            return True
+        return bool(
+            opt_active
+            and overview.get("can_create_persistent_approval")
+            and not overview.get("persistent_approval_present")
+        )
 
     def _go_live_hint(self, overview, can_enable):
         if can_enable:
+            if (isinstance(overview, dict) and not overview.get("ready")
+                    and overview.get("can_create_persistent_approval")):
+                return (
+                    "One-click setup: Enable live hunting will create a persistent "
+                    "BLANKET_APPROVAL.json approval with safe defaults (GET/HEAD, 0.2 RPS, "
+                    "no expiry, revocable immediately) and then enable live hunting."
+                )
             return "Ready to enable with the selected options."
         if not isinstance(overview, dict) or not overview.get("available"):
             return "Readiness checks must report before live hunting can be enabled."
-        if not overview.get("ready"):
-            return "Resolve every blocker before enabling live hunting."
         if (bool(getattr(self, "_go_live_opt_in_active", False))
                 and not overview.get("active_testing_evaluated")):
             return "Re-check readiness with active testing selected before enabling."
+        if not overview.get("ready"):
+            if overview.get("can_create_persistent_approval"):
+                return "Confirm written authorization and owner approval to use one-click setup."
+            if overview.get("persistent_approval_present") and not overview.get("persistent_approval_valid"):
+                return "Persistent approval is invalid or revoked; fix or remove it before enabling."
+            return "Resolve every blocker before enabling live hunting."
         if not bool(getattr(self, "_go_live_acknowledged", False)):
             return "Confirm written authorization and owner approval to enable."
         return "Not ready to enable."
@@ -3219,6 +3240,9 @@ class Desktop:
                 enable_dispatch=True,
                 allow_active_testing=bool(getattr(self, "_go_live_opt_in_active", False)),
                 unpause_cron=bool(getattr(self, "_go_live_opt_in_cron", False)),
+                create_persistent_approval=bool(
+                    getattr(self, "_go_live_opt_in_active", False)
+                ),
             )
         except Exception as error:
             result = {"ok": False, "enabled": False,
@@ -3229,7 +3253,12 @@ class Desktop:
         self._go_live_result = result
         if result.get("ok") is True:
             self._go_live_acknowledged = False
-            self._set_note("Live hunting enabled with your explicit acknowledgement.")
+            if result.get("persistent_approval_created"):
+                self._set_note(
+                    "Live hunting enabled; persistent blanket approval created and revocable immediately."
+                )
+            else:
+                self._set_note("Live hunting enabled with your explicit acknowledgement.")
         else:
             self._set_note(_error_text(result.get("error"), "Live hunting could not be enabled."))
         self._go_live_refresh_status()
@@ -3316,8 +3345,9 @@ class Desktop:
         self.label(state_card, str(overview.get("owner_approval_reminder") or ""),
                    13, self.amber, "bold", justify="left", wraplength=760).pack(anchor="w", pady=(12, 0))
         self.label(state_card,
-                   "Read-only view: opening this page never enables live hunting or creates scopes, "
-                   "grants, proxies or dispatch markers.",
+                   "Opening this page is read-only. Pressing Enable live hunting after your explicit "
+                   "acknowledgement can create the persistent blanket approval and update config "
+                   "and dispatch markers; it never creates scopes or proxies.",
                    12, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(8, 0))
 
         scope_card = self._card(inner)
@@ -3375,11 +3405,12 @@ class Desktop:
         self.surface.heading(self, opt_card, "Live hunting opt-in", "sliders")
         self.label(opt_card,
                    "Safe workspace defaults stay off until you explicitly acknowledge authorization and "
-                   "press Enable. Enabling updates pipeline config and the dispatch marker through the "
-                   "audited helper; it never creates scopes, grants, proxies or owner approval. "
-                   "Persistent blanket approval (BLANKET_APPROVAL.json) has no expiry and is revoked "
-                   "immediately by deleting it, setting owner_approved: false, or setting revoked: true. "
-                   "Public report submission always needs independent review and per-report approval.",
+                   "press Enable. If active testing has no grant yet, Enable can create the persistent "
+                   "BLANKET_APPROVAL.json approval automatically with safe defaults (GET/HEAD, 0.2 RPS, "
+                   "no expiry) and then update pipeline config and the dispatch marker through the "
+                   "audited helper. It never creates scopes or proxies, and never approves public report "
+                   "submission. Revoke persistent approval immediately by deleting BLANKET_APPROVAL.json "
+                   "or setting owner_approved: false / revoked: true / revoked_at.",
                    13, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(0, 8))
         if result_summary:
             self.label(opt_card, str(result_summary.get("message") or ""), 13,
@@ -3407,7 +3438,7 @@ class Desktop:
         ).pack(anchor="w", pady=(2, 0))
         self._checkbox(
             opt_card,
-            "Turn on active online testing by default when enabled (still requires a valid grant or persistent blanket approval)",
+            "Turn on active online testing by default when enabled (one-click setup creates persistent BLANKET_APPROVAL.json if no grant exists)",
             opt_active_var, wraplength=740,
             command=lambda: self._go_live_option_changed("opt_in_active"),
         ).pack(anchor="w", pady=(6, 0))

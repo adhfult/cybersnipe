@@ -19,10 +19,15 @@ This module adds explicit operator operations on top of those existing gates:
 * :func:`enable_live_hunting` / :func:`disable_live_hunting` -- atomic,
   fail-closed, audited config/marker changes. Enabling requires the operator's
   explicit ``acknowledge_authorized_scope=True`` acknowledgement and a clean
-  preflight; disabling restores safe defaults and is idempotent.
+  preflight; with explicit ``create_persistent_approval=True`` it may also write
+  the owner's persistent ``BLANKET_APPROVAL.json`` when active testing has no
+  grant yet (one-click setup). Disabling restores safe defaults and is
+  idempotent.
+* :func:`create_persistent_blanket_approval` -- explicit owner action that
+  creates the persistent blanket approval file with safe defaults and audit.
 
 This module never contacts a target, never opens or connects to a socket,
-never creates or approves an active-testing grant, never submits a report, and
+never approves public report submission, never creates scopes or proxies, and
 never writes secrets to reports, backups, or the audit log.
 """
 
@@ -59,6 +64,9 @@ MAX_AUDIT_ACTIONS = 50
 MAX_MESSAGE_CHARS = 400
 MAX_REMEDIATION_CHARS = 500
 
+DEFAULT_PERSISTENT_MAX_RPS = 0.2
+DEFAULT_PERSISTENT_METHODS = ("GET", "HEAD")
+
 OWNER_APPROVAL_REMINDER = (
     "Real-target testing requires your own written authorization and explicit owner "
     "approval for every in-scope target. Active testing also requires a valid "
@@ -66,8 +74,9 @@ OWNER_APPROVAL_REMINDER = (
     "grant (<=72h lifetime) or a persistent grant derived from BLANKET_APPROVAL.json "
     "(no expiry; revocable immediately by deleting the file, setting owner_approved: false, "
     "or setting revoked: true / revoked_at). Preflight and this guide never create, renew, "
-    "approve, revoke, or bypass authorization. A green preflight is necessary, not "
-    "permission by itself."
+    "approve, revoke, or bypass authorization. Only an explicit owner action (Go-live "
+    "setup or go-live --create-persistent-approval) writes the persistent blanket file. "
+    "A green preflight is necessary, not permission by itself."
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -241,11 +250,24 @@ def _read_regular_bytes(path: Path, limit: int = MAX_JSON_BYTES) -> bytes:
     return data
 
 
-def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
-    """Write a private regular file atomically, refusing symlink destinations."""
+def _atomic_write_private(
+    path: Path,
+    data: bytes,
+    mode: int = 0o600,
+    *,
+    exclusive: bool = False,
+) -> None:
+    """Write a private regular file atomically, refusing symlink destinations.
+
+    With ``exclusive=True`` the destination must not already exist: it is
+    reserved with ``O_CREAT|O_EXCL`` before the atomic replace so concurrent
+    creators fail closed instead of overwriting an existing approval file.
+    """
     path = Path(path)
     info = _lstat(path)
     if info is not None:
+        if exclusive:
+            raise ValueError("refusing to overwrite existing file")
         if stat.S_ISLNK(info.st_mode):
             raise ValueError("refusing symlink destination")
         if not stat.S_ISREG(info.st_mode):
@@ -253,6 +275,41 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
     parent_info = _lstat(path.parent)
     if parent_info is not None and stat.S_ISLNK(parent_info.st_mode):
         raise ValueError("refusing symlink directory")
+
+    reserved_info = None
+    if exclusive:
+        reserve_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            reserve_fd = os.open(path, reserve_flags, mode)
+        except FileExistsError as exc:
+            raise ValueError("refusing to overwrite existing file") from exc
+        try:
+            reserved_info = os.fstat(reserve_fd)
+            _apply_fd_mode(reserve_fd, mode)
+        except Exception:
+            try:
+                os.close(reserve_fd)
+            except OSError:
+                pass
+            try:
+                current = _lstat(path)
+                if (
+                    reserved_info is not None
+                    and current is not None
+                    and _same_open_file(reserved_info, current)
+                ):
+                    os.unlink(path)
+            except OSError:
+                pass
+            raise
+        os.close(reserve_fd)
+
     token = os.urandom(8).hex()
     temp = path.with_name(f".{path.name}.tmp-{token}")
     flags = (
@@ -275,7 +332,14 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
         os.close(fd)
         fd = None
         latest = _lstat(path)
-        if latest is not None:
+        if exclusive:
+            if (
+                latest is None
+                or reserved_info is None
+                or not _same_open_file(reserved_info, latest)
+            ):
+                raise ValueError("destination changed while creating file")
+        elif latest is not None:
             if stat.S_ISLNK(latest.st_mode):
                 raise ValueError("refusing symlink destination")
             if not stat.S_ISREG(latest.st_mode):
@@ -291,6 +355,13 @@ def _atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
             os.unlink(temp)
         except OSError:
             pass
+        if exclusive and reserved_info is not None:
+            try:
+                current = _lstat(path)
+                if current is not None and _same_open_file(reserved_info, current):
+                    os.unlink(path)
+            except OSError:
+                pass
         raise
 
 
@@ -2313,12 +2384,43 @@ def readiness_guide(
         in str(grant_check.get("detail", "")).lower()
     )
 
+    blanket_present = bool(paths.get("blanket_approval_present"))
+    blanket_valid = False
+    if blanket_present:
+        try:
+            active_grant.load_blanket_approval(workspace=root, now=now_dt)
+            blanket_valid = True
+        except Exception:
+            blanket_valid = False
+    grant_file_present = False
+    if grant_path is None and isinstance(paths.get("grant"), str) and paths["grant"]:
+        grant_file_present = os.path.lexists(paths["grant"])
+    other_blockers = [
+        str(check.get("name", ""))
+        for check in report.checks
+        if isinstance(check, Mapping)
+        and not bool(check.get("ok"))
+        and str(check.get("severity", "")) == "blocker"
+        and check.get("name") != "active_grant"
+    ]
+    can_create_persistent = bool(
+        grant_required
+        and not blanket_present
+        and grant_path is None
+        and not grant_file_present
+        and isinstance(grant_check, Mapping)
+        and not bool(grant_check.get("ok"))
+        and not other_blockers
+    )
+
     enable_command = (
         f"bounty-hunter go-live --workspace {shlex.quote(str(root))} "
         "--acknowledge-authorized-scope"
     )
     if active_testing:
         enable_command += " --active-testing"
+    if can_create_persistent:
+        enable_command += " --create-persistent-approval"
     if scope_path is not None:
         resolved_scope = paths.get("scope") or _resolve_input_path(root, scope_path)
         enable_command += f" --scope-path {shlex.quote(str(resolved_scope))}"
@@ -2330,6 +2432,12 @@ def readiness_guide(
         acknowledgement_action = (
             "Confirm written authorization/owner approval for every live target, then "
             f"explicitly run: {enable_command}"
+        )
+    elif can_create_persistent:
+        acknowledgement_action = (
+            "Confirm written authorization/owner approval for every live target, then press "
+            "Enable live hunting in the desktop Go-live page or explicitly run: "
+            f"{enable_command}"
         )
     else:
         acknowledgement_action = (
@@ -2358,6 +2466,22 @@ def readiness_guide(
         if isinstance(step, Mapping)
         and step.get("check") != "authorization_acknowledgement"
     ]
+    if can_create_persistent:
+        next_steps.append(
+            {
+                "priority": "setup",
+                "severity": "info",
+                "check": "one_click_persistent_approval",
+                "action": _sanitize_text(
+                    "One-click setup can create the persistent "
+                    f"{active_grant.BLANKET_APPROVAL_NAME} approval (GET/HEAD at "
+                    f"{DEFAULT_PERSISTENT_MAX_RPS:g} RPS, no expiry, revocable immediately) "
+                    "and enable live hunting after your explicit acknowledgement in the "
+                    "desktop Go-live page or with --create-persistent-approval.",
+                    MAX_REMEDIATION_CHARS,
+                ),
+            }
+        )
     next_steps.append(
         {
             "priority": "acknowledgement",
@@ -2386,6 +2510,10 @@ def readiness_guide(
         "steps": steps,
         "paths": paths,
         "paths_checked": _flatten_paths_checked(paths),
+        "persistent_approval_present": blanket_present,
+        "persistent_approval_valid": blanket_valid,
+        "can_create_persistent_approval": can_create_persistent,
+        "one_click_setup_available": bool(report.ready or can_create_persistent),
         "owner_approval_reminder": _sanitize_text(OWNER_APPROVAL_REMINDER, 700),
         "owner_approval_required": True,
         "acknowledgement_required": True,
@@ -2481,6 +2609,194 @@ def _real_workspace(root: Path) -> None:
         raise ValueError("workspace path must be a directory")
 
 
+def _persistent_blanket_document(
+    *,
+    now: datetime,
+    max_requests_per_second: Any = DEFAULT_PERSISTENT_MAX_RPS,
+    default_methods: Any = None,
+    allowed_programs: Any = None,
+    notes: str = "Owner-approved persistent live hunting via Go-live setup.",
+) -> dict[str, Any]:
+    """Build and locally validate a persistent blanket approval document."""
+    if isinstance(max_requests_per_second, bool) or not isinstance(
+        max_requests_per_second, (int, float)
+    ):
+        raise ValueError("max_requests_per_second must be a number > 0 and <= 1")
+    rps = float(max_requests_per_second)
+    if not math.isfinite(rps) or rps <= 0 or rps > 1.0:
+        raise ValueError("max_requests_per_second must be > 0 and <= 1")
+    methods_raw = (
+        list(default_methods)
+        if default_methods is not None
+        else list(DEFAULT_PERSISTENT_METHODS)
+    )
+    try:
+        methods = active_grant._validate_methods(methods_raw)
+    except active_grant.GrantError as exc:
+        raise ValueError(str(exc)) from exc
+    allowed: list[str] | None = None
+    if allowed_programs is not None:
+        if isinstance(allowed_programs, str) or not isinstance(allowed_programs, (list, tuple)):
+            raise ValueError("allowed_programs must be a nonempty list of program keys or omitted")
+        allowed = []
+        for item in allowed_programs:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("allowed_programs entries must be nonempty strings")
+            allowed.append(item.strip().lower())
+        if not allowed:
+            raise ValueError("allowed_programs must be a nonempty list or omitted")
+    doc: dict[str, Any] = {
+        "owner_approved": True,
+        "persistent": True,
+        "approved_at": _iso(now),
+        "max_requests_per_second": rps,
+        "default_methods": methods,
+        "notes": _sanitize_text(notes, MAX_MESSAGE_CHARS),
+    }
+    if allowed is not None:
+        doc["allowed_programs"] = allowed
+    return doc
+
+
+def create_persistent_blanket_approval(
+    workspace: Path | str,
+    *,
+    acknowledge_authorized_scope: bool = False,
+    now: datetime | str | None = None,
+    max_requests_per_second: Any = DEFAULT_PERSISTENT_MAX_RPS,
+    default_methods: Any = None,
+    allowed_programs: Any = None,
+    notes: str = "Owner-approved persistent live hunting via Go-live setup.",
+    append_audit: bool = True,
+) -> dict[str, Any]:
+    """Explicitly create ``BLANKET_APPROVAL.json`` for persistent live testing.
+
+    This is an owner write action, never called by read-only guidance or any
+    autonomous workflow. It requires ``acknowledge_authorized_scope=True``,
+    refuses to overwrite an existing blanket file (valid or not), writes the
+    new file atomically with mode 0600, validates it with the live loader, and
+    records an audit entry. Defaults are intentionally narrow (GET/HEAD at
+    0.2 RPS, no expiry, no program allowlist so future live targets are covered)
+    and are immediately revocable by deletion or the usual revoked fields.
+    """
+    root = Path(workspace).expanduser()
+    now_dt = _coerce_now(now)
+    path = active_grant.blanket_approval_path(root)
+    audit_path = _audit_path(root)
+
+    def failure(error: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "created": False,
+            "path": str(path),
+            "blanket_approval": active_grant.BLANKET_APPROVAL_NAME,
+            "error": _sanitize_text(error),
+            "audit_path": str(audit_path),
+            "at": _iso(now_dt),
+            "read_only": False,
+            "network_io": False,
+        }
+
+    if acknowledge_authorized_scope is not True:
+        return failure(
+            "explicit acknowledgement required: pass acknowledge_authorized_scope=True after "
+            "confirming written authorization for every live target"
+        )
+    try:
+        _real_workspace(root)
+        if active_grant.blanket_approval_present(root):
+            try:
+                loaded = active_grant.load_blanket_approval(workspace=root, now=now_dt)
+            except Exception as exc:
+                return failure(
+                    f"existing {active_grant.BLANKET_APPROVAL_NAME} is invalid or revoked; "
+                    f"refusing to overwrite it: {exc}"
+                )
+            return {
+                "ok": True,
+                "created": False,
+                "already_present": True,
+                "path": str(path),
+                "blanket_approval": active_grant.BLANKET_APPROVAL_NAME,
+                "owner_approved": True,
+                "persistent": True,
+                "approved_at": loaded["approved_at"],
+                "max_requests_per_second": loaded["max_requests_per_second"],
+                "default_methods": loaded["default_methods"],
+                "allowed_programs": loaded["allowed_programs"],
+                "notes": loaded.get("notes", ""),
+                "audit_path": str(audit_path),
+                "at": _iso(now_dt),
+                "read_only": False,
+                "network_io": False,
+            }
+        _check_state_and_marker(root)
+        _check_audit_destination(root)
+        document = _persistent_blanket_document(
+            now=now_dt,
+            max_requests_per_second=max_requests_per_second,
+            default_methods=default_methods,
+            allowed_programs=allowed_programs,
+            notes=notes,
+        )
+        _ensure_private_chain(root, "state", "active-testing", mode=0o700)
+        if active_grant.blanket_approval_present(root):
+            return failure(
+                f"{active_grant.BLANKET_APPROVAL_NAME} appeared while preparing setup; "
+                "retry and review the existing file"
+            )
+        payload = (
+            json.dumps(document, indent=2, sort_keys=False, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        _atomic_write_private(path, payload, 0o600, exclusive=True)
+        try:
+            loaded = active_grant.load_blanket_approval(workspace=root, now=now_dt)
+            if append_audit:
+                _append_audit(
+                    root,
+                    {
+                        "action": "persistent_approval",
+                        "at": _iso(now_dt),
+                        "ok": True,
+                        "path": str(path),
+                        "owner_approved": True,
+                        "persistent": True,
+                        "max_requests_per_second": loaded["max_requests_per_second"],
+                        "default_methods": list(loaded["default_methods"]),
+                        "allowed_programs": loaded["allowed_programs"],
+                    },
+                    now=now_dt,
+                )
+        except Exception:
+            try:
+                _remove_regular_file(path)
+            except Exception:
+                pass
+            raise
+        return {
+            "ok": True,
+            "created": True,
+            "already_present": False,
+            "path": str(path),
+            "blanket_approval": active_grant.BLANKET_APPROVAL_NAME,
+            "owner_approved": True,
+            "persistent": True,
+            "approved_at": loaded["approved_at"],
+            "max_requests_per_second": loaded["max_requests_per_second"],
+            "default_methods": loaded["default_methods"],
+            "allowed_programs": loaded["allowed_programs"],
+            "notes": loaded.get("notes", ""),
+            "audit_path": str(audit_path),
+            "at": _iso(now_dt),
+            "read_only": False,
+            "network_io": False,
+        }
+    except Exception as exc:
+        return failure(
+            str(exc) if isinstance(exc, ValueError) else "persistent blanket approval creation failed"
+        )
+
+
 def _read_config_text(root: Path) -> tuple[Path, bytes, str]:
     pipe_path = _pipeline_config_path(root)
     original = _read_regular_bytes(pipe_path, MAX_CONFIG_BYTES)
@@ -2542,8 +2858,19 @@ def enable_live_hunting(
     scope_path: Path | str | None = None,
     grant_path: Path | str | None = None,
     unpause_cron: bool = False,
+    create_persistent_approval: bool = False,
+    persistent_max_requests_per_second: Any = DEFAULT_PERSISTENT_MAX_RPS,
+    persistent_default_methods: Any = None,
+    persistent_allowed_programs: Any = None,
 ) -> dict[str, Any]:
-    """Explicitly enable live hunting (dispatch and/or active testing), fail closed."""
+    """Explicitly enable live hunting (dispatch and/or active testing), fail closed.
+
+    When ``create_persistent_approval=True`` and active testing is requested
+    with no grant yet, an explicit acknowledgement also creates the persistent
+    ``BLANKET_APPROVAL.json`` with safe defaults (one-click setup). The file is
+    created transactionally: if preflight or enablement still fails, it is
+    removed again. Existing blanket files are never overwritten.
+    """
     root = Path(workspace).expanduser()
     now_dt = _coerce_now(now)
     preflight = _build_preflight(
@@ -2568,6 +2895,101 @@ def enable_live_hunting(
             "no live capability requested (enable_dispatch and allow_active_testing are both false)",
             now=now_dt,
         )
+
+    created_blanket_path: Path | None = None
+    persistent_created = False
+    if (
+        create_persistent_approval
+        and allow_active_testing
+        and not preflight.ready
+        and grant_path is None
+        and not active_grant.blanket_approval_present(root)
+    ):
+        active_grant_check = next(
+            (
+                check
+                for check in preflight.checks
+                if isinstance(check, Mapping) and check.get("name") == "active_grant"
+            ),
+            None,
+        )
+        active_grant_blocked = bool(
+            isinstance(active_grant_check, Mapping)
+            and not active_grant_check.get("ok")
+            and str(active_grant_check.get("severity", "")) == "blocker"
+        )
+        other_blockers = [
+            check
+            for check in preflight.checks
+            if isinstance(check, Mapping)
+            and not check.get("ok")
+            and str(check.get("severity", "")) == "blocker"
+            and check.get("name") != "active_grant"
+        ]
+        existing_grant_file = False
+        if active_grant_blocked and not other_blockers:
+            try:
+                readiness_paths = _readiness_paths(
+                    root, scope_path=scope_path, grant_path=None
+                )
+                grant_candidate = readiness_paths.get("grant")
+                existing_grant_file = bool(
+                    isinstance(grant_candidate, str)
+                    and grant_candidate
+                    and os.path.lexists(grant_candidate)
+                )
+            except Exception:
+                existing_grant_file = True
+        if existing_grant_file:
+            return _enable_failure(
+                root,
+                preflight,
+                "existing active-testing grant file is invalid, expired, revoked, or "
+                "mismatched; fix or remove it before one-click persistent approval setup",
+                now=now_dt,
+            )
+        if active_grant_blocked and not other_blockers:
+            creation = create_persistent_blanket_approval(
+                root,
+                acknowledge_authorized_scope=True,
+                now=now_dt,
+                max_requests_per_second=persistent_max_requests_per_second,
+                default_methods=persistent_default_methods,
+                allowed_programs=persistent_allowed_programs,
+                append_audit=False,
+            )
+            if not creation.get("ok"):
+                return _enable_failure(
+                    root,
+                    preflight,
+                    str(creation.get("error") or "persistent blanket approval creation failed"),
+                    now=now_dt,
+                )
+            if creation.get("created") is True:
+                created_blanket_path = Path(str(creation.get("path")))
+                persistent_created = True
+            preflight = _build_preflight(
+                root,
+                now=now_dt,
+                scope_path=scope_path,
+                grant_path=grant_path,
+                require_active_testing=bool(allow_active_testing),
+            )
+            if not preflight.ready:
+                if created_blanket_path is not None:
+                    try:
+                        _remove_regular_file(created_blanket_path)
+                    except Exception:
+                        pass
+                    created_blanket_path = None
+                    persistent_created = False
+                return _enable_failure(
+                    root,
+                    preflight,
+                    "preflight blocked: fix all blockers before enabling live hunting",
+                    now=now_dt,
+                )
+
     if not preflight.ready:
         return _enable_failure(
             root,
@@ -2642,6 +3064,12 @@ def enable_live_hunting(
             "backup": backup_rel,
             "preflight": _preflight_summary(preflight),
         }
+        if persistent_created:
+            entry["persistent_approval"] = {
+                "created": True,
+                "path": str(active_grant.blanket_approval_path(root)),
+                "approval_source": active_grant.BLANKET_APPROVAL_NAME,
+            }
         _append_audit(root, entry, now=now_dt)
     except Exception as exc:
         if pipe_path is not None and original_config is not None:
@@ -2652,6 +3080,13 @@ def enable_live_hunting(
                 marker_existed,
                 original_marker,
             )
+        if created_blanket_path is not None:
+            try:
+                _remove_regular_file(created_blanket_path)
+            except Exception:
+                pass
+            created_blanket_path = None
+            persistent_created = False
         return _enable_failure(
             root,
             preflight,
@@ -2659,7 +3094,7 @@ def enable_live_hunting(
             now=now_dt,
         )
 
-    return {
+    result = {
         "ok": True,
         "enabled": True,
         "dispatch_enabled": dispatch_enabled,
@@ -2671,8 +3106,15 @@ def enable_live_hunting(
         "backup_path": str(backup_path) if backup_path is not None else None,
         "audit_path": str(audit_path),
         "preflight": preflight.to_dict(),
+        "persistent_approval_created": bool(persistent_created),
+        "persistent_approval_path": (
+            str(active_grant.blanket_approval_path(root))
+            if (persistent_created or active_grant.blanket_approval_present(root))
+            else None
+        ),
         "at": _iso(now_dt),
     }
+    return result
 
 
 def disable_live_hunting(
