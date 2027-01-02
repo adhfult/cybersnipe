@@ -63,7 +63,18 @@ Scene art falls back to PIL when `rsvg-convert` is unavailable.
 ```sh
 python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop-full
 (cd dist/desktop-full && sha256sum -c SHA256SUMS)
+python3 -m tools.smoke_desktop dist/desktop-full
+python3 -m tools.smoke_desktop dist/desktop-full --execute-linux
 ```
+
+`tools/smoke_desktop.py` validates the checksum manifest, deterministic
+`build-metadata.json`, architecture headers and embedded payloads without
+network access or executing binaries. `--execute-linux` additionally extracts
+the verified Linux archive into a private temporary home and runs the packaged
+`--self-test` and `--help`. Detached signing and verification with
+`tools/desktop_release.py` are described in
+[STANDALONE.md](STANDALONE.md#rebuild-the-five-downloads); checksums alone are
+not publisher authentication.
 
 `--fetch` also fetches the pinned Lightpanda binaries and license for
 Linux/macOS targets and the pinned Chromium Headless Shell archive for Windows
@@ -192,17 +203,20 @@ fixtures. Setup downloads the interpreter and locked tools where needed.
 | Trigger | Jobs run | Coverage |
 | --- | ---: | --- |
 | Pull request | 4 | Credential scan, Linux offline tests and Windows recovery smoke test on Python 3.13, plus the required aggregate check |
-| Push to main or Monday schedule | 1 | Credential scan of the checkout and reachable history, including merges |
+| Push to main | 4 | Credential scan, Linux offline tests and Windows recovery smoke test on Python 3.13, plus the required aggregate check |
+| Monday schedule | 1 | Credential scan of the checkout and reachable history, including merges |
 | Manual run or push of a `v*` tag | 14 | Credential scan, Linux release verification, macOS and Windows recovery tests on Python 3.11 through 3.14, plus the aggregate check |
 
-The credential scan also tests detection with a staged fixture. On a PR,
-`bash tools/check_offline.sh --tests-only` runs the Linux tests without
-building the maintenance wheel or running the final release audit.
-**CyberSnipe release checks** requires all three prerequisite jobs to succeed.
-A green PR check alone is insufficient for promotion. Before releasing, run
-**Actions → Offline maintenance → Run workflow** on the candidate revision
-or verify its version tag run. Confirm that the full matrix passed on that
-exact commit. These checks neither publish artifacts nor use operator credentials.
+The credential scan also tests detection with a staged fixture and runs on
+every trigger. On a PR or push to main, `bash tools/check_offline.sh
+--tests-only` runs the Linux tests without building the maintenance wheel or
+running the final release audit. **CyberSnipe release checks** requires all
+three prerequisite jobs to succeed on pull requests, pushes to main, manual
+runs and tags. A green single-version check alone is insufficient for
+promotion. Before releasing, run **Actions → Offline maintenance → Run
+workflow** on the candidate revision or verify its version tag run. Confirm
+that the full matrix passed on that exact commit. These checks neither publish
+artifacts nor use operator credentials.
 
 ### Detached approval signatures
 

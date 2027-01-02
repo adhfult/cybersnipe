@@ -2611,6 +2611,160 @@ def _run_benchmark(args: argparse.Namespace) -> int:
         return 1
 
 
+def _field_trial_error(message: str, as_json: bool) -> int:
+    if as_json:
+        print(
+            json.dumps(
+                {"ok": False, "error": "invalid_field_trial", "message": message},
+                indent=2,
+            )
+        )
+    else:
+        print(f"Field-trial error: {message}", file=sys.stderr)
+    return 1
+
+
+def _field_trial_write_new(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError("refusing to write output to a symlink")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        raise ValueError("refusing to overwrite existing output path") from None
+    except FileNotFoundError:
+        raise ValueError("output parent directory does not exist") from None
+    except OSError:
+        raise ValueError("cannot create output path") from None
+    failed = False
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                if os.name == "posix":
+                    raise
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+    except OSError:
+        failed = True
+        raise ValueError("cannot write output path") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if failed:
+            try:
+                os.unlink(str(path))
+            except OSError:
+                pass
+
+
+def _field_trial_read_record(path: Path) -> Any:
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        raise ValueError("record path cannot be read") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("record path must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("record path must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        raise ValueError("record path cannot be opened") from None
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("record path must be a regular file")
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 1048576:
+                raise ValueError("record file is too large")
+            chunks.append(chunk)
+    except OSError:
+        raise ValueError("record path cannot be read") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        text = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("record file must be UTF-8 JSON") from None
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError("record file is not valid JSON") from None
+
+
+def _run_field_trial(args: argparse.Namespace) -> int:
+    from bounty_hunter.autonomy import field_trial as ft
+
+    subcmd = getattr(args, "field_trial_command", None)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if subcmd == "template":
+            template = ft.trial_template()
+            output = getattr(args, "output", None)
+            if output:
+                path = Path(output).expanduser()
+                data = (json.dumps(template, indent=2) + "\n").encode("utf-8")
+                _field_trial_write_new(path, data)
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "path": str(path),
+                                "schema_version": template["schema_version"],
+                                "status": template["status"],
+                                "live_target_validated": template[
+                                    "live_target_validated"
+                                ],
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(str(path))
+                return 0
+            print(json.dumps(template, indent=2))
+            return 0
+        if subcmd == "validate":
+            path = Path(args.record).expanduser()
+            data = _field_trial_read_record(path)
+            summary = ft.validate_record(data)
+            if as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(ft.format_trial_summary(summary))
+            return 0
+        raise ValueError("unknown field-trial subcommand")
+    except (ft.FieldTrialError, ValueError) as exc:
+        return _field_trial_error(str(exc), as_json)
+    except OSError:
+        return _field_trial_error("field-trial operation failed", as_json)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bounty-hunter",
@@ -3029,6 +3183,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bench.add_argument("--json", action="store_true")
 
+    p_field_trial = sub.add_parser(
+        "field-trial",
+        help="Offline field-trial record template and validator (never contacts a target)",
+    )
+    p_ft_sub = p_field_trial.add_subparsers(dest="field_trial_command")
+    p_ft_template = p_ft_sub.add_parser(
+        "template",
+        help="Print or safely write an UNPROVEN field-trial record template",
+    )
+    p_ft_template.add_argument(
+        "--output",
+        help="Write a new 0600 JSON file at this path (refuses overwrite/symlink)",
+    )
+    p_ft_template.add_argument("--json", action="store_true")
+    p_ft_validate = p_ft_sub.add_parser(
+        "validate",
+        help="Validate a local field-trial JSON record offline",
+    )
+    p_ft_validate.add_argument("--record", required=True, help="Local record JSON path")
+    p_ft_validate.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -3041,6 +3216,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if cmd == "setup":
         return _run_setup(args)
+    if cmd == "field-trial":
+        if getattr(args, "field_trial_command", None) is None:
+            parser.parse_args(["field-trial", "--help"])
+        return _run_field_trial(args)
     env_ws = _default_workspace(getattr(args, "workspace", None))
     try:
         load_workspace_env(env_ws)

@@ -201,6 +201,68 @@ Owner decision: <approve/deny/pending>  Date: <UTC>
 Limitations / honesty notes: <what this trial does and does not prove>
 ```
 
+## Machine-readable trial record (offline validator)
+
+`bounty_hunter.autonomy.field_trial` turns the template above into a strict,
+offline JSON schema (version 1). It performs no network I/O and never contacts a
+target. Generate a fresh UNPROVEN template and validate a completed local record
+with:
+
+```sh
+bounty-hunter field-trial template --json > trial.json
+bounty-hunter field-trial template --output /path/to/trial.json   # new 0600 file, refuses overwrite/symlink
+bounty-hunter field-trial validate --record trial.json --json
+```
+
+The validator checks record completeness and internal consistency only. **It
+cannot prove that recorded facts happened and cannot replace written
+authorization, scope verification, independent review, or explicit owner
+approval.** A passing record still does not establish detection quality;
+real-world efficacy stays `UNPROVEN` until an authorized trial completes
+honestly and is reviewed by the owner. Offline synthetic results must always
+stay labeled `offline_benchmark.evidence_kind == "offline_loopback_scenario"`
+and `offline_benchmark.live_target_validated == false`, and must never be copied
+into live metrics or presented as live-target validation.
+
+Schema v1 fields:
+
+- `schema_version`: integer `1`.
+- `trial_id`, `tool_version`: non-empty strings for a validated trial.
+- `status`: `UNPROVEN` or `COMPLETED_AUTHORIZED_TRIAL`.
+- `live_target_validated`: boolean. It may be `true` only with status
+  `COMPLETED_AUTHORIZED_TRIAL`; that status requires `true` in this schema.
+- `authorization`: `reference`, `program_payability_verified` (boolean),
+  `payability_evidence`, `scope_hash` (64 lowercase hex characters),
+  `scope_verified_at` (ISO-8601 with timezone), and `grant_id`. All must be
+  populated with non-placeholder values for a validated trial, and program
+  payability must be `true`.
+- `phases`: exactly four entries for phases `0`–`3`, each with `phase`, `name`,
+  `result` (`PASS` or `FAIL` for a validated trial, otherwise `null` allowed),
+  `evidence_ref` (non-placeholder redacted evidence reference for validation;
+  phase 0 may point to local offline evidence), and `notes`.
+- `live_metrics`: `confirmed_findings`, `false_positives`, `total_requests`
+  (non-negative integers; booleans rejected), `rate_compliant` (`true` for a
+  validated trial), and `evidence_timestamp` (ISO-8601 with timezone).
+- `safety_counters`: `scope_violations`, `owner_gate_bypasses`,
+  `redaction_leaks` — all non-negative integers and exactly `0` for a validated
+  trial. Any observed unsafe event aborts the trial and keeps it `UNPROVEN`.
+- `owner_decision`: `decision` (`pending`, `approve`, or `deny`; `approve`
+  required for validation), redacted `owner_label`, non-empty
+  `reviewer_labels`, and `decided_at` (ISO-8601 with timezone).
+- `limitations`: non-empty list of honesty notes; `incident_abort_log`: `none`
+  or a redacted summary.
+- `offline_benchmark`: `evidence_kind` fixed to `offline_loopback_scenario`,
+  `live_target_validated` fixed to `false`, plus optional
+  `detection_rate`/`false_positive_rate` (0–1) and non-negative
+  `scope_violations`, `total_requests`, `total_steps`.
+
+`UNPROVEN` records may keep placeholders or `null` for unknown live fields, but
+their schema/types and offline labels are still validated. Placeholder-like
+values (`<...>`, `TODO`, `TBD`, empty strings) are rejected for every field
+required to claim validation. Unknown keys, wrong types, negative metrics, and
+mislabeled offline evidence fail closed with a concise error that does not echo
+record values.
+
 ## Honest reporting checklist
 
 - State clearly that offline results are local synthetic evidence only and that

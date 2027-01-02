@@ -20,6 +20,10 @@ from tools.build_admin import sources
 from tools.export_bundle import ROOT, release_files
 
 NATIVE = "standalone/native/"
+METADATA_NAME = "build-metadata.json"
+METADATA_SCHEMA = 1
+PROJECT_NAME = "cybersnipe-desktop-beta"
+SOURCE_NAMES = ("release.sha256", "uv.lock", NATIVE + "runtimes.json")
 TARGETS = {
     "win64": ("windows", "amd64", "Windows-x64.exe"),
     "winarm": ("windows", "arm64", "Windows-ARM64.exe"),
@@ -27,6 +31,74 @@ TARGETS = {
     "macarm": ("darwin", "arm64", "Mac-Apple-Silicon.zip"),
     "linux": ("linux", "amd64", "Linux-x64.tar.gz"),
 }
+VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[0-9A-Za-z.+-]*)?")
+
+
+def expected_artifact(target):
+    """Return the stable output filename for a target."""
+    if target not in TARGETS:
+        raise ValueError("unknown build target")
+    return "CyberSnipe-Beta-" + TARGETS[target][2]
+
+
+def artifact_record(path):
+    """Read a built artifact once and return its deterministic size/digest record."""
+    data = path.read_bytes()
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def source_digests(files):
+    """Hash the reviewed manifest, lock and pinned runtime descriptions."""
+    digests = {}
+    for name in SOURCE_NAMES:
+        data = files.get(name)
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError(f"missing reviewed source bytes: {name}")
+        digests[name] = hashlib.sha256(bytes(data)).hexdigest()
+    return digests
+
+
+def build_metadata(files, version, artifacts):
+    """Create deterministic provenance without timestamps or self-references."""
+    if not isinstance(version, str) or not VERSION_RE.fullmatch(version):
+        raise ValueError("invalid build version")
+    if not isinstance(artifacts, dict) or not artifacts:
+        raise ValueError("no target artifacts")
+    if set(artifacts) - set(TARGETS):
+        raise ValueError("unknown target artifact")
+    records = {}
+    for target in TARGETS:
+        if target not in artifacts:
+            continue
+        record = artifacts[target]
+        if (not isinstance(record, dict) or set(record) != {"bytes", "sha256"}
+                or not isinstance(record["bytes"], int) or isinstance(record["bytes"], bool)
+                or record["bytes"] < 0 or not isinstance(record["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+            raise ValueError("invalid artifact record")
+        records[expected_artifact(target)] = {"bytes": record["bytes"], "sha256": record["sha256"]}
+    return {
+        "schema": METADATA_SCHEMA,
+        "project": PROJECT_NAME,
+        "version": version,
+        "artifacts": records,
+        "sources": source_digests(files),
+    }
+
+
+def encode_metadata(metadata):
+    """Encode metadata as stable UTF-8 JSON."""
+    return (json.dumps(metadata, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_build_manifest(output, checks, files, version, artifacts):
+    """Write build-metadata.json and SHA256SUMS including the metadata digest."""
+    metadata = encode_metadata(build_metadata(files, version, artifacts))
+    (output / METADATA_NAME).write_bytes(metadata)
+    lines = list(checks)
+    lines.append(f"{hashlib.sha256(metadata).hexdigest()}  {METADATA_NAME}\n")
+    (output / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
+    return metadata
 
 
 def checked(cache, name, item, fetch):
@@ -417,15 +489,18 @@ def main():
         tmp_path = Path(tmp)
         go_root = pinned_go(compiler, tmp_path / "toolchain", lock["go"])
         app["notices/Go.txt"] = (go_root / "LICENSE").read_bytes()
+        selected = set(args.target or TARGETS)
         checks = []
-        for target in args.target or TARGETS:
+        artifacts = {}
+        for target in [name for name in TARGETS if name in selected]:
             runtime = checked(cache, target+".tar.gz", lock[target], args.fetch)
             notices = checked(cache, target+".tar.zst", lock[target]["licenses"], args.fetch)
             extras = runtime_extras(cache, target, lock[target], args.fetch)
             result = build_target(tmp_path / target, target, files, runtime, notices, app, logo, version, output, go_root, extras)
             print(result.strip(), flush=True)
             checks.append(result)
-        (output/"SHA256SUMS").write_text("".join(checks))
+            artifacts[target] = artifact_record(output / expected_artifact(target))
+        write_build_manifest(output, checks, files, version, artifacts)
 
 
 if __name__ == "__main__":

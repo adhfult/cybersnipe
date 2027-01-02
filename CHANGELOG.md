@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Add deterministic desktop build provenance (`build-metadata.json`) and
+  detached OpenSSH signing/verification with `tools/desktop_release.py`, plus
+  an offline structural verifier and isolated Linux smoke runner at
+  `tools/smoke_desktop.py`.
+- Validate authorized field-trial records offline with
+  `bounty-hunter field-trial template|validate`, keeping unproven or unsafe
+  records from being reported as live-target validated.
+- Run the single-version Linux offline tests and Windows recovery smoke test on
+  pushes to `main`, with the aggregate release check required for PRs, main
+  pushes, manual runs and tags.
+- Collect unreachable Tk widget, image and variable cycles on the main thread
+  after GUI tests so background test servers cannot trigger Tk finalizers from
+  worker threads.
 - Add opt-in goal-driven autonomy ([docs/AUTONOMY.md](docs/AUTONOMY.md)): a
   code-owned stop engine and `hunt` loop, operator inbox with parking and
   steering, methodology skill runbooks, workspace memory, context compaction

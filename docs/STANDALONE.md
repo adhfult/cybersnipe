@@ -424,6 +424,7 @@ CyberSnipe-Beta-Mac-Intel.zip
 CyberSnipe-Beta-Mac-Apple-Silicon.zip
 CyberSnipe-Beta-Linux-x64.tar.gz
 SHA256SUMS
+build-metadata.json
 ```
 
 | Computer | Expected filename | Start |
@@ -441,10 +442,27 @@ Windows). Keep the original download
 separate from personal data.
 Verify the downloads against `SHA256SUMS` with
 `(cd dist/desktop-full && sha256sum -c SHA256SUMS)` or use the checksum from
-the sender. These beta builds have no trusted publisher signature or Apple
-notarization. If the system blocks the download or launch, stop and report the
-warning. Leave security controls enabled. Some Linux hosts restrict running
-temporary files.
+the sender. `SHA256SUMS` covers the five artifacts and `build-metadata.json`;
+the metadata records the schema and version, each built target's artifact name,
+size and SHA-256 digest, and the reviewed `release.sha256`, `uv.lock` and
+`standalone/native/runtimes.json` SHA-256 digests. Checksums alone are not
+publisher authentication, and this repository ships no production signing key.
+If a maintainer signs the release out of band, also require the detached
+`SHA256SUMS.sig` and verify it with a separately provisioned, trusted
+allowed-signers file that was not supplied inside the download:
+
+```sh
+python3 -I tools/desktop_release.py verify dist/desktop-full \
+  --signers "$TRUSTED_SIGNERS" --identity "$RELEASE_SIGNER"
+```
+
+The verifier checks the OpenSSH signature in the
+`cybersnipe-desktop-release` namespace, requires exactly the five full desktop
+artifacts plus `build-metadata.json`, and checks every digest, size and regular
+non-symlink file without executing binaries, extracting archives or using the
+network. These beta builds have no Apple notarization. If the system blocks the
+download or launch, stop and report the warning. Leave security controls
+enabled. Some Linux hosts restrict running temporary files.
 
 ### Full beta capabilities
 
@@ -606,6 +624,8 @@ Scene art falls back to PIL when `rsvg-convert` is unavailable. These are build 
 ```sh
 python3 -m tools.build_native --cache ../desktop-cache --fetch --output dist/desktop-full
 (cd dist/desktop-full && sha256sum -c SHA256SUMS)
+python3 -m tools.smoke_desktop dist/desktop-full
+python3 -m tools.smoke_desktop dist/desktop-full --execute-linux
 ```
 
 Choose a cache outside the checkout for shared builds. `--fetch` also fetches
@@ -619,8 +639,31 @@ mismatch fails the build.
 Use a fresh output folder and optionally select targets with `--target`
 (`win64`, `winarm`, `mac`, `macarm`, `linux`). The builder takes application
 sources from the release manifest. The output directory must contain the five
-`CyberSnipe-Beta-*` artifacts and `SHA256SUMS`.
-The launcher checks the embedded payload digest before extracting it to a
+`CyberSnipe-Beta-*` artifacts, `build-metadata.json` and `SHA256SUMS`; a signed
+release also has `SHA256SUMS.sig`. For a partial `--target` build,
+`build-metadata.json` and `SHA256SUMS` contain only the targets built in that
+invocation.
+
+Signing is a separate maintainer action on a trusted workstation with a
+private key stored outside the repository. None is shipped or created here.
+Provision a separate trusted allowed-signers file and distribute the signer
+identity and public key out of band; never trust a signers file supplied only
+with the download. The signer validates every checksum and metadata record
+before signing, refuses an existing signature, and does not print or copy the
+key:
+
+```sh
+python3 -I tools/desktop_release.py sign dist/desktop-full \
+  --key "$RELEASE_KEY" --identity "$RELEASE_SIGNER"
+python3 -I tools/desktop_release.py verify dist/desktop-full \
+  --signers "$TRUSTED_SIGNERS" --identity "$RELEASE_SIGNER"
+```
+
+Verification defaults to the strict full five-artifact release; use
+`--allow-subset` only for an intentional partial `--target` build. For
+disposable testing only, `--test` (`--test-only`) uses the
+`cybersnipe-desktop-test` namespace and identity and must never be used for a
+production release. The launcher checks the embedded payload digest before extracting it to a
 fresh temporary directory and starting the isolated interpreter.
 Bundled licenses, including the Lightpanda AGPL-3.0 notice on Linux and macOS
 and the Chromium Headless Shell BSD-3-Clause and third-party notices on
