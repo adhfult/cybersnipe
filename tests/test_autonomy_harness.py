@@ -218,6 +218,41 @@ class NativeHarnessAutonomyTests(unittest.TestCase):
         self.assertEqual(items[0].status, "open")
         self.assertNotEqual(getattr(items[0], "decision", None), "approve")
 
+    def test_online_autonomy_prompt_injects_rules_and_cues(self) -> None:
+        router = _FakeRouter(
+            [
+                Completion(content="done", model="mock", provider="mock", family="llama_cpp")
+            ]
+        )
+        harness = NativeHarness(router=router, sandbox_factory=_FakeSandbox)
+        req = WorkerRequest(
+            task_id="task-rules-1",
+            case_id="c1",
+            role="researcher",
+            prompt="Hunt online inside the active grant.",
+            case_dir=self.case_dir,
+            workspace_dir=self.ws,
+        )
+        outcome = asyncio.run(harness.execute(req))
+        self.assertEqual(outcome.status, "completed")
+        system = router.calls[0]["messages"][0].content
+        self.assertIn("Security-check methodology rules", system)
+        self.assertIn("web-authorization-differential", system)
+        self.assertIn("without waiting for per-request approval", system)
+        cues = harness._playbook_cue_suffix(
+            {"url": "https://app.example.test/api"},
+            "JSESSIONID=abc com.alibaba.fastjson.JSONException",
+            {"playbook_cues_enabled": True},
+        )
+        self.assertIn("METHODOLOGY CUES", cues)
+        self.assertIn("fastjson-deserialization", cues)
+        disabled = harness._playbook_cue_suffix(
+            {"url": "https://app.example.test/api"},
+            "JSESSIONID=abc com.alibaba.fastjson.JSONException",
+            {"playbook_cues_enabled": False},
+        )
+        self.assertEqual(disabled, "")
+
 
 if __name__ == "__main__":
     unittest.main()

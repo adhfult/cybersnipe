@@ -404,6 +404,261 @@ class AutonomyCliTests(unittest.TestCase):
         self.assertIn("false_positive_rate", data)
         self.assertIn("cost_per_confirmed_usd", data)
 
+    def test_benchmark_cli_methodology_offline_labels(self) -> None:
+        rc, out, _ = _run_cli(
+            ["benchmark", "--workspace", str(self.ws), "--methodology", "--json"]
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["metadata"]["evidence_kind"], "offline_loopback_scenario")
+        self.assertFalse(data["metadata"]["live_target_validated"])
+        self.assertTrue(data["metadata"]["loopback_only"])
+        self.assertEqual(data["scenario_count"], 9)
+        self.assertEqual(data["failed_scenarios"], 0)
+        self.assertEqual(data["detection_rate"], 1.0)
+        self.assertEqual(data["false_positive_rate"], 0.0)
+        self.assertGreaterEqual(data["requests"], 1)
+
+        rc, text_out, _ = _run_cli(
+            ["benchmark", "--workspace", str(self.ws), "--methodology"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("live_target_validated: false", text_out)
+        self.assertIn("evidence_kind: offline_loopback_scenario", text_out)
+        self.assertIn("9/9 scenarios passed", text_out)
+
+    def test_fp_cli_roundtrip_redacts_secrets(self) -> None:
+        finding_path = self.ws / "finding.json"
+        secret = "ghp_" + "Z" * 24
+        finding_path.write_text(
+            json.dumps(
+                {
+                    "title": "Public directory IDOR exposes records",
+                    "summary": "Public directory IDOR exposes records already visible to anyone",
+                    "asset": "app.example.test",
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, _ = _run_cli(["fp", "catalog", "--workspace", str(self.ws), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out)["catalog"]), 14)
+
+        rc, out, _ = _run_cli(
+            [
+                "fp",
+                "scan",
+                "--workspace",
+                str(self.ws),
+                "--finding",
+                str(finding_path),
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        scan = json.loads(out)
+        self.assertTrue(scan["ok"])
+        self.assertIn("public_or_shared_data", {m["id"] for m in scan["matches"]})
+
+        rc, out, _ = _run_cli(
+            [
+                "fp",
+                "record",
+                "--workspace",
+                str(self.ws),
+                "--finding",
+                str(finding_path),
+                "--reason",
+                f"public data token={secret}",
+                "--category",
+                "public_or_shared_data",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        recorded = json.loads(out)
+        self.assertTrue(recorded["ok"])
+        self.assertNotIn(secret, out)
+        self.assertIn("redacted", recorded["entry"]["reason"].lower())
+        for path in (self.ws / "memory").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+
+        rc, out, _ = _run_cli(
+            ["fp", "list", "--workspace", str(self.ws), "--limit", "5", "--json"]
+        )
+        self.assertEqual(rc, 0)
+        entries = json.loads(out)["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertNotIn(secret, out)
+
+        rc, out, _ = _run_cli(
+            [
+                "fp",
+                "lookup",
+                "--workspace",
+                str(self.ws),
+                "--query",
+                "Public directory IDOR",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(json.loads(out)["matches"]), 1)
+
+        rc, out, _ = _run_cli(
+            ["fp", "scan", "--workspace", str(self.ws), "--json"]
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_evaluate_cli_local_evaluators_offline(self) -> None:
+        response_path = self.ws / "response.json"
+        response_path.write_text(
+            json.dumps(
+                {
+                    "status": 200,
+                    "url": "https://app.example.test/api/profile",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": json.dumps({"records": [{"id": 1, "public": True}]}),
+                    "public_markers": ["public"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, _ = _run_cli(
+            [
+                "evaluate",
+                "response",
+                "--input",
+                str(response_path),
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        result = json.loads(out)
+        self.assertTrue(result["kind"])
+        self.assertIn("fingerprint", result)
+
+        rc, out, _ = _run_cli(
+            [
+                "evaluate",
+                "oauth-redirect",
+                "--url",
+                "https://app.example.test/callback?code=SECRETCODE",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        oauth = json.loads(out)
+        self.assertIn("verdict", oauth)
+        self.assertNotIn("SECRETCODE", out)
+
+        rc, out, _ = _run_cli(
+            [
+                "evaluate",
+                "risky-surfaces",
+                "--text",
+                "endpoint runs subprocess with shell=True",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        risky = json.loads(out)
+        self.assertGreaterEqual(risky["count"], 1)
+        kinds = {s["kind"] for s in risky["surfaces"]}
+        self.assertIn("command_injection", kinds)
+
+        mass_path = self.ws / "mass.json"
+        mass_path.write_text(
+            json.dumps(
+                {
+                    "field_name": "role",
+                    "phase": "privileged",
+                    "status_code": 200,
+                    "response_body": '{"role": "admin"}',
+                    "state_before": {"role": "user"},
+                    "state_after": {"role": "admin"},
+                    "cleanup": {"attempted": True, "ok": True, "detail": "restored role"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        rc, out, _ = _run_cli(
+            ["evaluate", "mass-assignment", "--input", str(mass_path), "--json"]
+        )
+        self.assertEqual(rc, 0)
+        mass = json.loads(out)
+        self.assertEqual(mass["decision"], "reportable")
+
+        tip_path = self.ws / "tip-finding.json"
+        tip_path.write_text(
+            json.dumps({"tip_evidence": {"promotion_decision": "note"}}),
+            encoding="utf-8",
+        )
+        rc, out, _ = _run_cli(
+            ["evaluate", "tip-evidence", "--input", str(tip_path), "--json"]
+        )
+        self.assertEqual(rc, 0)
+        tip = json.loads(out)
+        self.assertFalse(tip["ok"])
+        self.assertTrue(any("promotion_blocked" in e for e in tip["gate_errors"]))
+
+        rc, out, _ = _run_cli(
+            [
+                "evaluate",
+                "signals",
+                "--text",
+                "JSESSIONID=abc com.alibaba.fastjson.JSONException",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        signals = json.loads(out)
+        names = {entry["name"] for entry in signals["signals"]}
+        self.assertIn("java-site", names)
+        self.assertIn("fastjson", names)
+        self.assertTrue(any(cue["playbook_id"] == "fastjson-deserialization" for cue in signals["cues"]))
+
+        rc, out, _ = _run_cli(
+            [
+                "evaluate",
+                "cvss",
+                "--vector",
+                "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "--json",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        cvss_result = json.loads(out)
+        self.assertEqual(cvss_result["score"], 9.8)
+        self.assertEqual(cvss_result["severity"], "critical")
+
+        rc, out, _ = _run_cli(["rules", "list", "--json"])
+        self.assertEqual(rc, 0)
+        listed = json.loads(out)
+        ids = {entry["id"] for entry in listed["rules"]}
+        self.assertIn("web-authorization-differential", ids)
+
+        rc, out, _ = _run_cli(
+            ["rules", "show", "web-authorization-differential", "--json"]
+        )
+        self.assertEqual(rc, 0)
+        shown = json.loads(out)
+        self.assertEqual(shown["id"], "web-authorization-differential")
+        self.assertEqual(len(shown["version"]), 64)
+
+        rc, out, _ = _run_cli(["rules", "validate", "--json"])
+        self.assertEqual(rc, 0)
+        validated = json.loads(out)
+        self.assertTrue(validated["ok"])
+        self.assertGreaterEqual(validated["count"], 6)
+
+        rc, out, _ = _run_cli(["rules", "snapshot", "--category", "Web/Authorization", "--json"])
+        self.assertEqual(rc, 0)
+        snapshot = json.loads(out)
+        self.assertEqual(snapshot["format"], "cybersnipe-security-check-snapshot-1")
+
     def test_pipeline_example_defaults_are_safe(self) -> None:
         yaml_doc = yaml.safe_load(
             (ROOT / "config" / "pipeline.example.yaml").read_text(encoding="utf-8")
@@ -417,6 +672,7 @@ class AutonomyCliTests(unittest.TestCase):
             self.assertFalse(doc["pipeline"]["dispatch_enabled"])
             self.assertTrue(doc["pipeline"]["cron_paused"])
             self.assertFalse(doc["pipeline"]["allow_active_testing_default"])
+            self.assertFalse(doc["pipeline"]["remediation"]["auto_apply"])
             autonomy = doc["autonomy"]
             self.assertFalse(autonomy["enabled"])
             self.assertFalse(autonomy["skills_enabled"])

@@ -176,7 +176,54 @@ def derive_researcher_scope(handoff: dict[str, Any], *, now: datetime | None = N
         })
         if granted.get("rate_limits"):
             scope_out["rate_limits"] = dict(granted["rate_limits"])
+        required_headers = _active_required_headers(granted, scope, selected)
+        if required_headers:
+            scope_out["required_headers"] = required_headers
     return scope_out
+
+
+def _active_required_headers(
+    granted: dict[str, Any],
+    scope: Any,
+    selected: Any,
+) -> dict[str, str]:
+    """Collect validated safe-harbor headers for an active researcher scope.
+
+    The scope proxy and host-side active tools need the program's required
+    identifying headers (for example ``X-Bug-Bounty``). Sources are the owner
+    grant, the Scout scope, and the selected handoff metadata; every supplied
+    value is validated before it can be written into a request head.
+    """
+    merged: dict[str, str] = {}
+    candidates: list[Any] = [
+        granted.get("safe_harbor_headers"),
+        granted.get("headers"),
+        granted.get("required_headers"),
+    ]
+    if isinstance(scope, dict):
+        candidates.append(scope.get("required_headers"))
+    if isinstance(selected, dict):
+        candidates.append(selected.get("required_headers"))
+        candidates.append(selected.get("safe_harbor_headers"))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        _require(isinstance(candidate, dict), "required_headers must be an object")
+        for name, value in candidate.items():
+            _require(
+                isinstance(name, str) and isinstance(value, str),
+                "required_headers must map string to string",
+            )
+            _require(
+                bool(name) and not any(ch in name for ch in ":\r\n ") and len(name) <= 64,
+                f"required_headers name is not a valid header name: {name!r}",
+            )
+            _require(
+                not any(ch in value for ch in "\r\n") and len(value) <= 256,
+                f"required_headers value for {name!r} is not a valid header value",
+            )
+            merged[name] = value
+    return merged
 
 
 def _read_sibling_scope(case_dir: Path) -> dict[str, Any] | None:

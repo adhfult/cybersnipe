@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Add a safety-first autonomous bug-finding hardening suite: deterministic
+  response-semantics classification, a differential authorization harness for
+  IDOR/BOLA/empty-account/list tips, mass-assignment and JSON-merge guardrail
+  checks, stored-rendering benign-marker workflow, CORS actual-response proof,
+  OAuth redirect parser matrix, workflow-integrity manual checklist, and
+  high-risk surface detection-only analysis; add structured tip evidence and a
+  bounded redacted killed-false-positive ledger, stateful multi-identity browser
+  session contexts, and automatic gated remediation request staging from
+  confirmed findings. All safety defaults (fail-closed scope/grant checks,
+  read-only defaults, no autonomous submission, paused/disabled automation)
+  remain unchanged; real-world efficacy remains `UNPROVEN` without an
+  authorized field trial. Once scope and an owner-approved active grant are
+  loaded, the researcher runs online autonomously without per-request
+  approval: live HTTP results carry deterministic response signals and
+  playbook cues, the system prompt injects SHA256-versioned security-check
+  rules, and findings use deterministic CVSS v3.1 base scoring with
+  capability/dubious caps.
 - Add an authorization-gated source remediation workflow
   (`bounty_hunter.security.remediation` and `bounty-hunter remediate`):
   owner-approved grants bound to a finding, full pinned commit, allowed paths,

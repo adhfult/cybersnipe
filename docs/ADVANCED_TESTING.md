@@ -43,6 +43,14 @@ Related docs: [autonomy](AUTONOMY.md), [guided live hunting](LIVE_HUNTING.md),
 |---|---|---|---|---|
 | Scenario runner | Deterministic scenarios against a loopback fixture only | None for local loopback fixtures; live execution would require fresh scope + active grant per request | Loopback binding only; no external network; fixture ids never copied into findings | `offline_loopback_scenario`, `live_target_validated: false` |
 | Browser session contexts | One isolated ephemeral context/jar per identity; default `inspect_and_draft`/`scout` modes | Fresh scope; active-testing grant for `active_test`; full `submit_gate()` + owner approval for `submit` | Dual-layer scope checks on every context; human-action walls halt; no session sharing | Redacted per-identity context trace |
+| Multi-identity browser session manager | `BrowserSessionManager` keeps per-identity isolated contexts (cookies, headers, storage) across pages/jobs, compares identities semantically, cleans up | Same scope/grant gates as browser contexts; no submit mode | Label/redacted references only; no raw cookie or token exposure; bounded steps/timeouts | Redacted identity matrix and per-page semantic summaries |
+| Differential authorization harness | Read-only default; synthetic objects; schema-derived bounded variants (ID swap, missing/empty/malformed/duplicate/nested/array/path-vs-body); rate limited | Fresh scope + owner-approved active grant; mutating methods need explicit grant permission and `read_only=false` | Status alone never promotes; owner-only semantic fields or unowned records for empty account after public/shared explanations ruled out | Compact semantic diff, identity matrix, data-minimization and promotion decision |
+| Response semantics classifier | Local deterministic classification of GraphQL, REST lists, errors, auth-flow, and CORS responses | No network by itself; used inside authorized engines | Compact semantic summary by default; raw bodies only when needed and redacted | Semantic class, record-count delta, owner marker, error class |
+| Mass assignment / merge guardrails | Harmless extra field first, then benign privileged-looking fields; local merge fixtures; live merge only reversible tester-owned fields | Fresh scope + owner-approved grant; clean up accounts/objects and record cleanup | Accepted/echoed field is not impact; stored role/tenant/owner/permission gain is impact | Field inventory, re-fetched authoritative state, cleanup result |
+| Stored rendering markers | Unique benign markers (arithmetic for template eval, inert context-proof marker for XSS); render in tester-owned surface first | Explicit authorization/ownership for live render; fixture-first | No data-theft/exfiltration payloads; promote only victim-reachable or privileged render surfaces | DOM context, sanitizer/CSP/Trusted Types, cleanup |
+| Workflow integrity checklist | Structured manual checklist; refuses run without explicit manual approval and tester-owned resources | Manual approval before any state-changing test; tester-owned accounts/mailbox/orders/payment sandbox | Stop on scheduled deletion, real payment capture, unconfirmed identifier change, or third-party data | Before/action/after state, redacted confirmations, cleanup |
+| High-risk surface detection | Detection/classification only; recommends manual authorized benign-canary validation | Program-approved proof required before promotion; explicit minimal metadata allowance only | Never auto-exploit, write target web roots, use stolen credentials, or access metadata services by default | Surface inventory, trust boundary, blocked promotion reason |
+| False-positive ledger | Bounded, private, atomic, redacted workspace memory of killed false positives with reason/category/fingerprint | Workspace-local only | No secrets; used for repeat/similar detection before promotion | Killed false-positive reason and prior-kill references |
 | Isolated exploit lab | Local pinned source, mock, or disposable sandbox with no egress and synthetic data | Lab only; live validation additionally needs fresh scope + active grant + explicit owner approval | Never send custom payloads to live targets without exact authorization; deterministic oracle; cleanup | `lab_only` (or scoped live evidence only when explicitly authorized) |
 | Authorized source remediation | Clone, apply verified `fix.patch` + `fix-test/`, offline before/after tests, commit; dry-run default | Owner-approved remediation grant bound to finding, pinned SHA, paths, test command, expiry | PR-only via `cybersnipe/...` branch; push/PR require grant flags + `--apply`; never live target modification/injection | Redacted `remediation-report.json` with before/after results |
 | Active HTTP testing | Scoped requests through the scope proxy | Fresh scope + owner-approved per-program active-testing grant + standing `AUTHORIZATION.json` ceiling | Exact hosts/paths/methods, rate limits, no `CONNECT`, no automatic cross-scope redirects | Redacted proxy/audit evidence |
@@ -110,8 +118,8 @@ testing follows these rules:
   browser job per identity; never share cookies/storage between identities,
   never clone a real user's session, and clean up profile state after the test.
   The existing `BrowserJob` executes one scoped action per job; multi-identity
-  work uses separate isolated jobs/contexts rather than mixing jars. Any future
-  context manager must preserve the same per-identity isolation.
+  work uses the `BrowserSessionManager` described below, which keeps one
+  isolated persisted context per identity and never mixes jars.
 - **Keep both scope layers.** Every context keeps pre-navigation authorization
   checks and the CDP `Fetch.requestPaused` interceptor; block non-HTTPS
   (except explicitly allowed loopback test fixtures), private networks, and
@@ -130,6 +138,180 @@ testing follows these rules:
   events, and before/after server-side session-invalidation proof. See the
   [`auth-chain`](../skills/auth-chain/SKILL.md) and
   [`multi-tenant-logic`](../skills/multi-tenant-logic/SKILL.md) runbooks.
+
+## Multi-identity browser session manager protocol
+
+`bounty_hunter.browser.sessions` (`BrowserSessionManager`, `IdentityContext`)
+extends browser contexts from job-by-job isolation into a stateful multi-identity
+session manager:
+
+- Each identity label (`owner`, `non_owner`, `anonymous`, `empty_account`, or a
+  custom label) owns an isolated context: cookies, headers, localStorage, and
+  sessionStorage persist across pages/jobs for that identity and are never
+  shared across identities.
+- Results, comparisons, and evidence carry labels and redacted session
+  references only; raw cookies, tokens, and storage values are never returned.
+- Scope, grant, proxy, and interceptor checks remain mandatory; submit mode and
+  autonomous submission are rejected.
+- Cleanup/close clears every identity context and records the cleanup result.
+
+## Differential authorization harness protocol
+
+`bounty_hunter.discovery.differential_auth` turns IDOR/BOLA, empty-account,
+analytics, cart, order, and list-endpoint tips into one safe differential test:
+
+- Inputs declare the program scope reference, active grant, endpoint template,
+  method, identity labels (owner, non-owner, anonymous, empty account),
+  anonymous-allowed and expected-public flags, and cleanup action.
+- Baselines are compact semantic fingerprints for each identity. Variants are
+  generated mechanically and bounded from the template/schema: object ID swap,
+  missing ID, empty filter, malformed ID, duplicate parameter, array-like value,
+  nested JSON ID, and path-vs-body ID. Never enumerate real or sequential IDs.
+- The comparator uses status, record count, owner markers, sensitive field
+  names, error class, pagination totals, and response-size bucket. Status alone
+  never promotes.
+- Promotion requires non-owner/anonymous receipt of owner-only semantic fields,
+  or empty-account receipt of records it cannot own, with public/shared/guest/
+  capability-link/sample-record explanations explicitly ruled out. All other
+  cases become notes or killed false positives with recorded reasons.
+- Read-only is the default; mutating methods require explicit grant/scope
+  permission and `read_only=false` with a reversible tester-owned cleanup plan.
+  Stop at the first proof of third-party data and redact before storage.
+
+`bounty_hunter.discovery.response_semantics` provides the shared deterministic
+classifier behind those decisions: GraphQL (data null/object/list, partial data
+with errors, errors only, field nulls), REST lists (empty, own, other-owner,
+public, sample, pagination-total mismatch), errors (validation,
+authorization, not found, parser, reflected-only), auth flow (approved host
+redirect, external redirect, consent, error, code issued/not issued with codes
+redacted), and CORS (preflight/actual allowed, credentials, Vary, cacheable
+authenticated response).
+
+## Mass assignment and merge guardrail protocol
+
+`bounty_hunter.discovery.mass_assignment` covers registration, anonymous
+create, ticket create, profile update, GraphQL mutations, and JSON merge:
+
+- Build field inventory from forms, JS bundles, API docs/OpenAPI JSON, and
+  GraphQL schema introspection; bound and normalize deterministic output.
+- Test a harmless extra field first to learn ignore-versus-reject behavior,
+  then privileged-looking field names with benign values and synthetic
+  accounts.
+- Verify authoritative state (re-fetch or state callback), not response echo.
+  An accepted, echoed, null, or no-op field is not impact; stored role, changed
+  tenant, changed owner, or verified permission gain is impact.
+- Merge tests start in local fixtures; live merge mutations require an explicit
+  grant and only reversible tester-owned fields. Clean up test accounts/objects
+  and record the cleanup result.
+
+## Stored rendering marker protocol
+
+`bounty_hunter.discovery.stored_markers` covers second-order template
+injection, stored XSS, email-template XSS, and collaborative linkification:
+
+- Inventory stored fields and render surfaces (profile, display name, comment,
+  leaderboard, ticket, filename, email template, chat linkifier, admin preview,
+  export, PDF, email).
+- Use unique benign seeded markers: arithmetic markers (for example `{{7*7}}`
+  expecting a `49` marker) for template evaluation and inert context-proof
+  markers for XSS. Never generate cookie/data-theft or exfiltration payloads.
+- Render in a tester-owned workspace or mailbox first. Capture DOM context
+  (attribute/text/script/comment/unsafe tag), sanitizer result, CSP, Trusted
+  Types, and cleanup.
+- Promote only when the marker reaches a victim-reachable or privileged render
+  surface in executable/unsafe context. Self-only render, escaping, sanitizer
+  neutralization, or mail-client stripping are downgraded or killed with reason.
+
+## CORS actual-response proof protocol
+
+`bounty_hunter.discovery.cors_proof` separates preflight from actual responses:
+
+- Test the approved origin, an unapproved origin, `null` origin only where
+  relevant, and no `Origin`; detect reflected origins.
+- Record `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials`,
+  `Vary`, `Cache-Control`, and whether authenticated/sensitive field names are
+  present (redacted summary only).
+- Promote only when an unapproved origin can read an authenticated response
+  under browser rules, or cache behavior proves cross-user leak of sensitive
+  data. Wildcard public APIs and reflected origin without credentials are notes
+  or killed false positives unless sensitive data is proven.
+
+## OAuth redirect parser matrix protocol
+
+`bounty_hunter.discovery.oauth_redirects` evaluates parser differentials in
+fixtures first and only within authorized scope/grant live:
+
+- Matrix rows: approved exact redirect, extra path, traversal-like segment,
+  added query/fragment, duplicate `redirect_uri` in both orders, userinfo
+  confusion, whitespace/control-character trimming, and localhost only for
+  tester-owned native/dev clients.
+- Compare naive/duplicate/URL parser behavior against a strict approved-origin
+  policy; identify code/token delivery to an unapproved origin or an open
+  redirect chain carrying code/token.
+- Error and consent pages are never proof; plain external redirects without
+  code/token are notes. All codes, tokens, state, and verifier values are
+  redacted.
+
+## Workflow integrity manual checklist
+
+`bounty_hunter.discovery.workflow_integrity` models privacy requests, payment
+returns, email change, sibling-session trust, and account lifecycle checks as a
+structured manual checklist. It refuses to mark a run runnable or complete
+without explicit manual approval and tester-owned resources, validates request
+type, confirmation, token binding, expiry, replay, step-up auth, old-address
+audit email, and session invalidation, and enforces stop conditions: scheduled
+deletion, real payment captured, email changed without confirmation, or another
+user's data appearing. Evidence records state before, action, state after,
+redacted confirmations, and cleanup.
+
+## High-risk surface detection only
+
+`bounty_hunter.discovery.risky_surfaces` detects surfaces for command
+injection, unsafe deserialization, sandbox escape, code runners, template
+engines, and file parsers. It classifies the trust boundary and likely impact,
+recommends manual authorized validation with a benign canary or local fixture,
+and blocks promotion until program-approved proof exists. Hard prohibitions are
+enforced: never write to target web roots, never use stolen credentials, never
+access metadata services unless explicitly allowed and minimal, and never
+generate exploit payloads that execute commands, read files, or contact
+metadata services.
+
+## Evidence packet additions and killed false-positive learning
+
+Tip-derived findings attach an optional, validated, bounded `tip_evidence`
+object to `finding.json`: authorization basis (program, scope asset, active
+grant reference, test account labels), identity matrix, semantic diff,
+public/shared explanation ruled out, state change/cleanup result, data
+minimization, duplicate search (platform disclosed feed, GHSA, OSV, internal
+checklist references), and promotion decision (`note`, `half-finding`,
+`reportable`, `downgraded`, `killed_false_positive`). The finding gate enforces
+that downgraded/killed/note results cannot be promoted as reportable, that
+reversible state changes carry cleanup results, and that third-party data stops
+at first proof with redaction.
+
+`bounty_hunter.discovery.fp_ledger` stores killed false positives in a
+workspace-scoped, bounded, private, atomic, redacted ledger (for example
+`memory/killed_false_positives.json`) with reason, category, fingerprint,
+asset, and context. Repeat/similar lookups surface prior kills before future
+promotions. The catalog covers public/shared-IDOR mistakes, guest/capability
+links, GraphQL optional partial errors, empty-filter own/sample/public records,
+echoed-but-ignored mass assignment, reflected CORS without credentials or
+sensitive data, OAuth error/consent pages, escaped/self-only stored markers,
+mail-client-stripped markers, payment return pages without signed webhook
+state change, privacy delete options that do not schedule deletion, intentional
+same-trust sibling SSO, timing delays mistaken for blind injection, and opaque
+field tampering rejected by signature or schema.
+
+## Automated remediation wiring
+
+Confirmed findings and verified fixer packets automatically create a bounded,
+redacted remediation request under the case/finding workspace. When an
+owner-approved remediation grant matching the finding and pinned ref exists,
+the runtime can run the offline dry-run verification path automatically; push
+and PR delivery still require explicit grant flags and an explicit apply
+opt-in. Missing grants leave a pending request without failing the hunt;
+expired or mismatched grants fail closed and record a redacted blocker.
+Autonomous submission remains impossible.
 
 ## Isolated exploit lab protocol
 
@@ -215,6 +397,40 @@ bounty-hunter remediate --finding "$FINDING_DIR" --grant "$GRANT_JSON" --output 
 # Only with an explicitly approved grant and per-run apply flag:
 # bounty-hunter remediate --finding "$FINDING_DIR" --grant "$GRANT_JSON" --apply --json
 ```
+
+## Autonomous online execution model
+
+Once a fresh scope and an owner-approved active testing grant are loaded, the
+researcher runs online autonomously: it does not ask for per-request or
+per-test approval inside the grant envelope. The grant itself is the approval
+boundary, and every online tool still fails closed on missing/stale scope,
+missing grant, missing proxy, out-of-scope targets, disallowed methods, or rate
+limits. Public report submission remains the only separate owner gate.
+
+The runtime wires deterministic helpers directly into that online loop rather
+than leaving them as local-only commands:
+
+- **Response signals and playbook cues.** Live `http_request` results attach
+  bounded, redacted `signals` and `playbook_cues`, and tool results get a short
+  `METHODOLOGY CUES` suffix so the agent can pick the next minimal check
+  immediately (`bounty_hunter.discovery.response_signals`, also available as
+  the `response_signals` typed tool and `evaluate signals`).
+- **Versioned security-check rules.** The researcher system prompt always
+  lists the SHA256-versioned Markdown rule catalog so online testing decisions
+  follow it; full rule bodies load with `security_rules action='show'` or
+  `bounty-hunter rules show <id>`. Rules are untrusted reference data and never
+  override scope, grant, safety, or owner rules.
+- **Deterministic CVSS v3.1 scoring.** Finding drafts and the finding gate
+  compute scores/severity from `cvss_vector`/`cvss_metrics` (with optional
+  evidence-capability clipping and dubious caps) instead of trusting a
+  model-written number. The same calculator is exposed as `cvss_score` and
+  `evaluate cvss`.
+- **Bounded local evaluators stay callable online.** `classify_response`,
+  `oauth_redirect_eval`, `mass_assignment_eval`, `stored_marker_eval`,
+  `risky_surface_scan`, `workflow_integrity_checklist`, and
+  `false_positive_memory` run in-process without extra network calls so the
+  autonomous online agent can evaluate captured responses without waiting for
+  an operator.
 
 ## Required authorization grants
 

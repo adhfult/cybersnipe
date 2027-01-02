@@ -351,9 +351,22 @@ class CDPClient:
         finally:
             self._pending.pop(cmd_id, None)
 
-    async def create_session(self, url: str = "about:blank", *, timeout: float = 15.0) -> str:
-        """Create a page target and attach with flattened session routing."""
-        created = await self.send("Target.createTarget", {"url": url}, timeout=timeout)
+    async def create_session(
+        self,
+        url: str = "about:blank",
+        *,
+        browser_context_id: Optional[str] = None,
+        timeout: float = 15.0,
+    ) -> str:
+        """Create a page target and attach with flattened session routing.
+
+        When *browser_context_id* is supplied the target is created inside that
+        isolated CDP browser context (separate cookies/storage/profile).
+        """
+        create_params: dict[str, Any] = {"url": url}
+        if browser_context_id is not None:
+            create_params["browserContextId"] = str(browser_context_id)
+        created = await self.send("Target.createTarget", create_params, timeout=timeout)
         target_id = created.get("targetId")
         if not target_id:
             raise CDPConnectionError(f"Target.createTarget did not return targetId: {created!r}")

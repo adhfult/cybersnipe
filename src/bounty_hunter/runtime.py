@@ -54,7 +54,7 @@ from bounty_hunter.platforms import (
 from bounty_hunter.roles import PipelineRunner
 from bounty_hunter.roles.researcher import ResearcherRole
 from bounty_hunter.roles.scout import ScoutRole
-from bounty_hunter.security import contracts, fix_guard, proxy_manager
+from bounty_hunter.security import contracts, fix_guard, proxy_manager, remediation_queue
 
 
 def _db_path(ws: Path) -> Path:
@@ -375,22 +375,104 @@ def _build_task_runner(
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _record_task_note(task_id: str, message: str, *, event_kind: str = "note") -> str:
+    def _record_task_note(
+        task_id: str,
+        message: str,
+        *,
+        event_kind: str = "note",
+        overwrite_error: bool = True,
+    ) -> str:
         """Persist a visible sanitized note on a task without changing its status."""
         clean = _sanitize_task_error(message)
-        try:
-            with store.write_txn():
-                store.conn.execute(
-                    "UPDATE tasks SET last_error = ?, updated_at = ? WHERE task_id = ?",
-                    (clean, utc_now().isoformat(), task_id),
-                )
-        except Exception:
-            pass
+        if overwrite_error:
+            try:
+                with store.write_txn():
+                    store.conn.execute(
+                        "UPDATE tasks SET last_error = ?, updated_at = ? WHERE task_id = ?",
+                        (clean, utc_now().isoformat(), task_id),
+                    )
+            except Exception:
+                pass
         try:
             store.record_task_event(task_id, event_kind, {"message": clean})
         except Exception:
             pass
         return clean
+
+    def _process_remediation_after_stage(
+        task_id: str,
+        case_id: str,
+        case_dir: Path,
+        finding_dir: Path,
+        *,
+        finding_id: str,
+        overwrite_error: bool = True,
+        continuation: str = "continuing",
+    ) -> None:
+        """Run the fail-closed remediation queue and record a note/event.
+
+        A missing grant or fix packet only creates/updates a pending request;
+        blocked or failed remediation is recorded and never interrupts the hunt
+        loop or the report writer handoff.
+        """
+        try:
+            queue = remediation_queue.RemediationQueue(case_dir, workspace=ws)
+            result = queue.process_finding(
+                finding_dir,
+                finding_id=finding_id,
+                case_id=case_id,
+                apply=remediation_queue.apply_opt_in_from_config(config),
+            )
+        except Exception as exc:
+            _record_task_note(
+                task_id,
+                f"remediation queue error: {type(exc).__name__}; {continuation}",
+                event_kind="remediation_error",
+                overwrite_error=overwrite_error,
+            )
+            return
+        status = str(getattr(result, "status", "") or "pending")
+        if status == "processed":
+            outcome = dict(getattr(result, "outcome", {}) or {})
+            mode = "dry-run" if outcome.get("dry_run", True) else "applied"
+            detail = f"remediation processed ({mode})"
+            commit = str(outcome.get("commit_sha") or "")
+            if commit:
+                detail += f": commit {commit[:12]}"
+            if outcome.get("pushed"):
+                detail += "; pushed"
+            if outcome.get("pr_url"):
+                detail += f"; pr {outcome.get('pr_url')}"
+            _record_task_note(
+                task_id,
+                f"{detail}; {continuation}",
+                event_kind="remediation_processed",
+                overwrite_error=overwrite_error,
+            )
+        elif status == "blocked":
+            reason = str(
+                getattr(result, "blocker", "")
+                or getattr(result, "reason", "")
+                or "blocked"
+            )
+            _record_task_note(
+                task_id,
+                f"remediation blocked: {reason}; {continuation}",
+                event_kind="remediation_blocked",
+                overwrite_error=overwrite_error,
+            )
+        else:
+            reason = str(
+                getattr(result, "reason", "")
+                or getattr(result, "blocker", "")
+                or "awaiting grant or fix packet"
+            )
+            _record_task_note(
+                task_id,
+                f"remediation pending: {reason}; {continuation}",
+                event_kind="remediation_pending",
+                overwrite_error=overwrite_error,
+            )
 
     def _settle_task_with_reason(task_id: str, status: TaskStatus, message: str) -> TaskStatus:
         """Persist a terminal non-success outcome with a visible sanitized reason."""
@@ -1259,6 +1341,8 @@ def _build_task_runner(
                             f"for {target_asset or metadata.get('repo') or 'source asset'}",
                         )
                 proxy_started = False
+                relay = None
+                researcher_metadata: dict[str, Any] = {}
                 try:
                     scope_cand = case_dir / "researcher-scope.json"
                     if not scope_cand.is_file():
@@ -1274,7 +1358,35 @@ def _build_task_runner(
                                 f"researcher blocked: proxy unavailable ({_msg})",
                             )
                         proxy_started = True
-                    res = await pipeline.researcher.run(task.case_id, case_dir, task_id=task.task_id)
+                        # Expose the per-case scope proxy to host-side SafeTypedTools
+                        # over a loopback-only TCP relay. Every forwarded request is
+                        # still authorized by the Unix-socket scope proxy.
+                        try:
+                            socket_for = getattr(pm, "socket_for", None)
+                            sock_path = (
+                                socket_for(case_dir.name, proxy_state_dir)
+                                if callable(socket_for)
+                                else None
+                            )
+                            if sock_path is not None:
+                                from bounty_hunter.security.scope_client import LoopbackRelay
+
+                                relay = LoopbackRelay(proxy_socket=sock_path).start()
+                                host, port = relay.address
+                                researcher_metadata["active_proxy_url"] = (
+                                    f"http://{host}:{port}"
+                                )
+                                researcher_metadata["active_proxy_socket"] = str(sock_path)
+                        except Exception:
+                            relay = None
+                            researcher_metadata.pop("active_proxy_url", None)
+                            researcher_metadata.pop("active_proxy_socket", None)
+                    res = await pipeline.researcher.run(
+                        task.case_id,
+                        case_dir,
+                        task_id=task.task_id,
+                        metadata=researcher_metadata,
+                    )
                     if res.finding_confirmed:
                         fdir = finding_packet.finding_dir_for(case_dir, "F-001")
                         if not (fdir / "finding.json").is_file():
@@ -1284,6 +1396,13 @@ def _build_task_runner(
                                 case_id=task.case_id,
                                 evidence_refs=list(res.evidence_refs or ()),
                             )
+                        _process_remediation_after_stage(
+                            task.task_id,
+                            task.case_id,
+                            case_dir,
+                            fdir,
+                            finding_id=fdir.name,
+                        )
                         queued = _queue_task(
                             task.case_id,
                             case_dir,
@@ -1317,6 +1436,11 @@ def _build_task_runner(
                         f"researcher failed: {detail_reason}",
                     )
                 finally:
+                    if relay is not None:
+                        try:
+                            relay.close()
+                        except Exception:
+                            pass
                     if proxy_started:
                         pm.stop_proxy(case_dir, state_dir=proxy_state_dir)
 
@@ -1343,6 +1467,7 @@ def _build_task_runner(
                     skip_reasons.append("repo_dir unavailable")
                 if not pinned_ref:
                     skip_reasons.append("pinned_ref unavailable")
+                fixer_skipped = bool(skip_reasons)
                 if skip_reasons:
                     _record_task_note(
                         task.task_id,
@@ -1363,11 +1488,21 @@ def _build_task_runner(
                         getattr(fix_result, "skipped_reason", "") or ""
                     ).strip()
                     if skipped_reason:
+                        fixer_skipped = True
                         _record_task_note(
                             task.task_id,
                             f"fixer skipped: {skipped_reason}; continuing to report writer",
                             event_kind="fixer_skipped",
                         )
+                _process_remediation_after_stage(
+                    task.task_id,
+                    task.case_id,
+                    case_dir,
+                    fdir,
+                    finding_id=fdir.name,
+                    overwrite_error=not fixer_skipped,
+                    continuation="continuing to report writer",
+                )
                 queued = _queue_task(
                     task.case_id,
                     case_dir,
@@ -1479,6 +1614,13 @@ def _build_task_runner(
                     task_id=task.task_id,
                 )
                 if rev.verdict == "pass":
+                    _process_remediation_after_stage(
+                        task.task_id,
+                        task.case_id,
+                        case_dir,
+                        fdir,
+                        finding_id=fdir.name,
+                    )
                     outbox.enqueue(
                         "review_passed",
                         f"review_passed:{task.case_id}:{fdir.name}",

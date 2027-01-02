@@ -630,7 +630,7 @@ def test_live_status_summarizes_config_marker_preflight_and_audit(ws: Path) -> N
     _ready_workspace(ws)
     before = _tree_snapshot(ws)
 
-    status = live_ops.live_status(ws)
+    status = live_ops.live_status(ws, now=NOW)
     json.dumps(status)
     assert status["ok"] is True
     assert status["dispatch_enabled"] is False
@@ -645,7 +645,7 @@ def test_live_status_summarizes_config_marker_preflight_and_audit(ws: Path) -> N
     assert _tree_snapshot(ws) == before
 
     live_ops.enable_live_hunting(ws, acknowledge_authorized_scope=True, now=NOW)
-    status = live_ops.live_status(ws)
+    status = live_ops.live_status(ws, now=NOW)
     assert status["dispatch_enabled"] is True
     assert status["marker"] == "Enabled"
     assert status["dispatch_gate"] == "Enabled"

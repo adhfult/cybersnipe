@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 try:
     import resource
@@ -85,6 +86,94 @@ def validate_loopback_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
 def _is_loopback_url(url: str) -> bool:
     parsed = urlsplit(url)
     return parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+_IDENTITY_FORBIDDEN_HEADERS = frozenset(
+    {
+        "host",
+        "cookie",
+        "set-cookie",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-authorization",
+        "proxy-connection",
+        "upgrade",
+        "te",
+        "trailer",
+    }
+)
+
+
+def _build_identity_headers(
+    headers: Optional[Mapping[str, str]] = None,
+    cookies: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Validate and merge optional per-identity headers/cookies for one fetch."""
+    merged: dict[str, str] = {}
+    seen: dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        clean_name = name.strip()
+        if (
+            not clean_name
+            or len(clean_name) > 64
+            or any(ch in clean_name for ch in ":\r\n\x00 ")
+            or any(ch in value for ch in "\r\n\x00")
+            or len(value) > 2048
+        ):
+            continue
+        low = clean_name.lower()
+        if low in _IDENTITY_FORBIDDEN_HEADERS:
+            continue
+        if low in seen:
+            del merged[seen[low]]
+        seen[low] = clean_name
+        merged[clean_name] = value
+    cookie_parts: list[str] = []
+    for name, value in (cookies or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if (
+            not name
+            or len(name) > 64
+            or any(ch in name for ch in " ;,=\r\n\x00")
+            or any(ch in value for ch in ";\r\n\x00")
+            or len(value) > 4096
+        ):
+            continue
+        cookie_parts.append(f"{name}={value}")
+    if cookie_parts:
+        existing_key = next((k for k in merged if k.lower() == "cookie"), None)
+        if existing_key:
+            del merged[existing_key]
+        merged["Cookie"] = "; ".join(cookie_parts)
+    return merged
+
+
+def _build_storage_bootstrap_script(
+    local_storage: Optional[Mapping[str, str]] = None,
+    session_storage: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Build a JS snippet that seeds isolated per-identity storage on new documents."""
+    groups: list[tuple[str, Mapping[str, str]]] = []
+    if local_storage:
+        groups.append(("localStorage", dict(local_storage)))
+    if session_storage:
+        groups.append(("sessionStorage", dict(session_storage)))
+    if not groups:
+        return ""
+    lines = ["(function(){try{"]
+    for storage_name, mapping in groups:
+        for key, value in list(mapping.items())[:100]:
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            k_json = json.dumps(key[:200])
+            v_json = json.dumps(value[:4096])
+            lines.append(f"{storage_name}.setItem({k_json},{v_json});")
+    lines.append("}catch(e){}})();")
+    return "".join(lines)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -195,6 +284,9 @@ class EnginePageResult:
     wall: Optional[DetectedWall] = None
     engine_name: str = ""
     error: str = ""
+    response_headers: Mapping[str, str] = field(default_factory=dict)
+    local_storage: Mapping[str, str] = field(default_factory=dict)
+    session_storage: Mapping[str, str] = field(default_factory=dict)
 
 
 class _TextExtractor(HTMLParser):
@@ -380,8 +472,17 @@ class BrowserEngine(ABC):
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        cookies: Optional[Mapping[str, str]] = None,
+        local_storage: Optional[Mapping[str, str]] = None,
+        session_storage: Optional[Mapping[str, str]] = None,
     ) -> EnginePageResult:
-        """Navigate to *url* under strict scope enforcement and return extracted page content."""
+        """Navigate to *url* under strict scope enforcement and return extracted page content.
+
+        Optional ``headers``/``cookies``/``local_storage``/``session_storage`` are
+        supplied by the stateful per-identity session manager; defaults preserve
+        the original single-job behavior.
+        """
 
 
 class LightHttpEngine(BrowserEngine):
@@ -461,6 +562,10 @@ class LightHttpEngine(BrowserEngine):
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        cookies: Optional[Mapping[str, str]] = None,
+        local_storage: Optional[Mapping[str, str]] = None,
+        session_storage: Optional[Mapping[str, str]] = None,
     ) -> EnginePageResult:
         # Enforce identical scope rules via CDPScopeInterceptor.evaluate before issuing any HTTP request
         gate = CDPScopeInterceptor(
@@ -486,7 +591,7 @@ class LightHttpEngine(BrowserEngine):
                 error=f"scope denied: {decision.reason}",
             )
 
-        req_headers: dict[str, str] = {}
+        req_headers = _build_identity_headers(headers, cookies)
         if scope and decision.headers_injected:
             raw_req = scope.get("required_headers") or {}
             for k in decision.headers_injected:
@@ -531,12 +636,30 @@ class _CDPBrowserBase(BrowserEngine):
         timeout: float,
         capture_screenshot: bool,
         evaluate_js: Optional[str],
+        headers: Optional[Mapping[str, str]] = None,
+        cookies: Optional[Mapping[str, str]] = None,
+        local_storage: Optional[Mapping[str, str]] = None,
+        session_storage: Optional[Mapping[str, str]] = None,
+        browser_context_id: Optional[str] = None,
     ) -> EnginePageResult:
-        session_id = await client.create_session(timeout=timeout)
+        identity_headers = _build_identity_headers(headers, cookies)
+        storage_script = _build_storage_bootstrap_script(local_storage, session_storage)
+        session_id = await client.create_session(timeout=timeout, browser_context_id=browser_context_id)
+        # Preserve the existing interceptor API. Identity headers are supplied to
+        # the browser via Network.setExtraHTTPHeaders and, when a scope is active,
+        # merged into a private scope copy's safe-harbor headers so Fetch
+        # interception never strips them during continueRequest reconstruction.
+        interceptor_scope: Optional[Mapping[str, Any]] = scope
+        if scope is not None and identity_headers:
+            scoped_copy = dict(scope)
+            merged_required = dict(scope.get("required_headers") or {})
+            merged_required.update(identity_headers)
+            scoped_copy["required_headers"] = merged_required
+            interceptor_scope = scoped_copy
         interceptor = CDPScopeInterceptor(
             client,
             session_id=session_id,
-            scope=scope,
+            scope=interceptor_scope,
             directory_hosts=directory_hosts,
             directory_paths=directory_paths,
             mode=mode,
@@ -561,10 +684,11 @@ class _CDPBrowserBase(BrowserEngine):
 
         doc_status = 0
         final_url = url
+        doc_response_headers: dict[str, str] = {}
         dom_ready = asyncio.Event()
 
         def _on_response(params: dict[str, Any], sid: Optional[str]) -> None:
-            nonlocal doc_status, final_url
+            nonlocal doc_status, final_url, doc_response_headers
             if sid and sid != session_id:
                 return
             if params.get("type") == "Document" or doc_status == 0:
@@ -573,6 +697,11 @@ class _CDPBrowserBase(BrowserEngine):
                     doc_status = int(resp["status"])
                 if resp.get("url"):
                     final_url = str(resp["url"])
+                raw_hdrs = resp.get("headers")
+                if isinstance(raw_hdrs, Mapping):
+                    doc_response_headers = {
+                        str(k): str(v) for k, v in raw_hdrs.items() if isinstance(k, str)
+                    }
 
         def _on_dom_ready(_params: dict[str, Any], sid: Optional[str]) -> None:
             if sid and sid != session_id:
@@ -586,6 +715,33 @@ class _CDPBrowserBase(BrowserEngine):
         try:
             await client.send("Page.enable", {}, session_id=session_id, timeout=timeout)
             await client.send("Network.enable", {}, session_id=session_id, timeout=timeout)
+            if identity_headers:
+                await client.send(
+                    "Network.setExtraHTTPHeaders",
+                    {"headers": identity_headers},
+                    session_id=session_id,
+                    timeout=timeout,
+                )
+            if cookies:
+                cookie_list = [
+                    {"name": name, "value": value, "url": url}
+                    for name, value in cookies.items()
+                    if isinstance(name, str) and isinstance(value, str) and name and value
+                ]
+                if cookie_list:
+                    await client.send(
+                        "Network.setCookies",
+                        {"cookies": cookie_list},
+                        session_id=session_id,
+                        timeout=timeout,
+                    )
+            if storage_script:
+                await client.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": storage_script},
+                    session_id=session_id,
+                    timeout=timeout,
+                )
             nav_res = await client.send("Page.navigate", {"url": url}, session_id=session_id, timeout=timeout)
             denied_docs = [
                 d for d in interceptor.decisions if not d.allowed and d.resource_type == "Document"
@@ -673,6 +829,7 @@ class _CDPBrowserBase(BrowserEngine):
                 decisions=tuple(interceptor.decisions),
                 wall=wall,
                 engine_name=self.name,
+                response_headers=doc_response_headers,
             )
         finally:
             client.off("Network.responseReceived", _on_response)
@@ -908,6 +1065,10 @@ class LightpandaEngine(_CDPBrowserBase):
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        cookies: Optional[Mapping[str, str]] = None,
+        local_storage: Optional[Mapping[str, str]] = None,
+        session_storage: Optional[Mapping[str, str]] = None,
     ) -> EnginePageResult:
         eff_loopback = allow_loopback_http or self.allow_loopback_http
         if not self.proxy_url and not (eff_loopback and _is_loopback_url(url)):
@@ -936,6 +1097,10 @@ class LightpandaEngine(_CDPBrowserBase):
                 timeout=timeout,
                 capture_screenshot=capture_screenshot,
                 evaluate_js=evaluate_js,
+                headers=headers,
+                cookies=cookies,
+                local_storage=local_storage,
+                session_storage=session_storage,
             )
         finally:
             await self.stop()
@@ -1170,6 +1335,10 @@ class ChromiumEngine(_CDPBrowserBase):
         timeout: float = 20.0,
         capture_screenshot: bool = False,
         evaluate_js: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        cookies: Optional[Mapping[str, str]] = None,
+        local_storage: Optional[Mapping[str, str]] = None,
+        session_storage: Optional[Mapping[str, str]] = None,
     ) -> EnginePageResult:
         eff_loopback = allow_loopback_http or self.allow_loopback_http
         if not self.proxy_url and not (eff_loopback and _is_loopback_url(url)):
@@ -1199,6 +1368,10 @@ class ChromiumEngine(_CDPBrowserBase):
                     timeout=timeout,
                     capture_screenshot=capture_screenshot or self.require_visual,
                     evaluate_js=evaluate_js,
+                    headers=headers,
+                    cookies=cookies,
+                    local_storage=local_storage,
+                    session_storage=session_storage,
                 )
             finally:
                 await self.stop()

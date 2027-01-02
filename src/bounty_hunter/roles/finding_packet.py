@@ -214,6 +214,19 @@ def synthesize_finding(
     cwe: str = "",
     duplicate_check: Optional[Mapping[str, Any]] = None,
     fix_attached: bool = False,
+    tip_evidence: Optional[Mapping[str, Any]] = None,
+    authorization_basis: Any = None,
+    identity_matrix: Any = None,
+    semantic_diff: Any = None,
+    public_or_shared_explanation_ruled_out: Any = None,
+    state_change: Any = None,
+    data_minimization: Any = None,
+    duplicate_search: Any = None,
+    promotion_decision: Any = None,
+    cvss_vector: str = "",
+    cvss_metrics: Optional[Mapping[str, Any]] = None,
+    cvss_capabilities: Optional[Mapping[str, Any]] = None,
+    cvss_dubious: Optional[bool] = None,
     draft: Optional[Mapping[str, Any]] = None,
     write: bool = True,
 ) -> FindingRecord:
@@ -304,6 +317,84 @@ def synthesize_finding(
                 if text and text not in raw_refs:
                     raw_refs.append(text)
 
+    # Optional structured tip evidence (tips: differential auth, CORS, etc.).
+    # Validated/redacted/bounded before any finding directories are created so a
+    # malformed or unsafe packet leaves no partial artifacts behind.
+    raw_tip = tip_evidence if tip_evidence is not None else draft_data.get("tip_evidence")
+    tip_extras: dict[str, Any] = {}
+    explicit_tip = {
+        "authorization_basis": authorization_basis,
+        "identity_matrix": identity_matrix,
+        "semantic_diff": semantic_diff,
+        "public_or_shared_explanation_ruled_out": public_or_shared_explanation_ruled_out,
+        "state_change": state_change,
+        "data_minimization": data_minimization,
+        "duplicate_search": duplicate_search,
+        "promotion_decision": promotion_decision,
+    }
+    for key, value in explicit_tip.items():
+        if value is not None:
+            tip_extras[key] = value
+        elif key in draft_data and draft_data.get(key) is not None:
+            tip_extras[key] = draft_data.get(key)
+    tip_norm: dict[str, Any] = {}
+    if raw_tip is not None or tip_extras:
+        try:
+            from bounty_hunter.discovery.fp_ledger import normalize_tip_evidence
+
+            tip_norm = normalize_tip_evidence(raw_tip, extras=tip_extras)
+        except Exception as exc:
+            raise ValueError(f"invalid tip_evidence: {exc}") from exc
+
+    # Optional deterministic CVSS v3.1 rating (computed, never model-written).
+    cvss_payload: dict[str, Any] = {}
+    raw_cvss_field = draft_data.get("cvss")
+    raw_vector = cvss_vector or (
+        draft_data.get("cvss_vector") if isinstance(draft_data.get("cvss_vector"), str) else ""
+    )
+    if not raw_vector and isinstance(raw_cvss_field, str):
+        raw_vector = raw_cvss_field
+    raw_metrics: Any = cvss_metrics
+    if raw_metrics is None:
+        raw_metrics = draft_data.get("cvss_metrics")
+        if raw_metrics is None and isinstance(raw_cvss_field, Mapping):
+            raw_metrics = raw_cvss_field
+    if raw_metrics is None and not raw_vector:
+        raw_metrics = draft_data.get("metrics")
+    raw_caps = cvss_capabilities
+    if raw_caps is None:
+        raw_caps = draft_data.get("cvss_capabilities", draft_data.get("capabilities"))
+    raw_dubious = (
+        cvss_dubious
+        if cvss_dubious is not None
+        else draft_data.get("cvss_dubious")
+    )
+    max_score_raw = draft_data.get("cvss_max_score")
+    if raw_vector or raw_metrics is not None:
+        try:
+            from bounty_hunter.security.cvss import evaluate_cvss
+
+            rating = evaluate_cvss(
+                vector=raw_vector or None,
+                metrics=raw_metrics,
+                capabilities=raw_caps,
+                max_score=max_score_raw,
+                dubious=bool(raw_dubious) if raw_dubious is not None else False,
+            )
+        except Exception as exc:
+            raise ValueError(f"invalid cvss: {exc}") from exc
+        cvss_payload = {
+            "cvss_vector": rating["vector"],
+            "cvss_metrics": rating["metrics"],
+            "cvss_score": rating["score"],
+            "cvss_severity": rating["severity"],
+            "cvss_base_vector": rating["base_vector"],
+            "cvss_base_score": rating["base_score"],
+            "cvss_clipped": bool(rating["clipped"]),
+        }
+        if raw_dubious is not None:
+            cvss_payload["cvss_dubious"] = bool(raw_dubious)
+
     # Validate every referenced source before creating any finding directories so
     # failed drafts never leave partial artifacts behind.
     for ref in raw_refs:
@@ -352,6 +443,10 @@ def synthesize_finding(
         payload["poc_command"] = poc_val
     if cwe_val:
         payload["cwe"] = cwe_val
+    if tip_norm:
+        payload["tip_evidence"] = tip_norm
+    if cvss_payload:
+        payload.update(cvss_payload)
 
     if write:
         target = fdir / "finding.json"

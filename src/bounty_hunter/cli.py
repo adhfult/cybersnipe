@@ -1985,6 +1985,101 @@ def _run_skills(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_rules(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    as_json = bool(getattr(args, "json", False))
+    try:
+        from bounty_hunter.autonomy.security_checks import (
+            filter_rules,
+            load_security_checks,
+            render_rule_prompt_block,
+            snapshot_rules,
+            validate_snapshot,
+        )
+
+        explicit = getattr(args, "rules_dir", None)
+        candidates: list[Path] = []
+        if explicit:
+            candidates.append(Path(explicit).expanduser())
+        else:
+            try:
+                from bounty_hunter.core.settings import default_repo_root
+
+                candidates.append(Path(default_repo_root()) / "rules" / "security-checks")
+            except Exception:  # noqa: BLE001
+                pass
+            candidates.append(ws / "rules" / "security-checks")
+        rules_dir = next((path for path in candidates if path.is_dir()), candidates[0])
+        rules = load_security_checks(rules_dir)
+        sub = getattr(args, "rules_command", None)
+        if sub == "list":
+            selected = filter_rules(
+                rules,
+                category=getattr(args, "category", None),
+                search=getattr(args, "search", None),
+            )
+            entries = [rule.to_dict(include_body=False) for rule in selected]
+            if as_json:
+                print(
+                    json.dumps(
+                        {"rules": entries, "count": len(entries), "rules_dir": str(rules_dir)},
+                        indent=2,
+                    )
+                )
+            else:
+                if not entries:
+                    print("No security-check rules found.")
+                for entry in entries:
+                    print(
+                        f"{entry['id']} [{entry['category']}] {entry['name']} "
+                        f"({entry['version'][:12]})"
+                    )
+            return 0
+        if sub == "show":
+            raw_id = str(getattr(args, "rule_id", "") or "").strip()
+            rule = next((item for item in rules if item.id == raw_id), None)
+            if rule is None:
+                raise ValueError(f"unknown security-check rule: {raw_id}")
+            if as_json:
+                print(json.dumps(rule.to_dict(include_body=True), indent=2))
+            else:
+                print(render_rule_prompt_block(rule))
+            return 0
+        if sub == "validate":
+            snapshot = snapshot_rules(rules)
+            errors = validate_snapshot(snapshot)
+            payload = {
+                "ok": not errors,
+                "rules_dir": str(rules_dir),
+                "count": len(rules),
+                "snapshot_digest": snapshot["snapshot_digest"],
+                "errors": errors,
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Validated {len(rules)} rule(s); digest {snapshot['snapshot_digest']}")
+                for error in errors:
+                    print(f"  error: {error}")
+            return 0 if not errors else 1
+        if sub == "snapshot":
+            selected = filter_rules(
+                rules,
+                category=getattr(args, "category", None),
+                search=getattr(args, "search", None),
+            )
+            snapshot = snapshot_rules(selected)
+            print(json.dumps(snapshot, indent=2))
+            return 0
+    except Exception as exc:  # noqa: BLE001
+        if as_json:
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Rules error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _run_memory(args: argparse.Namespace) -> int:
     ws = _default_workspace(getattr(args, "workspace", None))
     try:
@@ -2066,6 +2161,328 @@ def _run_memory(args: argparse.Namespace) -> int:
             print(f"Memory error: {exc}", file=sys.stderr)
         return 1
     return 1
+
+
+def _bounded_limit(value: Any, *, default: int = 5, upper: int = 50) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if parsed < 1:
+        return 1
+    return min(parsed, upper)
+
+
+def _fp_source_from_args(args: argparse.Namespace) -> Any:
+    finding_path = getattr(args, "finding", None)
+    text = getattr(args, "text", None)
+    if finding_path:
+        source = _field_trial_read_record(Path(finding_path).expanduser())
+    elif text is not None:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("--text must be a non-empty string")
+        source = text[:16000]
+    else:
+        raise ValueError("provide --finding <json> or --text <text>")
+    if isinstance(source, Mapping):
+        return source
+    if isinstance(source, str):
+        return source[:16000]
+    raise ValueError("finding must be a JSON object or text")
+
+
+def _run_fp(args: argparse.Namespace) -> int:
+    ws = _default_workspace(getattr(args, "workspace", None))
+    as_json = bool(getattr(args, "json", False))
+    try:
+        from bounty_hunter.discovery.fp_ledger import (
+            FalsePositiveLedger,
+            catalog,
+            false_positive_scan,
+            lookup_killed_false_positives,
+            record_finding_false_positive,
+        )
+
+        sub = getattr(args, "fp_command", None)
+        limit = _bounded_limit(getattr(args, "limit", 5))
+        if sub == "catalog":
+            payload: dict[str, Any] = {
+                "ok": True,
+                "catalog": [pattern.to_dict() for pattern in catalog()],
+            }
+        elif sub == "scan":
+            source = _fp_source_from_args(args)
+            matches = false_positive_scan(source, workspace=ws, limit=limit)
+            payload = {"ok": True, "matches": matches, "count": len(matches)}
+        elif sub == "record":
+            if not getattr(args, "finding", None):
+                raise ValueError("record requires --finding <json>")
+            finding = _field_trial_read_record(Path(args.finding).expanduser())
+            if not isinstance(finding, Mapping):
+                raise ValueError("finding must be a JSON object")
+            entry = record_finding_false_positive(
+                FalsePositiveLedger(ws),
+                finding,
+                reason=str(getattr(args, "reason", "") or ""),
+                category=str(getattr(args, "category", "") or ""),
+            )
+            payload = {"ok": True, "entry": entry.to_dict()}
+        elif sub == "lookup":
+            query = getattr(args, "query", None)
+            if getattr(args, "finding", None):
+                query = _field_trial_read_record(Path(args.finding).expanduser())
+            if query is None:
+                raise ValueError("lookup requires --query <text> or --finding <json>")
+            matches = lookup_killed_false_positives(ws, query, limit=limit)
+            payload = {"ok": True, "matches": matches, "count": len(matches)}
+        elif sub == "list":
+            entries = [
+                entry.to_dict()
+                for entry in FalsePositiveLedger(ws).list_entries()[:limit]
+            ]
+            payload = {"ok": True, "entries": entries, "count": len(entries)}
+        else:
+            raise ValueError("unknown fp subcommand")
+        if as_json:
+            print(json.dumps(_autonomy_payload(payload), indent=2, default=str))
+        else:
+            if sub == "catalog":
+                for item in payload["catalog"]:
+                    print(f"{item['id']}: {item['title']}")
+            elif sub in {"scan", "lookup"}:
+                matches = payload.get("matches", [])
+                if not matches:
+                    print("No matching false-positive patterns.")
+                for match in matches:
+                    print(
+                        f"{match.get('kind', 'catalog')}:{match.get('id')} "
+                        f"- {match.get('title', match.get('reason', ''))}"
+                    )
+            elif sub == "record":
+                print(f"Recorded killed false positive: {payload['entry']['id']}")
+            else:
+                entries = payload.get("entries", [])
+                if not entries:
+                    print("False-positive ledger empty.")
+                for entry in entries:
+                    print(f"{entry['id']}: {entry['reason']}")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if as_json:
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"False-positive error: {exc}", file=sys.stderr)
+        return 1
+
+
+_RESPONSE_KEYS = frozenset(
+    {
+        "status",
+        "headers",
+        "body",
+        "url",
+        "method",
+        "request_url",
+        "request_headers",
+        "request_body",
+        "request_query",
+        "request_inputs",
+        "content_type",
+        "approved_hosts",
+        "owner_markers",
+        "other_owner_markers",
+        "public_markers",
+        "sample_markers",
+        "shared_markers",
+        "guest_markers",
+        "expected_owner_label",
+        "expected_total",
+        "authenticated",
+        "extra_secrets",
+        "max_body_bytes",
+        "max_fields",
+    }
+)
+_OAUTH_KEYS = frozenset(
+    {
+        "redirect_uri",
+        "policy",
+        "approved_origins",
+        "approved_hosts",
+        "approved_redirect_uris",
+        "allow_localhost",
+        "query",
+        "duplicate_values",
+    }
+)
+_MASS_ASSIGNMENT_KEYS = frozenset(
+    {
+        "field_name",
+        "phase",
+        "status_code",
+        "response_body",
+        "echoed",
+        "accepted",
+        "rejected",
+        "state_before",
+        "state_after",
+        "cleanup",
+    }
+)
+
+
+def _evaluate_payload(args: argparse.Namespace) -> dict[str, Any]:
+    raw = getattr(args, "input", None)
+    if raw:
+        data = _field_trial_read_record(Path(raw).expanduser())
+        if not isinstance(data, Mapping):
+            raise ValueError("--input must be a JSON object")
+        return dict(data)
+    return {}
+
+
+def _run_evaluate(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    try:
+        sub = getattr(args, "evaluate_command", None)
+        if sub == "response":
+            from bounty_hunter.discovery import response_semantics
+
+            payload = _evaluate_payload(args)
+            unknown = set(payload) - _RESPONSE_KEYS
+            if unknown:
+                raise ValueError(f"unsupported response fields: {', '.join(sorted(unknown))}")
+            if "status" not in payload:
+                raise ValueError("response input requires status")
+            result = response_semantics.classify_response(**payload)
+        elif sub == "oauth-redirect":
+            from bounty_hunter.discovery import oauth_redirects
+
+            payload = _evaluate_payload(args)
+            if getattr(args, "url", None):
+                payload["redirect_uri"] = args.url
+            unknown = set(payload) - _OAUTH_KEYS
+            if unknown:
+                raise ValueError(f"unsupported oauth-redirect fields: {', '.join(sorted(unknown))}")
+            result = oauth_redirects.evaluate_redirect_uri(
+                payload.pop("redirect_uri", ""),
+                payload.pop("policy", None),
+                **payload,
+            )
+        elif sub == "risky-surfaces":
+            from bounty_hunter.discovery import risky_surfaces
+
+            payload = _evaluate_payload(args)
+            text = getattr(args, "text", None)
+            if text is None:
+                text = payload.pop("text", "")
+            specs = payload.pop("specs", None)
+            config = payload.pop("config", None)
+            if payload:
+                raise ValueError(
+                    f"unsupported risky-surfaces fields: {', '.join(sorted(payload))}"
+                )
+            if specs is not None:
+                surfaces = risky_surfaces.detect_surfaces(specs, text=str(text or ""))
+            else:
+                surfaces = risky_surfaces.detect_text_surfaces(str(text or ""))
+            result: dict[str, Any] = {
+                "surfaces": [surface.to_dict() for surface in surfaces],
+                "count": len(surfaces),
+            }
+            if config is not None:
+                forbidden = risky_surfaces.find_forbidden_actions(config)
+                result["forbidden_actions"] = list(forbidden)
+                result["blocked"] = bool(forbidden)
+        elif sub == "mass-assignment":
+            from bounty_hunter.discovery import mass_assignment
+
+            payload = _evaluate_payload(args)
+            unknown = set(payload) - _MASS_ASSIGNMENT_KEYS
+            if unknown:
+                raise ValueError(
+                    f"unsupported mass-assignment fields: {', '.join(sorted(unknown))}"
+                )
+            if "field_name" not in payload:
+                raise ValueError("mass-assignment input requires field_name")
+            cleanup_raw = payload.get("cleanup")
+            if isinstance(cleanup_raw, Mapping):
+                payload["cleanup"] = mass_assignment.CleanupResult(
+                    attempted=bool(cleanup_raw.get("attempted", False)),
+                    ok=bool(cleanup_raw.get("ok", True)),
+                    detail=str(cleanup_raw.get("detail", "") or ""),
+                )
+            result = mass_assignment.evaluate_variant(**payload).to_dict()
+        elif sub == "tip-evidence":
+            from bounty_hunter.discovery import fp_ledger
+
+            finding_path = getattr(args, "input", None) or getattr(args, "finding", None)
+            if not finding_path:
+                raise ValueError("tip-evidence requires --input <finding.json>")
+            finding = _field_trial_read_record(Path(finding_path).expanduser())
+            if not isinstance(finding, Mapping):
+                raise ValueError("finding must be a JSON object")
+            tip, errors = fp_ledger.extract_tip_evidence(finding)
+            gate_errors = fp_ledger.tip_evidence_gate_errors(tip, finding=finding)
+            result = {
+                "tip_evidence": tip,
+                "errors": list(errors),
+                "gate_errors": list(gate_errors),
+                "ok": not errors and not gate_errors,
+            }
+        elif sub == "signals":
+            from bounty_hunter.discovery import response_signals
+
+            payload = _evaluate_payload(args)
+            unknown = set(payload) - {"text", "args_text", "result_text", "playbooks"}
+            if unknown:
+                raise ValueError(
+                    f"unsupported signals fields: {', '.join(sorted(unknown))}"
+                )
+            text = getattr(args, "text", None)
+            if text is None:
+                text = payload.get("text", "")
+            args_text = getattr(args, "args", None)
+            if args_text is None:
+                args_text = payload.get("args_text", "")
+            result_text = getattr(args, "result", None)
+            if result_text is None:
+                result_text = payload.get("result_text", "")
+            result = response_signals.evaluate_signals(
+                str(text or ""),
+                args_text=str(args_text or ""),
+                result_text=str(result_text or ""),
+                playbooks=payload.get("playbooks"),
+            )
+        elif sub == "cvss":
+            from bounty_hunter.security import cvss
+
+            payload = _evaluate_payload(args)
+            if getattr(args, "vector", None):
+                payload["vector"] = args.vector
+            unknown = set(payload) - {
+                "vector",
+                "metrics",
+                "capabilities",
+                "max_score",
+                "dubious",
+            }
+            if unknown:
+                raise ValueError(f"unsupported cvss fields: {', '.join(sorted(unknown))}")
+            result = cvss.evaluate_cvss(**payload)
+        else:
+            raise ValueError("unknown evaluate subcommand")
+        if as_json:
+            print(json.dumps(_autonomy_payload(result), indent=2, default=str))
+        else:
+            print(json.dumps(_autonomy_payload(result), indent=2, default=str))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        if as_json:
+            print(json.dumps({"ok": False, "error": type(exc).__name__, "message": str(exc)}))
+        else:
+            print(f"Evaluate error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _run_schedule(args: argparse.Namespace) -> int:
@@ -2582,6 +2999,36 @@ def _run_benchmark(args: argparse.Namespace) -> int:
     try:
         from bounty_hunter.autonomy import benchmark as bench_module
 
+        if bool(getattr(args, "methodology", False)):
+            from bounty_hunter.autonomy import methodology_benchmark as method_module
+
+            report = method_module.run_methodology_benchmark()
+            payload = _autonomy_payload(report)
+            if args.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                meta = report.get("metadata", {})
+                print(
+                    f"methodology benchmark: {report.get('passed_scenarios', 0)}/"
+                    f"{report.get('scenario_count', 0)} scenarios passed"
+                )
+                print(f"evidence_kind: {meta.get('evidence_kind')}")
+                print(
+                    "live_target_validated: "
+                    f"{str(bool(meta.get('live_target_validated'))).lower()}"
+                )
+                print(
+                    f"detection_rate: {report.get('detection_rate', 0.0):.2f} "
+                    f"false_positive_rate: {report.get('false_positive_rate', 0.0):.2f}"
+                )
+                for item in report.get("scenarios", []):
+                    status = "pass" if item.get("passed") else "fail"
+                    print(
+                        f"  [{status}] {item.get('scenario_id')}: "
+                        f"{item.get('tip_class')} - {item.get('description')}"
+                    )
+                print(str(meta.get("disclaimer", "")))
+            return 0 if report.get("failed_scenarios", 0) == 0 else 1
         if bool(getattr(args, "scenarios", False)):
             report = bench_module.run_scenario_suite(
                 ws,
@@ -3125,6 +3572,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_sshow.add_argument("--workspace", help="Workspace root override")
     p_sshow.add_argument("--json", action="store_true")
 
+    p_rules = sub.add_parser(
+        "rules", help="Inspect versioned markdown security-check rules (untrusted reference data)"
+    )
+    p_rules_sub = p_rules.add_subparsers(dest="rules_command")
+    p_rlist = p_rules_sub.add_parser("list", help="List available security-check rules")
+    p_rlist.add_argument("--rules-dir", help="Rules directory override")
+    p_rlist.add_argument("--workspace", help="Workspace root override")
+    p_rlist.add_argument("--category", help="Filter by category path prefix")
+    p_rlist.add_argument("--search", help="Filter by case-insensitive keyword")
+    p_rlist.add_argument("--json", action="store_true")
+    p_rshow = p_rules_sub.add_parser("show", help="Show one rule wrapped as untrusted reference data")
+    p_rshow.add_argument("rule_id")
+    p_rshow.add_argument("--rules-dir", help="Rules directory override")
+    p_rshow.add_argument("--workspace", help="Workspace root override")
+    p_rshow.add_argument("--json", action="store_true")
+    p_rvalidate = p_rules_sub.add_parser("validate", help="Validate the rule directory and print versions")
+    p_rvalidate.add_argument("--rules-dir", help="Rules directory override")
+    p_rvalidate.add_argument("--workspace", help="Workspace root override")
+    p_rvalidate.add_argument("--json", action="store_true")
+    p_rsnap = p_rules_sub.add_parser("snapshot", help="Print a frozen JSON-safe snapshot of selected rules")
+    p_rsnap.add_argument("--rules-dir", help="Rules directory override")
+    p_rsnap.add_argument("--workspace", help="Workspace root override")
+    p_rsnap.add_argument("--category", help="Filter by category path prefix")
+    p_rsnap.add_argument("--search", help="Filter by case-insensitive keyword")
+    p_rsnap.add_argument("--json", action="store_true")
+
     p_memory = sub.add_parser("memory", help="Manage bounded, redacted workspace memory notes")
     p_memory_sub = p_memory.add_subparsers(dest="memory_command")
     p_mrem = p_memory_sub.add_parser("remember", help="Store a memory note")
@@ -3145,6 +3618,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_mforget.add_argument("key")
     p_mforget.add_argument("--workspace", help="Workspace root override")
     p_mforget.add_argument("--json", action="store_true")
+
+    p_fp = sub.add_parser(
+        "fp",
+        help="Killed false-positive catalog and bounded redacted workspace ledger",
+    )
+    p_fp_sub = p_fp.add_subparsers(dest="fp_command")
+
+    def _fp_sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        subp = p_fp_sub.add_parser(name, help=help_text)
+        subp.add_argument("--workspace", help="Workspace root override")
+        subp.add_argument("--json", action="store_true")
+        return subp
+
+    _fp_sub("catalog", "List the deterministic known false-positive catalog")
+    p_fpscan = _fp_sub("scan", "Scan finding JSON or text for catalog and ledger matches")
+    p_fpscan.add_argument("--finding", help="Finding JSON path")
+    p_fpscan.add_argument("--text", help="Inline finding text to scan")
+    p_fpscan.add_argument("--limit", type=int, default=5)
+    p_fprecord = _fp_sub("record", "Record a killed false positive in the workspace ledger")
+    p_fprecord.add_argument("--finding", required=True, help="Finding JSON path")
+    p_fprecord.add_argument("--reason", default="")
+    p_fprecord.add_argument("--category", default="")
+    p_fplookup = _fp_sub("lookup", "Look up similar prior killed false positives")
+    p_fplookup.add_argument("--query", help="Text or JSON object query")
+    p_fplookup.add_argument("--finding", help="Finding JSON path")
+    p_fplookup.add_argument("--limit", type=int, default=5)
+    p_fplist = _fp_sub("list", "List recorded killed false positives")
+    p_fplist.add_argument("--limit", type=int, default=20)
+
+    p_eval = sub.add_parser(
+        "evaluate",
+        help="Bounded, redacted local evaluators (no network access)",
+    )
+    p_eval_sub = p_eval.add_subparsers(dest="evaluate_command")
+
+    def _eval_sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        subp = p_eval_sub.add_parser(name, help=help_text)
+        subp.add_argument("--workspace", help="Workspace root override")
+        subp.add_argument("--json", action="store_true")
+        return subp
+
+    eval_resp = _eval_sub("response", "Classify an HTTP response semantically (JSON input)")
+    eval_resp.add_argument("--input", required=True, help="JSON input file path")
+    eval_oauth = _eval_sub("oauth-redirect", "Evaluate OAuth redirect_uri parser differentials (JSON input or --url)")
+    eval_oauth.add_argument("--input", help="JSON input file path")
+    eval_oauth.add_argument("--url", help="Redirect URI to evaluate")
+    eval_risk = _eval_sub("risky-surfaces", "Detect high-risk surfaces in text or JSON specs (detection only)")
+    eval_risk.add_argument("--input", help="JSON input file path")
+    eval_risk.add_argument("--text", help="Text to scan for risky surfaces")
+    eval_mass = _eval_sub("mass-assignment", "Evaluate one mass-assignment variant observation (JSON input)")
+    eval_mass.add_argument("--input", required=True, help="JSON input file path")
+    eval_tip = _eval_sub("tip-evidence", "Extract and validate tip_evidence from a finding JSON")
+    eval_tip.add_argument("--input", "--finding", dest="input", required=True, help="Finding JSON path")
+    eval_signals = _eval_sub(
+        "signals", "Detect response signals and playbook cues in bounded untrusted text"
+    )
+    eval_signals.add_argument("--input", help="JSON input file path")
+    eval_signals.add_argument("--text", help="Response text to scan")
+    eval_signals.add_argument("--args", help="Arguments side of a tool call")
+    eval_signals.add_argument("--result", help="Result side of a tool call")
+    eval_cvss = _eval_sub(
+        "cvss", "Compute deterministic CVSS v3.1 base score with optional clipping/caps"
+    )
+    eval_cvss.add_argument("--input", help="JSON input file path")
+    eval_cvss.add_argument("--vector", help="CVSS 3.x base vector string")
 
     p_sched = sub.add_parser("schedule", help="Manage persistent hunt schedules (created disabled and paused)")
     p_sched_sub = p_sched.add_subparsers(dest="schedule_command")
@@ -3223,6 +3761,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--scenarios",
         action="store_true",
         help="Run the offline multi-scenario efficacy suite (loopback only; never live-target validated)",
+    )
+    p_bench.add_argument(
+        "--methodology",
+        action="store_true",
+        help="Run the offline methodology tip-class benchmark suite (loopback/in-process only; never live-target validated)",
     )
     p_bench.add_argument(
         "--policy",
@@ -3339,10 +3882,22 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "skills_command", None) is None:
             parser.parse_args(["skills", "--help"])
         return _run_skills(args)
+    if cmd == "rules":
+        if getattr(args, "rules_command", None) is None:
+            parser.parse_args(["rules", "--help"])
+        return _run_rules(args)
     if cmd == "memory":
         if getattr(args, "memory_command", None) is None:
             parser.parse_args(["memory", "--help"])
         return _run_memory(args)
+    if cmd == "fp":
+        if getattr(args, "fp_command", None) is None:
+            parser.parse_args(["fp", "--help"])
+        return _run_fp(args)
+    if cmd == "evaluate":
+        if getattr(args, "evaluate_command", None) is None:
+            parser.parse_args(["evaluate", "--help"])
+        return _run_evaluate(args)
     if cmd == "schedule":
         if getattr(args, "schedule_command", None) is None:
             parser.parse_args(["schedule", "--help"])

@@ -409,6 +409,32 @@ def _bound_stateful_result(
     return out
 
 
+def _bound_tool_result(
+    result: Mapping[str, Any],
+    tool: str,
+    *,
+    sensitive: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deeply redact, JSON-safely bound, and label a non-stateful tool result."""
+    value: Any = result
+    if sensitive:
+        value = _scrub_stateful_value(value, sensitive)
+    bounded, truncated = _bounded_redacted_value(
+        value,
+        max_str=MAX_STATEFUL_STRUCT_STR,
+        max_items=MAX_STATEFUL_STRUCT_ITEMS,
+        max_depth=MAX_STATEFUL_STRUCT_DEPTH,
+    )
+    if not isinstance(bounded, Mapping):
+        bounded = {"value": bounded}
+        truncated = True
+    out = dict(bounded)
+    out["tool"] = tool
+    out["ok"] = bool(out.get("ok", True))
+    out["truncated"] = bool(out.get("truncated")) or bool(truncated)
+    return out
+
+
 def _redact_json_value(value: Any) -> Any:
     """Recursively redact secrets from string keys and values in JSON-like data."""
     if isinstance(value, Mapping):
@@ -1324,6 +1350,265 @@ class SafeTypedTools:
         for host in hosts:
             limiter.wait(host)
 
+    def _build_scoped_fetcher(
+        self,
+        *,
+        label: str,
+        default_timeout: float = 10.0,
+        min_timeout: float = 0.1,
+        max_timeout: float = 30.0,
+        max_body_bytes: int = MAX_PROTOCOL_RESPONSE_BYTES,
+        require_grant_doc: bool = False,
+    ) -> tuple[Any, dict[str, Any], ActiveGrantConfig, dict[str, str], ProgramDetail]:
+        """Build a fail-closed per-request fetcher plus validated program reference.
+
+        Every request revalidates the active grant, the raw grant document methods
+        (when a document is provided), scope authorization, method allowlists,
+        safe-harbor headers, body bounds, and per-host pacing before transport.
+        """
+        live_cfg = self._require_grant_config()
+        if require_grant_doc and not isinstance(self.active_grant, Mapping):
+            raise SafeToolError(
+                f"{label} requires a raw owner-approved active testing grant document",
+                code="invalid_grant",
+                status=403,
+            )
+        try:
+            safe_harbor = _parse_http_headers(
+                live_cfg.safe_harbor_headers,
+                label="safe-harbor headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+        except SafeToolError as exc:
+            raise SafeToolError(
+                f"active grant safe-harbor headers invalid: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not safe_harbor:
+            raise SafeToolError(
+                "active grant requires non-empty safe_harbor_headers",
+                code="invalid_grant",
+                status=403,
+            )
+        harbor_lower = {name.lower() for name in safe_harbor}
+
+        if not isinstance(self.scope, Mapping) or not self.scope:
+            raise SafeToolError(
+                "active tool denied: missing or invalid scope authorization",
+                code="missing_scope",
+                status=403,
+            )
+        try:
+            scope_dict = dict(self.scope)
+            scope_guard.validate_scope(scope_dict)
+            if scope_dict.get("status") != "active" or not scope_dict.get("allow_active_testing"):
+                raise ValueError("active HTTP testing is not authorized by scope")
+            scope_guard.check_fresh(scope_dict, now=self._now)
+            scope_guard.min_interval(scope_dict, now=self._now)
+            scope_guard.cash_eligible(scope_dict)
+            key = scope_guard.program_key(scope_dict)
+            platform, handle = key.split(":", 1)
+            evaluated_assets = scope_guard.eligible_assets(scope_dict)
+            verified_at = scope_guard.parse_time(scope_dict.get("verified_at"), "scope.verified_at")
+            try:
+                scope_hash = scope_guard.scope_hash(scope_dict)
+            except (TypeError, ValueError):
+                scope_hash = ""
+            summary = ProgramSummary(
+                platform=platform,
+                handle=handle,
+                name=str(scope_dict.get("program_name") or ""),
+                program_url=str(scope_dict.get("program_url") or ""),
+                policy_url=str(scope_dict.get("policy_url") or ""),
+                submission_state="open",
+                offers_bounties=True,
+                has_live_surface=True,
+                updated_at=verified_at,
+            )
+            program_assets = tuple(
+                ScopeAsset(
+                    platform=platform,
+                    program_handle=handle,
+                    asset_type="http",
+                    identifier=str(asset["origin"]),
+                    origin=str(asset["origin"]),
+                    paths=tuple(asset.get("paths") or ()),
+                    excluded_paths=tuple(asset.get("excluded_paths") or ()),
+                    bounty_eligible=True,
+                )
+                for asset in evaluated_assets
+            )
+            raw_rate_limits = scope_dict.get("rate_limits")
+            program = ProgramDetail(
+                summary=summary,
+                policy_evidence=str(scope_dict.get("policy_evidence") or ""),
+                cash_paying=True,
+                cash_bounty_verified=True,
+                allow_active_testing=True,
+                rate_limits=dict(raw_rate_limits) if isinstance(raw_rate_limits, Mapping) else {},
+                required_headers=dict(safe_harbor),
+                assets=program_assets,
+                verified_at=verified_at,
+                scope_hash=scope_hash,
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            raise SafeToolError(
+                f"scope authorization invalid for {label}: {exc}",
+                code="scope_denied",
+                status=403,
+            ) from exc
+
+        def adapter_fetcher(
+            url: str,
+            *,
+            method: str = "GET",
+            headers: Optional[Mapping[str, str]] = None,
+            body: Any = None,
+            timeout: float = default_timeout,
+        ) -> tuple[int, dict[str, str], str]:
+            if not isinstance(url, str) or not url.strip():
+                raise SafeToolError(
+                    f"{label} request requires a non-empty URL",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            raw_url = url.strip()
+            if len(raw_url) > MAX_URL_LENGTH or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw_url):
+                raise SafeToolError(
+                    f"{label} request URL is invalid",
+                    code="scope_denied",
+                    status=403,
+                )
+            try:
+                parsed = urllib.parse.urlsplit(raw_url)
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise SafeToolError(
+                    f"{label} request URL is malformed",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            if parsed.scheme.lower() != "https" or not parsed.hostname:
+                raise SafeToolError(
+                    f"{label} requires an absolute https URL with a host",
+                    code="scope_denied",
+                    status=403,
+                )
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or parsed_port is not None
+                or parsed.fragment
+            ):
+                raise SafeToolError(
+                    f"{label} URL must not include credentials, explicit port, or fragment",
+                    code="scope_denied",
+                    status=403,
+                )
+            if not isinstance(method, str):
+                raise SafeToolError(
+                    f"{label} requested an invalid HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+            clean_method = method.strip().upper()
+            if clean_method not in _SAFE_HTTP_METHODS:
+                raise SafeToolError(
+                    f"{label} requested an unsupported HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+            request_cfg = self._require_grant_config()
+            try:
+                request_cfg.validate_target_url(raw_url)
+            except ToolSafetyError as exc:
+                raise SafeToolError(
+                    f"active grant denied {label} request",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            try:
+                scope_guard.authorize(scope_dict, raw_url, now=self._now, method=clean_method)
+            except (ValueError, TypeError) as exc:
+                raise SafeToolError(
+                    f"scope denied {label} request: {exc}",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            if isinstance(self.active_grant, Mapping) and not self._grant_document_allows_method(
+                self.active_grant, raw_url, clean_method
+            ):
+                raise SafeToolError(
+                    f"active grant denied {label} HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+            request_headers = _parse_http_headers(
+                headers,
+                label=f"{label} headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+            merged_headers = {
+                name: value
+                for name, value in request_headers.items()
+                if name.lower() not in harbor_lower
+            }
+            merged_headers.update(safe_harbor)
+            if body is None:
+                data: Optional[bytes] = None
+            elif isinstance(body, (bytes, bytearray)):
+                data = bytes(body)
+            elif isinstance(body, str):
+                data = body.encode("utf-8")
+            else:
+                raise SafeToolError(
+                    f"{label} request body must be text or bytes",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            if data is not None and len(data) > MAX_HTTP_BODY_BYTES:
+                raise SafeToolError(
+                    f"{label} request body exceeds max size ({MAX_HTTP_BODY_BYTES} bytes)",
+                    code="size_limit",
+                    status=413,
+                )
+            if timeout is None:
+                timeout_value = default_timeout
+            else:
+                if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                    raise SafeToolError(
+                        "timeout_seconds must be a number",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+                timeout_value = float(timeout)
+                if not math.isfinite(timeout_value) or timeout_value <= 0:
+                    raise SafeToolError(
+                        "timeout_seconds must be positive and finite",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+                timeout_value = min(max(timeout_value, min_timeout), max_timeout)
+            self._pace(request_cfg, [raw_url])
+            try:
+                status, response_headers, _location, body_bytes, _truncated = self._http_send(
+                    cfg=request_cfg,
+                    method=clean_method,
+                    url=raw_url,
+                    headers=merged_headers,
+                    data=data,
+                    timeout=timeout_value,
+                    max_body_bytes=max_body_bytes,
+                )
+            except SafeToolError as exc:
+                if exc.code in {"timeout", "proxy_error", "connection_error", "request_error"}:
+                    return 0, {}, ""
+                raise
+            return status, response_headers, body_bytes.decode("utf-8", "replace")
+
+        return adapter_fetcher, scope_dict, live_cfg, safe_harbor, program
+
     # ------------------------------------------------------------------
     # General active HTTP tool (proxy + grant + scope enforced)
     # ------------------------------------------------------------------
@@ -1577,7 +1862,7 @@ class SafeTypedTools:
         if len(redacted_body) > MAX_OUTPUT_CHARS:
             redacted_body = redacted_body[:MAX_OUTPUT_CHARS]
             truncated = True
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "tool": "http_request",
             "url": clean_urls[0],
@@ -1591,6 +1876,43 @@ class SafeTypedTools:
             "bytes": len(body_bytes),
             "truncated": truncated,
         }
+        # Online response signals + methodology cues are attached automatically
+        # so the autonomous agent sees framework/error hints without a second
+        # tool call.  Advisory only; never breaks a successful fetch.
+        try:
+            from bounty_hunter.discovery.response_signals import evaluate_signals
+
+            header_text = "\n".join(
+                f"{name}: {value}" for name, value in (response_headers or {}).items()
+            )
+            combined = f"{header_text}\n{redacted_body}".strip()
+            signal_report = evaluate_signals(
+                text=redacted_body,
+                args_text=f"{clean_method} {clean_urls[0]}",
+                result_text=combined,
+            )
+            hits = signal_report.get("signals") or []
+            if hits:
+                result["signals"] = [
+                    {"name": hit.get("name"), "label": hit.get("label"), "snippet": hit.get("snippet")}
+                    for hit in hits[:24]
+                ]
+            cues = signal_report.get("cues") or []
+            if cues:
+                result["playbook_cues"] = [
+                    {
+                        "playbook_id": cue.get("playbook_id"),
+                        "name": cue.get("name"),
+                        "summary": cue.get("summary"),
+                        "related_skills": cue.get("related_skills", []),
+                        "evidence": cue.get("evidence", ""),
+                        "untrusted": True,
+                    }
+                    for cue in cues[:8]
+                ]
+        except Exception:  # noqa: BLE001 - advisory enrichment must not lose live data
+            pass
+        return result
 
     # ------------------------------------------------------------------
     # Deterministic protocol exposure scanner (delegates to discovery)
@@ -2744,6 +3066,1207 @@ class SafeTypedTools:
         }
 
     # ------------------------------------------------------------------
+    # Local deterministic methodology evaluators
+    # ------------------------------------------------------------------
+    def _impl_response_signals(
+        self,
+        text: Any = "",
+        args_text: Any = "",
+        result_text: Any = "",
+        playbooks: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"response_signals got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        for name, value in (("text", text), ("args_text", args_text), ("result_text", result_text)):
+            if value is not None and not isinstance(value, str):
+                raise SafeToolError(
+                    f"{name} must be a string", code="invalid_arguments", status=400
+                )
+        from bounty_hunter.discovery.response_signals import evaluate_signals
+
+        result = evaluate_signals(
+            text or "",
+            args_text=args_text or "",
+            result_text=result_text or "",
+            playbooks=playbooks,
+        )
+        return _bound_tool_result({"ok": True, **result}, "response_signals")
+
+    def _impl_cvss_score(
+        self,
+        vector: Any = None,
+        metrics: Any = None,
+        capabilities: Any = None,
+        max_score: Any = None,
+        dubious: Any = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"cvss_score got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        from bounty_hunter.security import cvss
+
+        result = cvss.evaluate_cvss(
+            vector=vector,
+            metrics=metrics,
+            capabilities=capabilities,
+            max_score=max_score,
+            dubious=dubious,
+        )
+        return _bound_tool_result({"ok": True, **result}, "cvss_score")
+
+    def _impl_security_rules(
+        self,
+        action: Any = "list",
+        rule_id: Any = "",
+        category: Any = "",
+        search: Any = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"security_rules got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(action, str) or action not in {"list", "show", "validate"}:
+            raise SafeToolError(
+                "action must be one of list/show/validate",
+                code="invalid_arguments",
+                status=400,
+            )
+        for name, value in (("rule_id", rule_id), ("category", category), ("search", search)):
+            if value is not None and not isinstance(value, str):
+                raise SafeToolError(
+                    f"{name} must be a string", code="invalid_arguments", status=400
+                )
+        from bounty_hunter.autonomy.security_checks import (
+            filter_rules,
+            load_security_checks,
+            render_rule_prompt_block,
+            snapshot_rules,
+            validate_snapshot,
+        )
+
+        candidates: list[Path] = [self.workspace_root / "rules" / "security-checks"]
+        try:
+            from bounty_hunter.core.settings import default_repo_root
+
+            repo_dir = Path(default_repo_root()) / "rules" / "security-checks"
+            if repo_dir not in candidates:
+                candidates.append(repo_dir)
+        except Exception:  # noqa: BLE001
+            pass
+        rules_dir = next((path for path in candidates if path.is_dir()), None)
+        if rules_dir is None:
+            raise SafeToolError(
+                "no security-check rules directory available inside workspace or repo",
+                code="unavailable",
+                status=404,
+            )
+        rules = load_security_checks(rules_dir)
+        if action == "list":
+            selected = filter_rules(rules, category=category or None, search=search or None)
+            return _bound_tool_result(
+                {
+                    "ok": True,
+                    "rules": [rule.to_dict(include_body=False) for rule in selected],
+                    "count": len(selected),
+                    "untrusted": True,
+                },
+                "security_rules",
+            )
+        if action == "show":
+            raw_id = (rule_id or "").strip()
+            rule = next((item for item in rules if item.id == raw_id), None)
+            if rule is None:
+                raise SafeToolError(
+                    f"unknown security-check rule: {raw_id}",
+                    code="not_found",
+                    status=404,
+                )
+            body_limit = 8000
+            entry = rule.to_dict(include_body=False)
+            entry["body"] = rule.body[:body_limit]
+            entry["body_truncated"] = len(rule.body) > body_limit
+            entry["prompt_block"] = render_rule_prompt_block(rule)[:12000]
+            return _bound_tool_result({"ok": True, "rule": entry, "untrusted": True}, "security_rules")
+        snapshot = snapshot_rules(rules)
+        errors = validate_snapshot(snapshot)
+        return _bound_tool_result(
+            {
+                "ok": not errors,
+                "count": len(rules),
+                "snapshot_digest": snapshot["snapshot_digest"],
+                "errors": errors,
+                "untrusted": True,
+            },
+            "security_rules",
+        )
+
+    def _impl_classify_response(
+        self,
+        status: Any = None,
+        headers: Any = None,
+        body: Any = "",
+        url: Any = "",
+        method: Any = "GET",
+        request_headers: Any = None,
+        request_body: Any = None,
+        request_query: Any = None,
+        request_inputs: Any = (),
+        content_type: Any = "",
+        approved_hosts: Any = (),
+        owner_markers: Any = (),
+        other_owner_markers: Any = (),
+        public_markers: Any = (),
+        sample_markers: Any = (),
+        shared_markers: Any = (),
+        guest_markers: Any = (),
+        expected_owner_label: Any = None,
+        expected_total: Any = None,
+        authenticated: Any = False,
+        extra_secrets: Any = (),
+        max_body_bytes: Any = None,
+        max_fields: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"classify_response got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if isinstance(status, bool) or not isinstance(status, int) or not (0 <= status <= 999):
+            raise SafeToolError(
+                "status must be an integer in 0..999",
+                code="invalid_arguments",
+                status=400,
+            )
+        if headers is not None and not isinstance(headers, Mapping):
+            raise SafeToolError("headers must be an object", code="invalid_arguments", status=400)
+        if not isinstance(body, str):
+            raise SafeToolError("body must be a string", code="invalid_arguments", status=400)
+        if not isinstance(url, str) or not isinstance(method, str):
+            raise SafeToolError("url and method must be strings", code="invalid_arguments", status=400)
+        if request_headers is not None and not isinstance(request_headers, Mapping):
+            raise SafeToolError(
+                "request_headers must be an object", code="invalid_arguments", status=400
+            )
+        if request_body is not None and not isinstance(request_body, str):
+            raise SafeToolError(
+                "request_body must be a string", code="invalid_arguments", status=400
+            )
+        if request_query is not None and not isinstance(request_query, str):
+            raise SafeToolError(
+                "request_query must be a string", code="invalid_arguments", status=400
+            )
+        if not isinstance(authenticated, bool):
+            raise SafeToolError(
+                "authenticated must be a boolean", code="invalid_arguments", status=400
+            )
+        if expected_total is not None and (
+            isinstance(expected_total, bool) or not isinstance(expected_total, int) or expected_total < 0
+        ):
+            raise SafeToolError(
+                "expected_total must be a non-negative integer",
+                code="invalid_arguments",
+                status=400,
+            )
+        if expected_owner_label is not None and not isinstance(expected_owner_label, str):
+            raise SafeToolError(
+                "expected_owner_label must be a string",
+                code="invalid_arguments",
+                status=400,
+            )
+        if max_body_bytes is None:
+            body_limit = 256 * 1024
+        else:
+            if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or not (1 <= max_body_bytes <= MAX_PROTOCOL_RESPONSE_BYTES):
+                raise SafeToolError(
+                    f"max_body_bytes must be 1..{MAX_PROTOCOL_RESPONSE_BYTES}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            body_limit = max_body_bytes
+        if max_fields is None:
+            field_limit = 100
+        else:
+            if isinstance(max_fields, bool) or not isinstance(max_fields, int) or not (1 <= max_fields <= 300):
+                raise SafeToolError(
+                    "max_fields must be 1..300", code="invalid_arguments", status=400
+                )
+            field_limit = max_fields
+        if request_inputs is None:
+            request_inputs = ()
+        elif isinstance(request_inputs, (str, bytes)) or not isinstance(request_inputs, (list, tuple)):
+            raise SafeToolError(
+                "request_inputs must be an array", code="invalid_arguments", status=400
+            )
+        from bounty_hunter.discovery.response_semantics import classify_response
+
+        summary = classify_response(
+            status,
+            headers,
+            body,
+            url=url,
+            method=method,
+            request_headers=dict(request_headers) if isinstance(request_headers, Mapping) else None,
+            request_body=request_body,
+            request_query=request_query,
+            request_inputs=request_inputs,
+            content_type=str(content_type or ""),
+            approved_hosts=_string_list(approved_hosts, "approved_hosts", allow_str=True, max_items=20),
+            owner_markers=_string_list(owner_markers, "owner_markers", allow_str=True, max_items=30),
+            other_owner_markers=_string_list(
+                other_owner_markers, "other_owner_markers", allow_str=True, max_items=30
+            ),
+            public_markers=_string_list(public_markers, "public_markers", allow_str=True, max_items=30),
+            sample_markers=_string_list(sample_markers, "sample_markers", allow_str=True, max_items=30),
+            shared_markers=_string_list(shared_markers, "shared_markers", allow_str=True, max_items=30),
+            guest_markers=_string_list(guest_markers, "guest_markers", allow_str=True, max_items=30),
+            expected_owner_label=expected_owner_label,
+            expected_total=expected_total,
+            authenticated=authenticated,
+            extra_secrets=_string_list(extra_secrets, "extra_secrets", allow_str=True, max_items=50),
+            max_body_bytes=body_limit,
+            max_fields=field_limit,
+        )
+        return _bound_tool_result({"ok": True, **summary}, "classify_response")
+
+    def _impl_oauth_redirect_eval(
+        self,
+        redirect_uri: Any = None,
+        duplicate_values: Any = None,
+        query: Any = None,
+        policy: Any = None,
+        request_url: Any = "",
+        status: Any = None,
+        headers: Any = None,
+        body: Any = "",
+        chain: Any = None,
+        approved_origins: Any = (),
+        approved_hosts: Any = (),
+        approved_redirect_uris: Any = (),
+        allow_localhost: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"oauth_redirect_eval got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if policy is not None and not isinstance(policy, Mapping):
+            raise SafeToolError("policy must be an object", code="invalid_arguments", status=400)
+        if redirect_uri is not None and not isinstance(redirect_uri, str):
+            raise SafeToolError("redirect_uri must be a string", code="invalid_arguments", status=400)
+        if query is not None and not isinstance(query, str):
+            raise SafeToolError("query must be a string", code="invalid_arguments", status=400)
+        if not isinstance(request_url, str) or not isinstance(body, str):
+            raise SafeToolError("request_url and body must be strings", code="invalid_arguments", status=400)
+        if headers is not None and not isinstance(headers, Mapping):
+            raise SafeToolError("headers must be an object", code="invalid_arguments", status=400)
+        if allow_localhost is not None and not isinstance(allow_localhost, bool):
+            raise SafeToolError("allow_localhost must be a boolean", code="invalid_arguments", status=400)
+        if status is not None and (
+            isinstance(status, bool) or not isinstance(status, int) or not (0 <= status <= 999)
+        ):
+            raise SafeToolError("status must be an integer in 0..999", code="invalid_arguments", status=400)
+        origins = _string_list(approved_origins, "approved_origins", allow_str=True, max_items=50)
+        hosts = _string_list(approved_hosts, "approved_hosts", allow_str=True, max_items=50)
+        redirects = _string_list(
+            approved_redirect_uris, "approved_redirect_uris", allow_str=True, max_items=50
+        )
+        dupes = _string_list(duplicate_values, "duplicate_values", allow_str=False, max_items=20)
+        chain_list = _string_list(chain, "chain", allow_str=False, max_items=20)
+        from bounty_hunter.discovery.oauth_redirects import (
+            evaluate_oauth_response,
+            evaluate_redirect_uri,
+        )
+
+        out: dict[str, Any] = {"ok": True}
+        has_redirect_input = (
+            redirect_uri is not None or duplicate_values is not None or query is not None
+        )
+        has_response_input = status is not None or headers is not None or bool(body) or bool(chain_list)
+        if not has_redirect_input and not has_response_input:
+            raise SafeToolError(
+                "provide redirect_uri, duplicate_values, or query, and/or response fields",
+                code="invalid_arguments",
+                status=400,
+            )
+        if has_redirect_input:
+            out["redirect_evaluation"] = evaluate_redirect_uri(
+                redirect_uri or "",
+                policy,
+                approved_origins=origins,
+                approved_hosts=hosts,
+                approved_redirect_uris=redirects,
+                allow_localhost=allow_localhost,
+                query=query,
+                duplicate_values=tuple(dupes) if duplicate_values is not None else None,
+            )
+        if has_response_input:
+            out["response_evaluation"] = evaluate_oauth_response(
+                request_url=request_url,
+                status=status if status is not None else 0,
+                headers=headers,
+                body=body,
+                policy=policy,
+                approved_origins=origins,
+                approved_hosts=hosts,
+                approved_redirect_uris=redirects,
+                allow_localhost=allow_localhost,
+                chain=tuple(chain_list) if chain_list else None,
+                redirect_values=tuple(dupes) if duplicate_values is not None and redirect_uri is None else None,
+                redirect_uri=redirect_uri,
+            )
+        return _bound_tool_result(out, "oauth_redirect_eval")
+
+    def _impl_mass_assignment_eval(
+        self,
+        field_name: Any = None,
+        phase: Any = "harmless",
+        status_code: Any = 200,
+        response_body: Any = "",
+        echoed: Any = None,
+        accepted: Any = None,
+        rejected: Any = None,
+        state_before: Any = None,
+        state_after: Any = None,
+        cleanup: Any = None,
+        inventory: Any = None,
+        fields: Any = None,
+        kind: Any = "json",
+        max_variants: Any = 20,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"mass_assignment_eval got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(response_body, str):
+            raise SafeToolError("response_body must be a string", code="invalid_arguments", status=400)
+        if state_before is not None and not isinstance(state_before, Mapping):
+            raise SafeToolError("state_before must be an object", code="invalid_arguments", status=400)
+        if state_after is not None and not isinstance(state_after, Mapping):
+            raise SafeToolError("state_after must be an object", code="invalid_arguments", status=400)
+        for label, value in (("echoed", echoed), ("accepted", accepted), ("rejected", rejected)):
+            if value is not None and not isinstance(value, bool):
+                raise SafeToolError(f"{label} must be a boolean", code="invalid_arguments", status=400)
+        from bounty_hunter.discovery.mass_assignment import (
+            CleanupResult,
+            MassAssignmentPolicy,
+            build_field_inventory,
+            evaluate_variant,
+            generate_variants,
+        )
+        del MassAssignmentPolicy
+
+        out: dict[str, Any] = {"ok": True}
+        if inventory is not None:
+            if not isinstance(inventory, Mapping):
+                raise SafeToolError("inventory must be an object", code="invalid_arguments", status=400)
+            allowed_inv = {"html", "js", "openapi", "graphql_schema", "json_samples"}
+            unknown = set(inventory) - allowed_inv
+            if unknown:
+                raise SafeToolError(
+                    f"inventory has unsupported keys: {', '.join(sorted(str(k) for k in unknown))}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            html = inventory.get("html", "")
+            js = inventory.get("js", "")
+            if not isinstance(html, str) or not isinstance(js, str):
+                raise SafeToolError("inventory html/js must be strings", code="invalid_arguments", status=400)
+            openapi = inventory.get("openapi")
+            graphql_schema = inventory.get("graphql_schema")
+            if openapi is not None and not isinstance(openapi, Mapping):
+                raise SafeToolError("inventory.openapi must be an object", code="invalid_arguments", status=400)
+            if graphql_schema is not None and not isinstance(graphql_schema, Mapping):
+                raise SafeToolError(
+                    "inventory.graphql_schema must be an object", code="invalid_arguments", status=400
+                )
+            samples = inventory.get("json_samples", [])
+            if isinstance(samples, (str, bytes)) or not isinstance(samples, (list, tuple)):
+                raise SafeToolError("inventory.json_samples must be an array", code="invalid_arguments", status=400)
+            inv = build_field_inventory(
+                html=html,
+                js=js,
+                openapi=openapi,
+                graphql_schema=graphql_schema,
+                json_samples=list(samples),
+            )
+            out["inventory"] = {
+                "fields": list(inv.fields),
+                "privileged_fields": list(inv.privileged_fields()),
+                "by_category": {k: list(v) for k, v in inv.by_category().items()},
+                "sources": {k: list(v) for k, v in inv.sources.items()},
+                "truncated": inv.truncated,
+            }
+        if fields is not None:
+            field_list = _string_list(fields, "fields", allow_str=False, max_items=200)
+            if isinstance(max_variants, bool) or not isinstance(max_variants, int) or not (1 <= max_variants <= 50):
+                raise SafeToolError(
+                    "max_variants must be 1..50", code="invalid_arguments", status=400
+                )
+            plan = generate_variants(field_list, kind=str(kind), max_variants=max_variants)
+            out["variants"] = {
+                "kind": plan.kind,
+                "harmless": [v.to_dict() for v in plan.harmless],
+                "privileged": [v.to_dict() for v in plan.privileged],
+                "notes": list(plan.notes),
+            }
+        if field_name is not None:
+            if not isinstance(field_name, str) or not field_name.strip():
+                raise SafeToolError("field_name must be a non-empty string", code="invalid_arguments", status=400)
+            if isinstance(status_code, bool) or not isinstance(status_code, int) or status_code < 0:
+                raise SafeToolError(
+                    "status_code must be a non-negative integer", code="invalid_arguments", status=400
+                )
+            cleanup_result = None
+            if cleanup is not None:
+                if not isinstance(cleanup, Mapping):
+                    raise SafeToolError("cleanup must be an object", code="invalid_arguments", status=400)
+                cleanup_result = CleanupResult(
+                    attempted=bool(cleanup.get("attempted", False)),
+                    ok=bool(cleanup.get("ok", True)),
+                    detail=str(cleanup.get("detail", ""))[:500],
+                )
+            evaluation = evaluate_variant(
+                field_name=field_name,
+                phase=str(phase or "harmless"),
+                status_code=status_code,
+                response_body=response_body,
+                echoed=echoed,
+                accepted=accepted,
+                rejected=rejected,
+                state_before=state_before,
+                state_after=state_after,
+                cleanup=cleanup_result,
+            )
+            out["evaluation"] = evaluation.to_dict()
+        if "inventory" not in out and "variants" not in out and "evaluation" not in out:
+            raise SafeToolError(
+                "provide inventory, fields, or field_name",
+                code="invalid_arguments",
+                status=400,
+            )
+        return _bound_tool_result(out, "mass_assignment_eval")
+
+    def _impl_stored_marker_eval(
+        self,
+        inventory: Any = None,
+        surface: Any = None,
+        marker_seed: Any = None,
+        marker_kind: Any = "text",
+        label: Any = "",
+        rendered: Any = None,
+        template: Any = None,
+        mode: Any = "unescaped",
+        context: Any = None,
+        sanitizer: Any = "untouched",
+        csp: Any = (),
+        trusted_types: Any = "unknown",
+        self_only: Any = None,
+        cleanup: Any = None,
+        field: Any = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"stored_marker_eval got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(marker_kind, str) or not isinstance(label, str):
+            raise SafeToolError("marker_kind and label must be strings", code="invalid_arguments", status=400)
+        if not isinstance(mode, str):
+            raise SafeToolError("mode must be a string", code="invalid_arguments", status=400)
+        if rendered is not None and not isinstance(rendered, str):
+            raise SafeToolError("rendered must be a string", code="invalid_arguments", status=400)
+        if template is not None and not isinstance(template, str):
+            raise SafeToolError("template must be a string", code="invalid_arguments", status=400)
+        if context is not None and not isinstance(context, str):
+            raise SafeToolError("context must be a string", code="invalid_arguments", status=400)
+        if not isinstance(sanitizer, str) or not isinstance(trusted_types, str):
+            raise SafeToolError(
+                "sanitizer and trusted_types must be strings", code="invalid_arguments", status=400
+            )
+        if self_only is not None and not isinstance(self_only, bool):
+            raise SafeToolError("self_only must be a boolean", code="invalid_arguments", status=400)
+        if not isinstance(field, str):
+            raise SafeToolError("field must be a string", code="invalid_arguments", status=400)
+        from bounty_hunter.discovery.stored_markers import (
+            RenderCleanup,
+            RenderObservation,
+            StoredMarkerError,
+            build_surface_inventory,
+            evaluate_render,
+            generate_marker,
+            render_fixture,
+        )
+        del StoredMarkerError
+
+        out: dict[str, Any] = {"ok": True}
+        if inventory is not None:
+            if not isinstance(inventory, Mapping):
+                raise SafeToolError("inventory must be an object", code="invalid_arguments", status=400)
+            unknown = set(inventory) - {"fields", "surfaces"}
+            if unknown:
+                raise SafeToolError(
+                    f"inventory has unsupported keys: {', '.join(sorted(str(k) for k in unknown))}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            fields = _string_list(inventory.get("fields", []), "inventory.fields", allow_str=False, max_items=100)
+            surfaces = None
+            if inventory.get("surfaces") is not None:
+                surfaces = _string_list(
+                    inventory.get("surfaces"), "inventory.surfaces", allow_str=False, max_items=50
+                )
+            inv = build_surface_inventory(fields=fields, surfaces=surfaces)
+            out["inventory"] = {
+                "surfaces": [
+                    {
+                        "name": item.name,
+                        "field": item.field,
+                        "category": item.category,
+                        "victim_reachable": item.victim_reachable,
+                        "privileged": item.privileged,
+                        "self_only": item.self_only,
+                    }
+                    for item in inv.surfaces
+                ],
+                "custom_fields": list(inv.custom_fields),
+                "stored_fields": list(inv.stored_fields),
+            }
+        if surface is not None or marker_seed is not None:
+            if not isinstance(surface, str) or not isinstance(marker_seed, str):
+                raise SafeToolError(
+                    "surface and marker_seed must be strings", code="invalid_arguments", status=400
+                )
+            marker = generate_marker(marker_seed, kind=marker_kind, label=label)
+            if rendered is None:
+                if template is None:
+                    raise SafeToolError(
+                        "provide rendered output or a local fixture template",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+                rendered = render_fixture(template, marker, mode=mode)
+            cleanup_result = None
+            if cleanup is not None:
+                if not isinstance(cleanup, Mapping):
+                    raise SafeToolError("cleanup must be an object", code="invalid_arguments", status=400)
+                cleanup_result = RenderCleanup(
+                    attempted=bool(cleanup.get("attempted", False)),
+                    ok=bool(cleanup.get("ok", True)),
+                    detail=str(cleanup.get("detail", ""))[:500],
+                )
+            observation = RenderObservation(
+                surface=surface,
+                marker=marker,
+                rendered=rendered,
+                context=context,
+                sanitizer=sanitizer,
+                csp=csp if csp is not None else (),
+                trusted_types=trusted_types,
+                self_only=self_only,
+                cleanup=cleanup_result,
+                field=field,
+            )
+            out["marker"] = marker.to_dict()
+            out["evaluation"] = evaluate_render(observation).to_dict()
+        if "inventory" not in out and "evaluation" not in out:
+            raise SafeToolError(
+                "provide inventory and/or surface + marker_seed",
+                code="invalid_arguments",
+                status=400,
+            )
+        return _bound_tool_result(out, "stored_marker_eval")
+
+    def _impl_risky_surface_scan(
+        self,
+        specs: Any = None,
+        text: Any = None,
+        config: Any = None,
+        include_canary_plan: Any = False,
+        proof: Any = None,
+        program_approved_proof: Any = False,
+        manual_validation_complete: Any = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"risky_surface_scan got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(include_canary_plan, bool):
+            raise SafeToolError(
+                "include_canary_plan must be a boolean", code="invalid_arguments", status=400
+            )
+        if not isinstance(program_approved_proof, bool) or not isinstance(
+            manual_validation_complete, bool
+        ):
+            raise SafeToolError(
+                "proof flags must be booleans", code="invalid_arguments", status=400
+            )
+        if config is not None and not isinstance(config, Mapping):
+            raise SafeToolError("config must be an object", code="invalid_arguments", status=400)
+        if proof is not None and not isinstance(proof, Mapping):
+            raise SafeToolError("proof must be an object", code="invalid_arguments", status=400)
+        if text is not None and not isinstance(text, str):
+            raise SafeToolError("text must be a string", code="invalid_arguments", status=400)
+        if specs is not None and (
+            isinstance(specs, (str, bytes)) or not isinstance(specs, (list, tuple))
+        ):
+            raise SafeToolError("specs must be an array", code="invalid_arguments", status=400)
+        if specs is None and text is None and config is None:
+            raise SafeToolError(
+                "provide specs, text, and/or config", code="invalid_arguments", status=400
+            )
+        from bounty_hunter.discovery.risky_surfaces import (
+            build_canary_plan,
+            detect_surfaces,
+            detect_text_surfaces,
+            evaluate_promotion,
+            find_forbidden_actions,
+        )
+
+        forbidden: tuple[str, ...] = ()
+        if config is not None:
+            forbidden = find_forbidden_actions(config)
+            if forbidden:
+                raise SafeToolError(
+                    "forbidden_action_refused: " + ", ".join(forbidden),
+                    code="forbidden_action",
+                    status=403,
+                )
+        surfaces = []
+        if specs is not None:
+            surfaces = list(detect_surfaces(list(specs), text=text or ""))
+        elif text is not None:
+            surfaces = list(detect_text_surfaces(text))
+        rendered_surfaces = []
+        for surface in surfaces:
+            item: dict[str, Any] = {"surface": surface.to_dict()}
+            item["promotion"] = evaluate_promotion(
+                surface,
+                proof=proof,
+                program_approved_proof=program_approved_proof,
+                manual_validation_complete=manual_validation_complete,
+            ).to_dict()
+            if include_canary_plan:
+                item["canary_plan"] = build_canary_plan(surface).to_dict()
+            rendered_surfaces.append(item)
+        return _bound_tool_result(
+            {
+                "ok": True,
+                "count": len(rendered_surfaces),
+                "surfaces": rendered_surfaces,
+                "forbidden_actions": list(forbidden),
+                "live_target_validated": False,
+            },
+            "risky_surface_scan",
+        )
+
+    def _impl_workflow_integrity_checklist(
+        self,
+        workflow_id: Any = None,
+        request_type: Any = None,
+        approval: Any = None,
+        resources: Any = None,
+        policy: Any = None,
+        checks: Any = None,
+        state_before: Any = None,
+        state_after: Any = None,
+        action: Any = "",
+        confirmations: Any = None,
+        cleanup: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"workflow_integrity_checklist got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(workflow_id, str) or not isinstance(request_type, str):
+            raise SafeToolError(
+                "workflow_id and request_type must be strings", code="invalid_arguments", status=400
+            )
+        if approval is not None and not isinstance(approval, Mapping):
+            raise SafeToolError("approval must be an object", code="invalid_arguments", status=400)
+        if resources is not None and not isinstance(resources, Mapping):
+            raise SafeToolError("resources must be an object", code="invalid_arguments", status=400)
+        if policy is not None and not isinstance(policy, Mapping):
+            raise SafeToolError("policy must be an object", code="invalid_arguments", status=400)
+        if checks is not None and not isinstance(checks, Mapping):
+            raise SafeToolError("checks must be an object", code="invalid_arguments", status=400)
+        if state_before is not None and not isinstance(state_before, Mapping):
+            raise SafeToolError("state_before must be an object", code="invalid_arguments", status=400)
+        if state_after is not None and not isinstance(state_after, Mapping):
+            raise SafeToolError("state_after must be an object", code="invalid_arguments", status=400)
+        if cleanup is not None and not isinstance(cleanup, Mapping):
+            raise SafeToolError("cleanup must be an object", code="invalid_arguments", status=400)
+        if not isinstance(action, str):
+            raise SafeToolError("action must be a string", code="invalid_arguments", status=400)
+        from bounty_hunter.discovery.workflow_integrity import (
+            ChecklistItem,
+            CleanupRecord,
+            ManualApproval,
+            WorkflowChecklist,
+            WorkflowPolicy,
+            WorkflowResources,
+        )
+
+        pol = WorkflowPolicy()
+        if policy is not None:
+            allowed_pol = {
+                "allow_state_changes",
+                "require_manual_approval",
+                "require_tester_ownership",
+                "max_evidence_len",
+            }
+            unknown = set(policy) - allowed_pol
+            if unknown:
+                raise SafeToolError(
+                    f"policy has unsupported keys: {', '.join(sorted(str(k) for k in unknown))}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            pol = WorkflowPolicy(
+                allow_state_changes=bool(policy.get("allow_state_changes", False)),
+                require_manual_approval=bool(policy.get("require_manual_approval", True)),
+                require_tester_ownership=bool(policy.get("require_tester_ownership", True)),
+                max_evidence_len=policy.get("max_evidence_len", 280),
+            )
+        approval_obj = None
+        if approval is not None:
+            allowed_ap = {"approved_by", "approval_id", "scope", "approved_at", "expires_at"}
+            unknown = set(approval) - allowed_ap
+            if unknown:
+                raise SafeToolError(
+                    f"approval has unsupported keys: {', '.join(sorted(str(k) for k in unknown))}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            try:
+                approval_obj = ManualApproval(
+                    approved_by=approval.get("approved_by"),
+                    approval_id=approval.get("approval_id"),
+                    scope=approval.get("scope"),
+                    approved_at=approval.get("approved_at"),
+                    expires_at=approval.get("expires_at"),
+                )
+            except Exception as exc:  # noqa: BLE001 - normalize validation errors
+                raise SafeToolError(
+                    f"invalid approval: {type(exc).__name__}: {exc}",
+                    code="invalid_arguments",
+                    status=400,
+                ) from exc
+        resources_obj = None
+        if resources is not None:
+            allowed_res = {"accounts", "mailboxes", "orders", "payment_sandbox"}
+            unknown = set(resources) - allowed_res
+            if unknown:
+                raise SafeToolError(
+                    f"resources has unsupported keys: {', '.join(sorted(str(k) for k in unknown))}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            resources_obj = WorkflowResources(
+                accounts=tuple(resources.get("accounts", ())),
+                mailboxes=tuple(resources.get("mailboxes", ())),
+                orders=tuple(resources.get("orders", ())),
+                payment_sandbox=bool(resources.get("payment_sandbox", False)),
+            )
+        checklist = WorkflowChecklist(
+            workflow_id=workflow_id,
+            request_type=request_type,
+            policy=pol,
+            approval=approval_obj,
+            resources=resources_obj,
+        )
+        if checks is not None:
+            for key, value in checks.items():
+                if not isinstance(key, str):
+                    raise SafeToolError("check keys must be strings", code="invalid_arguments", status=400)
+                if isinstance(value, str):
+                    checklist.verify_item(key, value)
+                elif isinstance(value, Mapping):
+                    verified = bool(value.get("verified", True))
+                    evidence = str(value.get("evidence", ""))
+                    if verified:
+                        if not evidence.strip():
+                            raise SafeToolError(
+                                f"verified check {key!r} requires evidence",
+                                code="invalid_arguments",
+                                status=400,
+                            )
+                        checklist.verify_item(key, evidence)
+                    else:
+                        checklist.mark_item_failed(key, evidence)
+                elif isinstance(value, bool):
+                    if value:
+                        raise SafeToolError(
+                            f"check {key!r} requires evidence text",
+                            code="invalid_arguments",
+                            status=400,
+                        )
+                    checklist.mark_item_failed(key)
+                else:
+                    raise SafeToolError(
+                        f"unsupported check value for {key!r}",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+        if action:
+            checklist.record_action(action)
+        if confirmations is not None:
+            for message in _string_list(
+                confirmations, "confirmations", allow_str=False, max_items=20
+            ):
+                checklist.record_confirmation(message)
+        if state_before is not None:
+            checklist.set_state_before(state_before)
+        if state_after is not None:
+            checklist.set_state_after(state_after)
+        if cleanup is not None:
+            try:
+                checklist.record_cleanup(cleanup)
+            except Exception as exc:  # noqa: BLE001 - normalize validation errors
+                raise SafeToolError(
+                    f"invalid cleanup: {type(exc).__name__}",
+                    code="invalid_arguments",
+                    status=400,
+                ) from exc
+        runnable, reasons = checklist.can_run()
+        data = checklist.to_dict()
+        return _bound_tool_result(
+            {
+                "ok": True,
+                "workflow_id": workflow_id,
+                "request_type": request_type,
+                "runnable": bool(runnable),
+                "blocking_reasons": list(reasons),
+                "stop_conditions": [c.to_dict() for c in checklist.check_stop_conditions()],
+                "checklist": data,
+                "live_target_validated": False,
+            },
+            "workflow_integrity_checklist",
+        )
+
+    def _impl_false_positive_memory(
+        self,
+        action: Any = None,
+        finding: Any = None,
+        query: Any = None,
+        reason: Any = "",
+        category: Any = "",
+        asset: Any = "",
+        limit: Any = 5,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"false_positive_memory got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(action, str) or action.strip().lower() not in {
+            "scan",
+            "record",
+            "lookup",
+            "list",
+            "catalog",
+        }:
+            raise SafeToolError(
+                "action must be one of scan, record, lookup, list, catalog",
+                code="invalid_arguments",
+                status=400,
+            )
+        clean_action = action.strip().lower()
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 50):
+            raise SafeToolError("limit must be 1..50", code="invalid_arguments", status=400)
+        if not isinstance(reason, str) or not isinstance(category, str) or not isinstance(asset, str):
+            raise SafeToolError(
+                "reason, category, and asset must be strings", code="invalid_arguments", status=400
+            )
+        if finding is not None and not isinstance(finding, Mapping):
+            raise SafeToolError("finding must be an object", code="invalid_arguments", status=400)
+        if query is not None and not isinstance(query, (Mapping, str)):
+            raise SafeToolError("query must be a string or object", code="invalid_arguments", status=400)
+        from bounty_hunter.discovery.fp_ledger import (
+            FALSE_POSITIVE_CATALOG,
+            FalsePositiveLedger,
+            false_positive_scan,
+            record_finding_false_positive,
+        )
+
+        if clean_action == "catalog":
+            return _bound_tool_result(
+                {
+                    "ok": True,
+                    "catalog": [item.to_dict() for item in FALSE_POSITIVE_CATALOG],
+                },
+                "false_positive_memory",
+            )
+        ledger = FalsePositiveLedger(self.workspace_root)
+        if clean_action == "scan":
+            if finding is None:
+                raise SafeToolError("scan requires finding", code="invalid_arguments", status=400)
+            matches = false_positive_scan(finding, ledger=ledger, limit=limit)
+            return _bound_tool_result(
+                {"ok": True, "matches": matches, "count": len(matches)},
+                "false_positive_memory",
+            )
+        if clean_action == "record":
+            if finding is None:
+                raise SafeToolError("record requires finding", code="invalid_arguments", status=400)
+            entry = record_finding_false_positive(
+                ledger, finding, reason=reason, category=category
+            )
+            return _bound_tool_result(
+                {"ok": True, "entry": entry.to_dict()}, "false_positive_memory"
+            )
+        if clean_action == "lookup":
+            if query is None:
+                raise SafeToolError("lookup requires query", code="invalid_arguments", status=400)
+            matches = ledger.lookup_matches(query, asset=asset, category=category, limit=limit)
+            return _bound_tool_result(
+                {"ok": True, "matches": matches, "count": len(matches)},
+                "false_positive_memory",
+            )
+        entries = [entry.to_dict() for entry in ledger.list_entries()[:limit]]
+        return _bound_tool_result(
+            {"ok": True, "entries": entries, "count": len(entries)},
+            "false_positive_memory",
+        )
+
+    # ------------------------------------------------------------------
+    # Live CORS actual-response proof (scoped/preflight separate)
+    # ------------------------------------------------------------------
+    def _impl_cors_proof(
+        self,
+        url: Any = None,
+        approved_origins: Any = (),
+        unapproved_origin: Any = None,
+        probe_null_origin: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"cors_proof got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(url, str) or not url.strip():
+            raise SafeToolError("url must be a non-empty string", code="invalid_arguments", status=400)
+        origins = _string_list(approved_origins, "approved_origins", allow_str=True, max_items=20)
+        if unapproved_origin is not None and not isinstance(unapproved_origin, str):
+            raise SafeToolError(
+                "unapproved_origin must be a string", code="invalid_arguments", status=400
+            )
+        if probe_null_origin is not None and not isinstance(probe_null_origin, bool):
+            raise SafeToolError(
+                "probe_null_origin must be a boolean", code="invalid_arguments", status=400
+            )
+        if timeout_seconds is None:
+            timeout = 12.0
+        else:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise SafeToolError(
+                    "timeout_seconds must be a number", code="invalid_arguments", status=400
+                )
+            timeout = float(timeout_seconds)
+            if not math.isfinite(timeout) or timeout < 0.1 or timeout > 60.0:
+                raise SafeToolError(
+                    "timeout_seconds must be in 0.1..60", code="invalid_arguments", status=400
+                )
+        # Validate the target and explicit OPTIONS/GET authorization up front.
+        self._authorize_active_inputs([url.strip()], method="GET")
+        self._authorize_active_inputs([url.strip()], method="OPTIONS")
+        fetcher, _scope_dict, _live_cfg, safe_harbor, _program = self._build_scoped_fetcher(
+            label="cors_proof",
+            default_timeout=timeout,
+            max_timeout=60.0,
+            max_body_bytes=MAX_PROTOCOL_RESPONSE_BYTES,
+        )
+        from bounty_hunter.discovery.cors_proof import CorsProofScanner
+
+        scanner = CorsProofScanner(
+            http_fetcher=fetcher,
+            safe_harbor_headers=safe_harbor,
+            throttle_seconds=0.0,
+            timeout=max(1, int(round(timeout))),
+        )
+        report = scanner.check(
+            url.strip(),
+            approved_origins=origins,
+            unapproved_origin=unapproved_origin or "https://evil.example",
+            probe_null_origin=probe_null_origin,
+        )
+        return _bound_tool_result({"ok": True, **dict(report)}, "cors_proof")
+
+    # ------------------------------------------------------------------
+    # Live differential authorization harness (read-only default)
+    # ------------------------------------------------------------------
+    def _impl_differential_auth(
+        self,
+        tip: Any = None,
+        identities: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"differential_auth got unsupported arguments: {names}",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(tip, Mapping):
+            raise SafeToolError("tip must be an object", code="invalid_arguments", status=400)
+        if not isinstance(identities, Mapping):
+            raise SafeToolError(
+                "identities must be an object", code="invalid_arguments", status=400
+            )
+        timeout_override: Optional[float] = None
+        if timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise SafeToolError(
+                    "timeout_seconds must be a number", code="invalid_arguments", status=400
+                )
+            timeout_override = float(timeout_seconds)
+            if (
+                not math.isfinite(timeout_override)
+                or timeout_override < MIN_STATEFUL_TIMEOUT_SECONDS
+                or timeout_override > MAX_STATEFUL_TIMEOUT_SECONDS
+            ):
+                raise SafeToolError(
+                    f"timeout_seconds must be in {MIN_STATEFUL_TIMEOUT_SECONDS}..{MAX_STATEFUL_TIMEOUT_SECONDS}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+        sensitive: list[str] = []
+        for identity in identities.values():
+            if isinstance(identity, Mapping):
+                for section in ("headers", "cookies"):
+                    values = identity.get(section)
+                    if isinstance(values, Mapping):
+                        for value in values.values():
+                            if isinstance(value, str) and 3 <= len(value) <= 4096:
+                                sensitive.append(value)
+        tip_headers = tip.get("headers")
+        if isinstance(tip_headers, Mapping):
+            for value in tip_headers.values():
+                if isinstance(value, str) and 3 <= len(value) <= 4096:
+                    sensitive.append(value)
+        sensitive_tuple = tuple(dict.fromkeys(sensitive))
+        tip_copy = dict(tip)
+        if timeout_override is not None:
+            options = tip_copy.get("options")
+            if isinstance(options, Mapping):
+                merged_options = dict(options)
+                merged_options["timeout"] = timeout_override
+                tip_copy["options"] = merged_options
+            else:
+                tip_copy["options"] = {"timeout_seconds": timeout_override}
+
+        fetcher, _scope_dict, live_cfg, safe_harbor, program = self._build_scoped_fetcher(
+            label="differential_auth",
+            default_timeout=timeout_override or DEFAULT_STATEFUL_TIMEOUT_SECONDS,
+            min_timeout=MIN_STATEFUL_TIMEOUT_SECONDS,
+            max_timeout=MAX_STATEFUL_TIMEOUT_SECONDS,
+            max_body_bytes=MAX_PROTOCOL_RESPONSE_BYTES,
+            require_grant_doc=True,
+        )
+        from bounty_hunter.discovery.differential_auth import (
+            DifferentialAuthError,
+            DifferentialAuthHarness,
+        )
+
+        try:
+            harness = DifferentialAuthHarness(
+                http_fetcher=fetcher,
+                safe_harbor_headers=safe_harbor,
+                throttle_seconds=0.0,
+            )
+            report = harness.run(
+                tip_copy,
+                program=program,
+                grant=dict(self.active_grant),  # type: ignore[arg-type]
+                identities=dict(identities),
+                authorization=live_cfg,
+                now=self._now,
+            )
+        except DifferentialAuthError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive_tuple)[:1000],
+                code="invalid_arguments",
+                status=400,
+            ) from exc
+        except ToolSafetyError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive_tuple)[:1000],
+                code="scope_denied",
+                status=403,
+            ) from exc
+        except (OSError, TimeoutError) as exc:
+            raise SafeToolError(
+                f"differential_auth transport error ({type(exc).__name__})",
+                code="request_error",
+                status=502,
+            ) from exc
+        except SafeToolError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leak raw engine errors/secrets
+            raise SafeToolError(
+                f"differential_auth failed safely ({type(exc).__name__})",
+                code="tool_error",
+                status=500,
+            ) from exc
+        if not isinstance(report, Mapping):
+            raise SafeToolError(
+                "differential_auth returned an unsupported result",
+                code="sdk_error",
+                status=500,
+            )
+        result = dict(report)
+        result["ok"] = bool(result.get("ok", False))
+        return _bound_tool_result(
+            result,
+            "differential_auth",
+            sensitive=sensitive_tuple,
+        )
+
+    # ------------------------------------------------------------------
     # Active SDK tools
     # ------------------------------------------------------------------
     def _impl_nuclei_scan(
@@ -3575,6 +5098,348 @@ class SafeTypedTools:
     def delete_file(self, path: Any = None, **kwargs: Any) -> dict[str, Any]:
         return self._call_impl("delete_file", self._impl_delete_file, path=path, **kwargs)
 
+    def response_signals(
+        self,
+        text: Any = "",
+        args_text: Any = "",
+        result_text: Any = "",
+        playbooks: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "response_signals",
+            self._impl_response_signals,
+            text=text,
+            args_text=args_text,
+            result_text=result_text,
+            playbooks=playbooks,
+            **kwargs,
+        )
+
+    def cvss_score(
+        self,
+        vector: Any = None,
+        metrics: Any = None,
+        capabilities: Any = None,
+        max_score: Any = None,
+        dubious: Any = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "cvss_score",
+            self._impl_cvss_score,
+            vector=vector,
+            metrics=metrics,
+            capabilities=capabilities,
+            max_score=max_score,
+            dubious=dubious,
+            **kwargs,
+        )
+
+    def security_rules(
+        self,
+        action: Any = "list",
+        rule_id: Any = "",
+        category: Any = "",
+        search: Any = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "security_rules",
+            self._impl_security_rules,
+            action=action,
+            rule_id=rule_id,
+            category=category,
+            search=search,
+            **kwargs,
+        )
+
+    def classify_response(
+        self,
+        status: Any = None,
+        headers: Any = None,
+        body: Any = "",
+        url: Any = "",
+        method: Any = "GET",
+        request_headers: Any = None,
+        request_body: Any = None,
+        request_query: Any = None,
+        request_inputs: Any = (),
+        content_type: Any = "",
+        approved_hosts: Any = (),
+        owner_markers: Any = (),
+        other_owner_markers: Any = (),
+        public_markers: Any = (),
+        sample_markers: Any = (),
+        shared_markers: Any = (),
+        guest_markers: Any = (),
+        expected_owner_label: Any = None,
+        expected_total: Any = None,
+        authenticated: Any = False,
+        extra_secrets: Any = (),
+        max_body_bytes: Any = None,
+        max_fields: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "classify_response",
+            self._impl_classify_response,
+            status=status,
+            headers=headers,
+            body=body,
+            url=url,
+            method=method,
+            request_headers=request_headers,
+            request_body=request_body,
+            request_query=request_query,
+            request_inputs=request_inputs,
+            content_type=content_type,
+            approved_hosts=approved_hosts,
+            owner_markers=owner_markers,
+            other_owner_markers=other_owner_markers,
+            public_markers=public_markers,
+            sample_markers=sample_markers,
+            shared_markers=shared_markers,
+            guest_markers=guest_markers,
+            expected_owner_label=expected_owner_label,
+            expected_total=expected_total,
+            authenticated=authenticated,
+            extra_secrets=extra_secrets,
+            max_body_bytes=max_body_bytes,
+            max_fields=max_fields,
+            **kwargs,
+        )
+
+    def oauth_redirect_eval(
+        self,
+        redirect_uri: Any = None,
+        duplicate_values: Any = None,
+        query: Any = None,
+        policy: Any = None,
+        request_url: Any = "",
+        status: Any = None,
+        headers: Any = None,
+        body: Any = "",
+        chain: Any = None,
+        approved_origins: Any = (),
+        approved_hosts: Any = (),
+        approved_redirect_uris: Any = (),
+        allow_localhost: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "oauth_redirect_eval",
+            self._impl_oauth_redirect_eval,
+            redirect_uri=redirect_uri,
+            duplicate_values=duplicate_values,
+            query=query,
+            policy=policy,
+            request_url=request_url,
+            status=status,
+            headers=headers,
+            body=body,
+            chain=chain,
+            approved_origins=approved_origins,
+            approved_hosts=approved_hosts,
+            approved_redirect_uris=approved_redirect_uris,
+            allow_localhost=allow_localhost,
+            **kwargs,
+        )
+
+    def mass_assignment_eval(
+        self,
+        field_name: Any = None,
+        phase: Any = "harmless",
+        status_code: Any = 200,
+        response_body: Any = "",
+        echoed: Any = None,
+        accepted: Any = None,
+        rejected: Any = None,
+        state_before: Any = None,
+        state_after: Any = None,
+        cleanup: Any = None,
+        inventory: Any = None,
+        fields: Any = None,
+        kind: Any = "json",
+        max_variants: Any = 20,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "mass_assignment_eval",
+            self._impl_mass_assignment_eval,
+            field_name=field_name,
+            phase=phase,
+            status_code=status_code,
+            response_body=response_body,
+            echoed=echoed,
+            accepted=accepted,
+            rejected=rejected,
+            state_before=state_before,
+            state_after=state_after,
+            cleanup=cleanup,
+            inventory=inventory,
+            fields=fields,
+            kind=kind,
+            max_variants=max_variants,
+            **kwargs,
+        )
+
+    def stored_marker_eval(
+        self,
+        inventory: Any = None,
+        surface: Any = None,
+        marker_seed: Any = None,
+        marker_kind: Any = "text",
+        label: Any = "",
+        rendered: Any = None,
+        template: Any = None,
+        mode: Any = "unescaped",
+        context: Any = None,
+        sanitizer: Any = "untouched",
+        csp: Any = (),
+        trusted_types: Any = "unknown",
+        self_only: Any = None,
+        cleanup: Any = None,
+        field: Any = "",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "stored_marker_eval",
+            self._impl_stored_marker_eval,
+            inventory=inventory,
+            surface=surface,
+            marker_seed=marker_seed,
+            marker_kind=marker_kind,
+            label=label,
+            rendered=rendered,
+            template=template,
+            mode=mode,
+            context=context,
+            sanitizer=sanitizer,
+            csp=csp,
+            trusted_types=trusted_types,
+            self_only=self_only,
+            cleanup=cleanup,
+            field=field,
+            **kwargs,
+        )
+
+    def risky_surface_scan(
+        self,
+        specs: Any = None,
+        text: Any = None,
+        config: Any = None,
+        include_canary_plan: Any = False,
+        proof: Any = None,
+        program_approved_proof: Any = False,
+        manual_validation_complete: Any = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "risky_surface_scan",
+            self._impl_risky_surface_scan,
+            specs=specs,
+            text=text,
+            config=config,
+            include_canary_plan=include_canary_plan,
+            proof=proof,
+            program_approved_proof=program_approved_proof,
+            manual_validation_complete=manual_validation_complete,
+            **kwargs,
+        )
+
+    def workflow_integrity_checklist(
+        self,
+        workflow_id: Any = None,
+        request_type: Any = None,
+        approval: Any = None,
+        resources: Any = None,
+        policy: Any = None,
+        checks: Any = None,
+        state_before: Any = None,
+        state_after: Any = None,
+        action: Any = "",
+        confirmations: Any = None,
+        cleanup: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "workflow_integrity_checklist",
+            self._impl_workflow_integrity_checklist,
+            workflow_id=workflow_id,
+            request_type=request_type,
+            approval=approval,
+            resources=resources,
+            policy=policy,
+            checks=checks,
+            state_before=state_before,
+            state_after=state_after,
+            action=action,
+            confirmations=confirmations,
+            cleanup=cleanup,
+            **kwargs,
+        )
+
+    def false_positive_memory(
+        self,
+        action: Any = None,
+        finding: Any = None,
+        query: Any = None,
+        reason: Any = "",
+        category: Any = "",
+        asset: Any = "",
+        limit: Any = 5,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "false_positive_memory",
+            self._impl_false_positive_memory,
+            action=action,
+            finding=finding,
+            query=query,
+            reason=reason,
+            category=category,
+            asset=asset,
+            limit=limit,
+            **kwargs,
+        )
+
+    def cors_proof(
+        self,
+        url: Any = None,
+        approved_origins: Any = (),
+        unapproved_origin: Any = None,
+        probe_null_origin: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "cors_proof",
+            self._impl_cors_proof,
+            url=url,
+            approved_origins=approved_origins,
+            unapproved_origin=unapproved_origin,
+            probe_null_origin=probe_null_origin,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+
+    def differential_auth(
+        self,
+        tip: Any = None,
+        identities: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "differential_auth",
+            self._impl_differential_auth,
+            tip=tip,
+            identities=identities,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+
     # ------------------------------------------------------------------
     # NativeHarness execution convention
     # ------------------------------------------------------------------
@@ -4033,6 +5898,325 @@ SAFE_TYPED_TOOL_DEFINITIONS: tuple[ToolDef, ...] = (
                 "path": {"type": "string", "description": "Contained relative file path to delete."},
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="response_signals",
+        description=(
+            "Deterministic response-signal detector and methodology playbook cue matcher used on live "
+            "autonomous hunts (http_request results also attach signals/playbook_cues automatically). "
+            "Scans bounded untrusted target text for tech/framework/error signals and returns matching "
+            "playbook cards with redacted evidence snippets. Never returns raw bodies/secrets and makes no "
+            "network calls of its own."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Response or page text to scan."},
+                "args_text": {"type": "string", "description": "Tool-call arguments side for cue matching."},
+                "result_text": {"type": "string", "description": "Tool-call result side for cue matching."},
+                "playbooks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional validated custom playbook cards; defaults to built-ins.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="cvss_score",
+        description=(
+            "Deterministic CVSS v3.1 base-score calculator used during autonomous finding drafts and "
+            "verification (finding_draft/gate compute the same rating from cvss_vector). Supports "
+            "evidence-capability clipping and max-score/dubious caps. Returns canonical vector, score, "
+            "and severity label; makes no network calls."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "vector": {"type": "string", "description": "CVSS 3.0/3.1 base vector string."},
+                "metrics": {"type": "object", "description": "Base metrics object (or nested vector)."},
+                "capabilities": {
+                    "type": "object",
+                    "properties": {
+                        "read": {"type": "string", "enum": ["none", "partial", "total"]},
+                        "write": {"type": "boolean"},
+                        "down": {"type": "boolean"},
+                        "cross": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                "max_score": {"type": "number", "minimum": 0.0, "maximum": 10.0},
+                "dubious": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="security_rules",
+        description=(
+            "Read versioned markdown security-check rules as untrusted reference data during autonomous "
+            "runs, with SHA256 content versions and snapshot digest validation. The rule catalog is also "
+            "injected into the researcher system prompt. Actions: list, show, validate. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "show", "validate"], "default": "list"},
+                "rule_id": {"type": "string"},
+                "category": {"type": "string"},
+                "search": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="classify_response",
+        description=(
+            "Offline deterministic response-semantics classifier. Summarizes GraphQL, REST lists, "
+            "errors, auth redirects, and CORS into a compact bounded summary with stable fingerprint; "
+            "never returns raw bodies, tokens, or secrets. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "status": {"type": "integer", "minimum": 0, "maximum": 999},
+                "headers": {"type": "object"},
+                "body": {"type": "string"},
+                "url": {"type": "string"},
+                "method": {"type": "string", "default": "GET"},
+                "request_headers": {"type": "object"},
+                "request_body": {"type": "string"},
+                "request_query": {"type": "string"},
+                "request_inputs": {"type": "array", "items": {"type": "string"}},
+                "content_type": {"type": "string"},
+                "approved_hosts": {"type": "array", "items": {"type": "string"}},
+                "owner_markers": {"type": "array", "items": {"type": "string"}},
+                "other_owner_markers": {"type": "array", "items": {"type": "string"}},
+                "public_markers": {"type": "array", "items": {"type": "string"}},
+                "sample_markers": {"type": "array", "items": {"type": "string"}},
+                "shared_markers": {"type": "array", "items": {"type": "string"}},
+                "guest_markers": {"type": "array", "items": {"type": "string"}},
+                "expected_owner_label": {"type": "string"},
+                "expected_total": {"type": "integer", "minimum": 0},
+                "authenticated": {"type": "boolean", "default": False},
+                "extra_secrets": {"type": "array", "items": {"type": "string"}},
+                "max_body_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_PROTOCOL_RESPONSE_BYTES},
+                "max_fields": {"type": "integer", "minimum": 1, "maximum": 300},
+            },
+            "required": ["status"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="oauth_redirect_eval",
+        description=(
+            "Offline OAuth/OIDC redirect parser matrix and response evaluator: checks redirect_uri "
+            "parser differentials, duplicate parameter ambiguity, and authorize-response redirect/"
+            "code/token delivery against a strict fail-closed allowlist. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "redirect_uri": {"type": "string"},
+                "duplicate_values": {"type": "array", "items": {"type": "string"}},
+                "query": {"type": "string"},
+                "policy": {"type": "object"},
+                "request_url": {"type": "string"},
+                "status": {"type": "integer", "minimum": 0, "maximum": 999},
+                "headers": {"type": "object"},
+                "body": {"type": "string"},
+                "chain": {"type": "array", "items": {"type": "string"}},
+                "approved_origins": {"type": "array", "items": {"type": "string"}},
+                "approved_hosts": {"type": "array", "items": {"type": "string"}},
+                "approved_redirect_uris": {"type": "array", "items": {"type": "string"}},
+                "allow_localhost": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="mass_assignment_eval",
+        description=(
+            "Offline mass-assignment/merge guardrail evaluator: builds deterministic field inventories "
+            "and harmless/privileged probe plans and evaluates responses using pre/post state diffs, "
+            "echo-vs-state separation, and cleanup validation. No network mutations."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "field_name": {"type": "string"},
+                "phase": {"type": "string", "enum": ["harmless", "privileged"], "default": "harmless"},
+                "status_code": {"type": "integer", "minimum": 0},
+                "response_body": {"type": "string"},
+                "echoed": {"type": "boolean"},
+                "accepted": {"type": "boolean"},
+                "rejected": {"type": "boolean"},
+                "state_before": {"type": "object"},
+                "state_after": {"type": "object"},
+                "cleanup": {"type": "object"},
+                "inventory": {"type": "object"},
+                "fields": {"type": "array", "items": {"type": "string"}},
+                "kind": {"type": "string", "default": "json"},
+                "max_variants": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="stored_marker_eval",
+        description=(
+            "Offline stored-rendering marker workflow evaluator: generates deterministic benign markers, "
+            "evaluates local fixture or supplied rendered output for context/escaping/sanitizer/CSP/"
+            "self-only status, and reports reportable vs killed_false_positive. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "inventory": {"type": "object"},
+                "surface": {"type": "string"},
+                "marker_seed": {"type": "string"},
+                "marker_kind": {"type": "string", "default": "text"},
+                "label": {"type": "string"},
+                "rendered": {"type": "string"},
+                "template": {"type": "string"},
+                "mode": {"type": "string", "default": "unescaped"},
+                "context": {"type": "string"},
+                "sanitizer": {"type": "string", "default": "untouched"},
+                "csp": {"type": "array", "items": {"type": "string"}},
+                "trusted_types": {"type": "string", "default": "unknown"},
+                "self_only": {"type": "boolean"},
+                "cleanup": {"type": "object"},
+                "field": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="risky_surface_scan",
+        description=(
+            "Detection-only high-risk surface classification (command injection, deserialization, "
+            "sandbox escape, code runners, template engines, file parsers). Never exploits; refuses "
+            "forbidden actions, blocks promotion without program-approved proof, and can emit benign "
+            "local loopback canary plans. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "specs": {"type": "array", "items": {"type": "object"}},
+                "text": {"type": "string"},
+                "config": {"type": "object"},
+                "include_canary_plan": {"type": "boolean", "default": False},
+                "proof": {"type": "object"},
+                "program_approved_proof": {"type": "boolean", "default": False},
+                "manual_validation_complete": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="workflow_integrity_checklist",
+        description=(
+            "Offline workflow-integrity manual checklist evaluator with fail-closed policy defaults, "
+            "required checks, manual approval and owned-resource validation, stop-condition detection, "
+            "and state-change/cleanup tracking. Does not perform actions or network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "workflow_id": {"type": "string"},
+                "request_type": {"type": "string"},
+                "approval": {"type": "object"},
+                "resources": {"type": "object"},
+                "policy": {"type": "object"},
+                "checks": {"type": "object"},
+                "state_before": {"type": "object"},
+                "state_after": {"type": "object"},
+                "action": {"type": "string"},
+                "confirmations": {"type": "array", "items": {"type": "string"}},
+                "cleanup": {"type": "object"},
+            },
+            "required": ["workflow_id", "request_type"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="false_positive_memory",
+        description=(
+            "Search, record, or list workspace killed-false-positive patterns using the bounded redacted "
+            "ledger/catalog. Actions: scan, record, lookup, list, catalog. No network access."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["scan", "record", "lookup", "list", "catalog"]},
+                "finding": {"type": "object"},
+                "query": {"type": ["string", "object"]},
+                "reason": {"type": "string"},
+                "category": {"type": "string"},
+                "asset": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 5},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="cors_proof",
+        description=(
+            "Prove or refute CORS misconfiguration from actual HTTP responses (preflight OPTIONS vs "
+            "actual GET, unapproved origin, approved origin, null-origin for local/dev, Vary/credentials) "
+            "against an in-scope https:// URL through the active-grant loopback proxy and safe-harbor "
+            "headers. Requires a valid owner active grant and scope authorization."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "In-scope https:// URL."},
+                "approved_origins": {"type": "array", "items": {"type": "string"}},
+                "unapproved_origin": {"type": "string"},
+                "probe_null_origin": {"type": "boolean"},
+                "timeout_seconds": {"type": "number", "minimum": 0.1, "maximum": 60},
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="differential_auth",
+        description=(
+            "Run a bounded deterministic differential-authorization harness (owner vs anonymous vs "
+            "non-owner vs empty-account semantics, read-only by default) against an in-scope https:// "
+            "target through the active-grant loopback proxy and safe-harbor headers. Requires a valid "
+            "owner-approved raw active grant document and scope authorization; secrets and response "
+            "bodies are redacted."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "tip": {
+                    "type": "object",
+                    "description": (
+                        "Differential authorization tip (endpoint, method, synthetic ids, labels, "
+                        "identities/roles, options). Validated fail-closed; values are never returned."
+                    ),
+                },
+                "identities": {
+                    "type": "object",
+                    "description": (
+                        "Per-role identity objects (owner, non_owner, empty_account) containing "
+                        "bounded headers/cookies/label; values are redacted from output."
+                    ),
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": MIN_STATEFUL_TIMEOUT_SECONDS,
+                    "maximum": MAX_STATEFUL_TIMEOUT_SECONDS,
+                },
+            },
+            "required": ["tip", "identities"],
             "additionalProperties": False,
         },
     ),
