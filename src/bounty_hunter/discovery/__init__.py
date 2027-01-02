@@ -28,6 +28,13 @@ from bounty_hunter.discovery.lead_queue import (
     LeadQueue,
     compute_composite_ev,
 )
+from bounty_hunter.discovery.protocol_scanner import (
+    GRAPHQL_PATHS,
+    OIDC_PATHS,
+    OPENAPI_PATHS,
+    SECURITY_TXT_PATHS,
+    ProtocolScanner,
+)
 from bounty_hunter.discovery.scope_diff_sniper import ScopeDiffSniper
 
 __all__ = [
@@ -37,14 +44,19 @@ __all__ = [
     "DiffEnrichedAdvisoryMiner",
     "DiscoveryLead",
     "ExposureScanner",
+    "GRAPHQL_PATHS",
     "JSMiningReport",
     "LeadQueue",
     "NEGATIVE_PATH",
+    "OIDC_PATHS",
+    "OPENAPI_PATHS",
     "OVERSIZED_REPOS",
     "PassiveJSMiner",
     "PromotedHit",
+    "ProtocolScanner",
     "RepoCacheManager",
     "RepoSweepReport",
+    "SECURITY_TXT_PATHS",
     "SECURITY_WORDS",
     "ScopeDiffSniper",
     "TAKEOVER_FINGERPRINTS",

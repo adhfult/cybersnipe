@@ -65,11 +65,15 @@ enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
   wrappers (nuclei, httpx, ffuf, katana, semgrep, ast-grep, gitleaks, slither,
   foundry, JS extraction) plus contained `write_file`/`edit_file`, scope- and
   grant-gated `http_request` routed through the grant loopback proxy (no
-  redirects, bounded bodies, secret-redacted responses), contained
-  `list_files`, and case-root-confined `move_file`/`delete_file` with
-  protected-path filtering. Active tools fail closed without an active scope
-  grant; static tools are confined under the case directory with
-  symlink/traversal rejection and per-host pacing.
+  redirects, bounded bodies, secret-redacted responses), deterministic
+  `protocol_scan` probes (GraphQL introspection, OpenAPI/Swagger exposure,
+  RFC 9116 `security.txt`, OIDC/OAuth well-known discovery, security
+  headers/cookies) using the same proxy, safe-harbor headers, pacing, and
+  scope-gated (opt-in) POST handling, contained `list_files`, and
+  case-root-confined `move_file`/`delete_file` with protected-path filtering.
+  Active tools fail closed without an active scope grant; static tools are
+  confined under the case directory with symlink/traversal rejection and
+  per-host pacing.
 - **Deterministic finding gate** (`roles.finding_gate`): code-owned evidence
   tiers and severity caps (tier 0 info, tier 1 medium, tier 2 high, tier 3
   critical). Rejects severity over-claims, self-rated title labels, missing
@@ -132,9 +136,13 @@ enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
   stay off until the operator acknowledges authorized scope. See
   [live hunting](LIVE_HUNTING.md).
 - **Live TUI** (`autonomy.tui`): event console with goal/iteration/cost/token/
-  finding status, history browsing, operator inbox view, pause, and steering
-  input. Steering only queues into `OperatorInbox`; the TUI never approves or
-  submits. `hunt --tui` attaches it to a hunt; `live` monitors durable state.
+  finding status, history browsing, operator inbox view, pause/resume, and
+  steering input. Read-only operator commands `:status`, `:findings [query]`
+  (durable findings, symlink/malformed-safe), and `:scope` (bounded summary
+  without raw policy text) load local state without network calls; `:pause`
+  toggles the pause callback and `:resume`/`:unpause` resumes. Steering only
+  queues into `OperatorInbox`; the TUI never approves or submits.
+  `hunt --tui` attaches it to a hunt; `live` monitors durable state.
 - **Operator channels** (`autonomy.operator_channels`, `autonomy.telegram`):
   multi-channel outbound notifications with strict fail-closed redaction
   (Discord, Slack, generic HMAC-signed webhook, ntfy, Telegram adapter) and a

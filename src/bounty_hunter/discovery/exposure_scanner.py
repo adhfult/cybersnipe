@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -158,6 +159,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _MandatoryProxyHandler(urllib.request.ProxyHandler):
+    """ProxyHandler that never bypasses the configured loopback proxy via NO_PROXY."""
+
+    def proxy_open(self, req, proxy, type):  # noqa: A002 - matches urllib signature
+        orig_type = req.type
+        proxy_type, user, password, hostport = urllib.request._parse_proxy(proxy)
+        if proxy_type is None:
+            proxy_type = orig_type
+        if user and password:
+            user_pass = f"{urllib.parse.unquote(user)}:{urllib.parse.unquote(password)}"
+            creds = base64.b64encode(user_pass.encode()).decode("ascii")
+            req.add_header("Proxy-authorization", "Basic " + creds)
+        hostport = urllib.parse.unquote(hostport)
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
 class ExposureScanner:
     """Fail-closed, proxy-enforced, scope-gated deterministic exposure checks."""
 
@@ -199,7 +219,7 @@ class ExposureScanner:
             "::1",
         ) or not parsed.port:
             raise ToolSafetyError(f"ExposureScanner proxy_url must be loopback with port, got {proxy_url!r}")
-        handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        handler = _MandatoryProxyHandler({"http": proxy_url, "https": proxy_url})
         opener = urllib.request.build_opener(handler, _NoRedirectHandler())
 
         def _fetch(

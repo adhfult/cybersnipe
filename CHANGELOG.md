@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Add scope-gated deterministic protocol-depth exposure probes
+  (`ProtocolScanner` and the typed `protocol_scan` agent tool) for GraphQL
+  introspection, OpenAPI/Swagger specs, RFC 9116 `security.txt`, OIDC/OAuth
+  well-known metadata, security headers, and cookie flags, routed through the
+  grant loopback proxy with safe-harbor headers, pacing, no redirects, and
+  opt-in scope-authorized POST. Standalone probes refuse inactive programs,
+  plaintext HTTP, unsafe paths, and proxy-bypass environment rules; the typed
+  tool revalidates grant expiry per request and preserves partial findings
+  across single-probe transport failures. Add live TUI operator commands
+  `:status`, `:findings [query]`, `:scope`, and `:resume`/`:unpause` with
+  bounded, symlink-safe read-only summaries, malformed-scope rejection, and
+  rollback-safe pause/resume callbacks.
 - Add deterministic desktop build provenance (`build-metadata.json`) and
   detached OpenSSH signing/verification with `tools/desktop_release.py`, plus
   an offline structural verifier and isolated Linux smoke runner at

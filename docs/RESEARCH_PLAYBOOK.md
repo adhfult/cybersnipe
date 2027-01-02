@@ -27,7 +27,8 @@ Ask and answer all 7 before promoting any candidate to a report. If every answer
 | `wayback` / Internet Archive | Built in ([wayback.py](../src/bounty_hunter/intel/wayback.py)) | Passive endpoint/historical-route discovery (`note` until proven) |
 | `crt.sh` CT logs | Built in ([crtsh.py](../src/bounty_hunter/intel/crtsh.py)) | Subdomain discovery — re-check against `scope.json` before any probe |
 | `shodan` / `urlscan` / `virustotal` | Optional BYOK ([optional_enrichers.py](../src/bounty_hunter/intel/optional_enrichers.py)) | Passive asset/service context (`note` only) |
-| RFC 9116 `security.txt` | Manual / planned | Check `/.well-known/security.txt` for official policy, contact, and canonical URL hints (never replaces fresh `scope.json`) |
+| RFC 9116 `security.txt` | Built in ([protocol_scanner.py](../src/bounty_hunter/discovery/protocol_scanner.py), `protocol_scan`) | Scope/grant-gated deterministic probe of `/.well-known/security.txt` and `/security.txt`; summarizes contact schemes, expiry, canonical/policy flags, and languages without raw contacts (never replaces fresh `scope.json`) |
+| OpenAPI/Swagger, GraphQL introspection, OIDC/OAuth metadata, security headers/cookies | Built in ([protocol_scanner.py](../src/bounty_hunter/discovery/protocol_scanner.py), `protocol_scan`) | Scope/grant-gated deterministic exposure probes through the grant loopback proxy and safe-harbor headers; GraphQL POST only when scope explicitly permits it. Exposure alone is a note until real impact is proven |
 | SSL Labs / Sucuri / DomainTools | External lookup only | Fingerprinting / WHOIS context (`note` only — never report grades/headers alone) |
 | Hudson Rock | External lookup only | Informational breach-exposure context only — **never** access, test, or reuse stolen third-party credentials |
 
