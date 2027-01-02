@@ -20,6 +20,40 @@ or running preflight.
 > requested) a valid owner-approved active-testing grant. A green preflight is
 > necessary, not permission by itself.
 
+## Desktop Go-live readiness
+
+The desktop app includes a **Go live** page (sidebar shield icon; also
+**Commands → Open Go live**). It explains *authorized target / scope* in plain
+language and shows the exact blockers, warnings, next steps and inspected
+paths from the read-only, zero-network readiness guide. Opening the page never
+writes files or contacts a target.
+
+**What authorized target / scope means.** A scope is the program's written
+permission and its exact asset list: one verified program, fresh (24 hours or
+less), active, cash-paying with policy evidence, and explicit in-scope hosts
+and paths. An *active-testing grant* (under `state/active-testing/`, bounded by
+the standing `AUTHORIZATION.json` ceiling to 72 hours or less) is the owner's
+explicit approval for active HTTP/browser testing against those exact assets.
+Requests still go through the loopback scope proxy and per-request fail-closed
+checks. Missing, stale, expired, ambiguous or non-paying scope, a missing or
+mismatched grant, or a missing proxy remains blocked. The provider's bug
+bounty policy, a lab fixture, or a green checklist is not permission by itself.
+
+The **Live hunting opt-in** area starts with two convenience selections checked
+(active online testing and continuous scheduling); they are *not* enabled
+until you also check the separate written-authorization/owner-approval
+acknowledgement. The acknowledgement resets when you leave the page or after
+enabling/disabling. **Enable live hunting** stays disabled until the readiness
+guide is ready for the selected active-testing option and the acknowledgement
+is checked. Enabling delegates to `enable_live_hunting` (backup, audit record,
+dispatch marker, `dispatch_enabled`, `allow_active_testing_default` and
+optional `cron_paused` unpause); it never edits scopes or grants, never
+unpauses autonomy schedules (`autonomy.enabled` / `schedules_paused` stay
+unchanged), and never submits a report. **Disable live hunting** restores safe
+defaults (`live-off`). Once a valid scope, owner-approved active grant and
+proxy exist, active online requests run without per-request approval; the
+existing scope, grant, proxy and header gates still fail closed.
+
 ## Module API
 
 `bounty_hunter.autonomy.live_ops` provides:
@@ -187,8 +221,10 @@ where possible, preserving comments/structure), writes a `0600` backup under
 `state/autonomy/backups/`, sets/removes the `0600` marker consistently, and
 appends an audit record to `state/autonomy/live_enable.json` (`0600`, atomic,
 symlink-rejecting). `cron_paused` stays `true` unless `unpause_cron=True` and
-dispatch is enabled. Any verification failure rolls the config and marker back.
-Grants and scopes are never created or changed.
+dispatch is enabled; the success payload reports `unpause_cron_requested` so
+callers can tell whether scheduling was actually unpaused. Any verification
+failure rolls the config and marker back. Grants and scopes are never created
+or changed.
 
 `live_status` returns a compact, JSON-safe summary of config flags/dispatch
 gate, marker, preflight readiness/blocker count, a `guidance` summary with the

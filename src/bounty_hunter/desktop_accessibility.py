@@ -187,7 +187,8 @@ class Bridge:
         if role not in ("BUTTON", "CHECK_BOX"):
             return False
         return (widget.winfo_toplevel() is not self.root or self.ui.privacy_screen is not None
-                or self.ui._drawn_page in ("welcome", "cases", "health") or self.ui.mode == "demo")
+                or self.ui._drawn_page in ("welcome", "cases", "health", "go-live")
+                or self.ui.mode == "demo")
 
     def schedule(self, event=None):
         if self.active and self.pending is None:

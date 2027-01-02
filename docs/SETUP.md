@@ -38,7 +38,12 @@ and watch the live activity log, task/finding metrics and **Findings** page.
 The Autonomy progress card shows the active cycle/phase while running, the last
 cycle's counts and errors, rejected/skipped lead reasons, failed or blocked
 task details and blocked/no-progress notes. Public report submission is never
-autonomous and always requires explicit per-report owner approval.
+autonomous and always requires explicit per-report owner approval. Before live
+work, open the desktop **Go live** page: it explains authorized target/scope,
+lists exact blockers from a read-only readiness guide, and requires a separate
+written-authorization/owner-approval acknowledgement even though its active
+testing and continuous scheduling opt-in boxes start selected. See
+[guided live hunting](LIVE_HUNTING.md).
 
 The same launcher runs the full CLI. On Linux/macOS use `./CyberSnipe`; on
 Windows from a source checkout use `CyberSnipe.cmd` (or the packaged Windows

@@ -2550,6 +2550,7 @@ def enable_live_hunting(
         "dispatch_enabled": dispatch_enabled,
         "allow_active_testing_default": active_default,
         "cron_paused": cron_paused,
+        "unpause_cron_requested": bool(bool(unpause_cron) and dispatch_enabled),
         "dispatch_gate": str(policy.get("effective") or "Blocked"),
         "marker": str(policy.get("marker") or "Unknown"),
         "backup_path": str(backup_path) if backup_path is not None else None,

@@ -451,6 +451,13 @@ itself.
 
 Do not expand a grant by editing its file, reusing another program's grant, or
 retrying around a denial. Park scope or grant questions in the operator inbox.
+The desktop **Go live** page summarizes these scope/grant requirements,
+including a plain-language explanation of what an authorized target/scope
+means, and blocks enabling until the read-only readiness guide has no blockers
+and you explicitly confirm written authorization and owner approval. After a
+valid scope, owner-approved active grant and loopback proxy are in place,
+active online requests execute autonomously without per-request approval; any
+missing, stale, expired or mismatched requirement still fails closed.
 
 ## Redaction protocol
 

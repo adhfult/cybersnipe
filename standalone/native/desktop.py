@@ -493,6 +493,13 @@ class Desktop:
         self._setup_rule_widgets = {}
         self._setup_lane_vars = {}
         self._setup_platform_vars = {}
+        # Go-live readiness is read-only until the explicit acknowledged enable.
+        self._readiness_active_testing = True
+        self._go_live_opt_in_active = True
+        self._go_live_opt_in_cron = True
+        self._go_live_acknowledged = False
+        self._go_live_result = None
+        self._go_live_widgets = {}
         self.note = None
         root.protocol("WM_DELETE_WINDOW", self.close)
         # A toplevel binding also receives every child destruction during navigation.
@@ -907,6 +914,39 @@ class Desktop:
     # Live workspace UI
     # ------------------------------------------------------------------
 
+    _READINESS_ACTIVE_TESTING_DEFAULT = True
+
+    @staticmethod
+    def _read_go_live(workspace, active_testing=False):
+        """Return read-only, fail-closed live readiness for the workspace."""
+        try:
+            from bounty_hunter.autonomy import live_ops
+            guide = live_ops.readiness_guide(workspace, active_testing=bool(active_testing))
+            if isinstance(guide, dict):
+                return guide
+            message = "Readiness guide returned no data."
+        except Exception as error:
+            try:
+                message = _error_text(error, "Readiness checks unavailable.")
+            except Exception:
+                message = "Readiness checks unavailable."
+        return {
+            "ready": False,
+            "status": "blocked",
+            "read_only": True,
+            "network_io": False,
+            "error": message,
+        }
+
+    @staticmethod
+    def _attach_go_live_readiness(status, workspace, active_testing=False):
+        """Attach a fresh readiness guide without mutating the input mapping."""
+        if not isinstance(status, dict):
+            return status
+        result = dict(status)
+        result["go_live"] = Desktop._read_go_live(workspace, active_testing=bool(active_testing))
+        return result
+
     @staticmethod
     def _read_status(workspace):
         try:
@@ -926,13 +966,26 @@ class Desktop:
             status.setdefault("workspace", str(workspace))
         from bounty_hunter.core.spend import daily_report
         status["spend_report"] = daily_report(workspace)
-        return status
+        return Desktop._attach_go_live_readiness(
+            status,
+            workspace,
+            active_testing=Desktop._READINESS_ACTIVE_TESTING_DEFAULT,
+        )
 
     def _fetch_status(self):
         # Explicit reads after a user action supersede any in-flight snapshot.
         self._revision += 1
         self._snapshot_requested = False
-        self.status = self._read_status(self.workspace)
+        status = self._read_status(self.workspace)
+        active_testing = bool(getattr(
+            self, "_readiness_active_testing", Desktop._READINESS_ACTIVE_TESTING_DEFAULT
+        ))
+        if (isinstance(status, dict) and "go_live" in status
+                and active_testing != Desktop._READINESS_ACTIVE_TESTING_DEFAULT):
+            status = self._attach_go_live_readiness(
+                status, self.workspace, active_testing=active_testing
+            )
+        self.status = status
         return self.status
 
     def _queue_snapshot(self, delay=50):
@@ -943,7 +996,7 @@ class Desktop:
 
         def begin():
             self._navigation_id = None
-            if revision == self._revision and self.page_name in ("autonomy", "findings", "health"):
+            if revision == self._revision and self.page_name in ("autonomy", "findings", "health", "go-live"):
                 self._request_snapshot()
 
         self._navigation_id = self.root.after(delay, begin)
@@ -959,13 +1012,22 @@ class Desktop:
         import queue
         import threading
         revision, workspace, page = self._revision, self.workspace, self.page_name
+        active_testing = bool(getattr(
+            self, "_readiness_active_testing", Desktop._READINESS_ACTIVE_TESTING_DEFAULT
+        ))
         results = queue.SimpleQueue()
         started_at = time.monotonic()
         self._snapshot_started_at = started_at
         polls = 0
 
         def read():
-            results.put(Desktop._read_status(workspace))
+            result = Desktop._read_status(workspace)
+            if (isinstance(result, dict) and "go_live" in result
+                    and active_testing != Desktop._READINESS_ACTIVE_TESTING_DEFAULT):
+                result = Desktop._attach_go_live_readiness(
+                    result, workspace, active_testing=active_testing
+                )
+            results.put(result)
 
         def collect():
             nonlocal polls
@@ -981,7 +1043,7 @@ class Desktop:
                 return
             if revision != self._revision or workspace != self.workspace or page != self.page_name:
                 self._last_snapshot_duration = time.monotonic() - started_at
-                if self._snapshot_requested and self.page_name in ("autonomy", "findings", "health"):
+                if self._snapshot_requested and self.page_name in ("autonomy", "findings", "health", "go-live"):
                     self._request_snapshot()
                 return
             if self._modal_open():
@@ -1061,6 +1123,12 @@ class Desktop:
         }
         if self.page_name == "findings":
             stable = {"findings": stable["findings"], "initialized": stable["initialized"]}
+        elif self.page_name == "go-live":
+            import autonomy_view
+            stable = {
+                "go_live": autonomy_view.go_live_signature(status),
+                "initialized": stable["initialized"],
+            }
         elif self.page_name == "health":
             # Changes to activity logs and task lists do not change the Health page.
             stable["campaign"] = {"running": campaign.get("running")}
@@ -1155,7 +1223,8 @@ class Desktop:
                 delay = min(6000, max(1500, int(elapsed * 1000)))
             else:
                 latency = getattr(self, "_last_snapshot_duration", 0.0) or 0.0
-                delay = 1500 if latency < 1.0 else min(6000, max(1500, int(latency * 2000)))
+                base = 2500 if page == "go-live" else 1500
+                delay = base if latency < 1.0 else min(6000, max(base, int(latency * 2000)))
                 self._request_snapshot()
         except tk.TclError:
             return
@@ -1216,7 +1285,8 @@ class Desktop:
         elif self.entering_page:
             self._header.select(page)
         if self.entering_page or not self._breadcrumb["text"]:
-            self._breadcrumb.configure(text=page.capitalize())
+            label = {"go-live": "Go live"}.get(page, page.capitalize())
+            self._breadcrumb.configure(text=label)
         self._unsaved.configure(text="Unsaved Setup edits" if self._draft.edits and page != "setup" else "")
         if page == "cases":
             self._footer.pack_forget()
@@ -1259,6 +1329,8 @@ class Desktop:
                 self._last_status_sig = self._health_canvas.signature
                 return
             self._page_health(self.status)
+        elif self.page_name == "go-live":
+            self._page_go_live(self.status)
         else:
             self.page_name = "autonomy"
             self._page_autonomy(self.status)
@@ -1287,6 +1359,12 @@ class Desktop:
             return
         if hasattr(self, "performance"):
             self.performance.navigating()
+        previous = getattr(self, "page_name", None)
+        if name == "go-live" and previous != "go-live":
+            self._go_live_acknowledged = False
+            self._go_live_result = None
+        elif previous == "go-live" and name != "go-live":
+            self._go_live_widgets = {}
         self._revision += 1
         self.page_name = name
         if name in ("autonomy", "findings", "health"):
@@ -1295,7 +1373,7 @@ class Desktop:
             # A previous snapshot must never enable start controls on re-entry.
             self.status = dict(self.status, ready=False) if self._campaign_running() else {}
         self.draw()
-        if name in ("autonomy", "findings", "health"):
+        if name in ("autonomy", "findings", "health", "go-live"):
             self._queue_snapshot()
 
     def _live_footer(self):
@@ -1436,7 +1514,7 @@ class Desktop:
                 "the API keys stored in this workspace's private .env.\n"
                 "• Scope checks fail closed: missing, stale, paused or non-paying scope stops work.\n"
                 "• Safe defaults stay in place: dispatch is enabled only by this explicit Start action, "
-                "and active testing stays off unless you enable it in Setup.\n"
+                "and active testing stays off unless you enable it on the Go live page or in Setup.\n"
                 "• Public report submission is never autonomous. Findings and drafts always require "
                 "your explicit owner approval before anything is submitted.",
                 parent=self.root, default="no"):
@@ -2196,12 +2274,15 @@ class Desktop:
             entry.configure(show=show)
         return entry
 
-    def _checkbox(self, parent, text, variable, wraplength=760):
+    def _checkbox(self, parent, text, variable, wraplength=760, command=None):
+        options = {}
+        if command is not None:
+            options["command"] = command
         return tk.Checkbutton(parent, text=text, variable=variable, bg=parent.cget("background"), fg=self.fg,
                               activebackground=parent.cget("background"), activeforeground=self.fg,
                               selectcolor=self.card, highlightthickness=1, highlightcolor=self.accent,
                               highlightbackground=parent.cget("background"), font=(self.family, -self.px(12)),
-                              anchor="w", justify="left", wraplength=wraplength)
+                              anchor="w", justify="left", wraplength=wraplength, **options)
 
     def _page_setup(self, status):
         try:
@@ -2981,6 +3062,377 @@ class Desktop:
         self._set_note("Rules saved. Safe defaults stay off unless you explicitly enable them.")
         self._fetch_status()
         self.draw()
+
+    # ------------------------------------------------------------------
+    # Go-live readiness page
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _go_live_fallback_overview(message):
+        return {
+            "available": False,
+            "ready": False,
+            "status": "blocked",
+            "status_label": "Checking",
+            "headline": "Readiness checks unavailable",
+            "active_testing_evaluated": False,
+            "active_testing_requires_grant": False,
+            "dispatch_enabled": False,
+            "active_testing_enabled": False,
+            "cron_paused": True,
+            "continuous_scheduling": False,
+            "blocker_count": 0,
+            "warning_count": 0,
+            "blockers": [],
+            "warnings": [],
+            "checks": [],
+            "steps": [],
+            "paths": [],
+            "owner_approval_reminder": "Confirm written authorization and owner approval for every live target.",
+            "acknowledgement_required": True,
+            "read_only": True,
+            "network_io": False,
+            "error": message,
+        }
+
+    def _go_live_sync_attrs_from_vars(self):
+        widgets = getattr(self, "_go_live_widgets", None)
+        if not isinstance(widgets, dict):
+            return
+        for attr, key in (
+            ("_readiness_active_testing", "active_eval"),
+            ("_go_live_opt_in_active", "opt_in_active"),
+            ("_go_live_opt_in_cron", "opt_in_cron"),
+            ("_go_live_acknowledged", "acknowledged"),
+        ):
+            variable = widgets.get(key)
+            if variable is None:
+                continue
+            try:
+                setattr(self, attr, bool(variable.get()))
+            except Exception:
+                pass
+
+    def _go_live_can_enable(self, overview=None):
+        if overview is None:
+            widgets = getattr(self, "_go_live_widgets", None) or {}
+            overview = widgets.get("overview") if isinstance(widgets, dict) else None
+        if not isinstance(overview, dict):
+            return False
+        if not bool(getattr(self, "_go_live_acknowledged", False)):
+            return False
+        if not (overview.get("available") and overview.get("ready")):
+            return False
+        if (bool(getattr(self, "_go_live_opt_in_active", False))
+                and not bool(overview.get("active_testing_evaluated"))):
+            return False
+        return True
+
+    def _go_live_hint(self, overview, can_enable):
+        if can_enable:
+            return "Ready to enable with the selected options."
+        if not isinstance(overview, dict) or not overview.get("available"):
+            return "Readiness checks must report before live hunting can be enabled."
+        if not overview.get("ready"):
+            return "Resolve every blocker before enabling live hunting."
+        if (bool(getattr(self, "_go_live_opt_in_active", False))
+                and not overview.get("active_testing_evaluated")):
+            return "Re-check readiness with active testing selected before enabling."
+        if not bool(getattr(self, "_go_live_acknowledged", False)):
+            return "Confirm written authorization and owner approval to enable."
+        return "Not ready to enable."
+
+    def _go_live_render_actions(self):
+        widgets = getattr(self, "_go_live_widgets", None)
+        if not isinstance(widgets, dict):
+            return
+        row = widgets.get("actions_row")
+        if row is None:
+            return
+        try:
+            if not row.winfo_exists():
+                return
+        except Exception:
+            return
+        for child in row.winfo_children():
+            child.destroy()
+        overview = widgets.get("overview") or {}
+        enabled = self._go_live_can_enable(overview)
+        self.button(row, "Enable live hunting", self._go_live_enable, True,
+                    side="left", padx=(0, 8), enabled=enabled)
+        self.button(row, "Disable live hunting", self._go_live_disable,
+                    side="left", padx=(0, 8))
+        hint = widgets.get("hint")
+        if hint is not None:
+            try:
+                hint.configure(text=self._go_live_hint(overview, enabled))
+            except tk.TclError:
+                pass
+
+    def _go_live_option_changed(self, name):
+        self._go_live_sync_attrs_from_vars()
+        if name == "active_eval":
+            self._go_live_refresh_status()
+            return
+        self._go_live_render_actions()
+
+    def _go_live_refresh_status(self):
+        try:
+            self._sync_threads()
+        except Exception:
+            pass
+        try:
+            self._fetch_status()
+        except Exception as error:
+            self._set_note(_error_text(error, "Readiness refresh failed."))
+        self.draw()
+
+    def _go_live_enable(self):
+        self._go_live_sync_attrs_from_vars()
+        if not bool(getattr(self, "_go_live_acknowledged", False)):
+            self._go_live_result = {
+                "ok": False,
+                "enabled": False,
+                "error": "Explicit acknowledgement required: confirm written authorization and owner approval first.",
+            }
+            self._set_note("Confirm written authorization and owner approval before enabling live hunting.")
+            self.draw()
+            return False
+        if bool(getattr(self, "_go_live_opt_in_active", False)):
+            widgets = getattr(self, "_go_live_widgets", None) or {}
+            overview = widgets.get("overview") if isinstance(widgets, dict) else None
+            if (isinstance(overview, dict) and overview.get("available")
+                    and not overview.get("active_testing_evaluated")):
+                self._go_live_result = {
+                    "ok": False,
+                    "enabled": False,
+                    "error": "Re-check readiness with active testing selected before enabling.",
+                }
+                self._set_note("Re-check readiness with active testing selected before enabling.")
+                self.draw()
+                return False
+        try:
+            from bounty_hunter.autonomy import live_ops
+            result = live_ops.enable_live_hunting(
+                self.workspace,
+                acknowledge_authorized_scope=True,
+                enable_dispatch=True,
+                allow_active_testing=bool(getattr(self, "_go_live_opt_in_active", False)),
+                unpause_cron=bool(getattr(self, "_go_live_opt_in_cron", False)),
+            )
+        except Exception as error:
+            result = {"ok": False, "enabled": False,
+                      "error": _error_text(error, "Live hunting could not be enabled.")}
+        if not isinstance(result, dict):
+            result = {"ok": False, "enabled": False,
+                      "error": "Live hunting enable returned no result."}
+        self._go_live_result = result
+        if result.get("ok") is True:
+            self._go_live_acknowledged = False
+            self._set_note("Live hunting enabled with your explicit acknowledgement.")
+        else:
+            self._set_note(_error_text(result.get("error"), "Live hunting could not be enabled."))
+        self._go_live_refresh_status()
+        return result.get("ok") is True
+
+    def _go_live_disable(self):
+        try:
+            from bounty_hunter.autonomy import live_ops
+            result = live_ops.disable_live_hunting(self.workspace)
+        except Exception as error:
+            result = {"ok": False, "enabled": False,
+                      "error": _error_text(error, "Live hunting could not be disabled.")}
+        if not isinstance(result, dict):
+            result = {"ok": False, "enabled": False,
+                      "error": "Live hunting disable returned no result."}
+        self._go_live_result = result
+        self._go_live_acknowledged = False
+        if result.get("ok") is True:
+            self._set_note("Live hunting disabled. Dispatch and active testing are off and cron is paused.")
+        else:
+            self._set_note(_error_text(result.get("error"), "Live hunting could not be disabled."))
+        self._go_live_refresh_status()
+        return result.get("ok") is True
+
+    def _page_go_live(self, status):
+        status = status if isinstance(status, dict) else {}
+        try:
+            import autonomy_view
+            overview = autonomy_view.go_live_overview(status)
+            scope_lines = autonomy_view.go_live_scope_explainer()
+            result_summary = None
+            if isinstance(getattr(self, "_go_live_result", None), dict):
+                result_summary = autonomy_view.go_live_result_summary(self._go_live_result)
+        except Exception as error:
+            overview = self._go_live_fallback_overview(
+                _error_text(error, "Readiness checks unavailable."))
+            scope_lines = [
+                "Authorized target/scope means written permission from the program or owner "
+                "for one exact program and its listed assets."
+            ]
+            result_summary = None
+        widgets = {"overview": overview}
+        self._go_live_widgets = widgets
+        ready = bool(overview.get("ready"))
+        available = bool(overview.get("available"))
+        status_color = self.green if ready else self.amber if available else self.muted
+        inner = self._scrollable_page()
+        self.surface.landscape(
+            self, inner, "Go-live readiness",
+            "Authorized scope, explicit opt-in and safe defaults.",
+        ).pack(fill="x", pady=(0, 14))
+        self.surface.stats(self, inner, [
+            ("Readiness", str(overview.get("status_label") or "Checking"), status_color),
+            ("Active testing", "Checked" if overview.get("active_testing_evaluated") else "Not requested",
+             self.fg),
+            ("Dispatch", "Enabled" if overview.get("dispatch_enabled") else "Off",
+             self.green if overview.get("dispatch_enabled") else self.muted),
+            ("Schedules", "On" if overview.get("continuous_scheduling") else "Paused",
+             self.green if overview.get("continuous_scheduling") else self.muted),
+        ])
+
+        state_card = self._card(inner)
+        state_card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, state_card, "Live readiness", "shield")
+        self.label(state_card, str(overview.get("headline") or "Readiness checks unavailable"),
+                   17, status_color, "bold", justify="left", wraplength=760).pack(anchor="w")
+        if overview.get("error"):
+            self.label(state_card, str(overview.get("error")), 13, self.amber,
+                       justify="left", wraplength=760).pack(anchor="w", pady=(6, 0))
+        blockers = [str(item) for item in (overview.get("blockers") or []) if str(item)]
+        if blockers:
+            self.label(state_card, f"Blockers  /  {overview.get('blocker_count', len(blockers))}",
+                       13, self.red, "bold").pack(anchor="w", pady=(12, 2))
+            for line in blockers:
+                self.label(state_card, "• " + line, 13, self.fg,
+                           justify="left", wraplength=760).pack(anchor="w", pady=(1, 0))
+        warnings = [str(item) for item in (overview.get("warnings") or []) if str(item)]
+        if warnings:
+            self.label(state_card, f"Warnings  /  {overview.get('warning_count', len(warnings))}",
+                       13, self.amber, "bold").pack(anchor="w", pady=(12, 2))
+            for line in warnings:
+                self.label(state_card, "• " + line, 13, self.muted,
+                           justify="left", wraplength=760).pack(anchor="w", pady=(1, 0))
+        self.label(state_card, str(overview.get("owner_approval_reminder") or ""),
+                   13, self.amber, "bold", justify="left", wraplength=760).pack(anchor="w", pady=(12, 0))
+        self.label(state_card,
+                   "Read-only view: opening this page never enables live hunting or creates scopes, "
+                   "grants, proxies or dispatch markers.",
+                   12, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(8, 0))
+
+        scope_card = self._card(inner)
+        scope_card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, scope_card, "What authorized target / scope means", "key")
+        for line in scope_lines:
+            self.label(scope_card, "• " + str(line), 13, self.fg,
+                       justify="left", wraplength=760).pack(anchor="w", pady=(2, 0))
+
+        checks_card = self._card(inner)
+        checks_card.pack(fill="x", pady=(0, 14))
+        self.surface.heading(self, checks_card, "Readiness checks", "list")
+        checks = overview.get("checks") or []
+        if not checks:
+            self.label(checks_card, "No readiness checks reported yet.", 13, self.muted,
+                       justify="left", wraplength=760).pack(anchor="w")
+        for row in checks:
+            if not isinstance(row, dict):
+                continue
+            ok = bool(row.get("ok"))
+            severity = str(row.get("severity") or "").lower()
+            color = self.green if ok else (self.amber if severity in ("warning", "warn", "info") else self.red)
+            tag = "OK" if ok else ("WARN" if severity in ("warning", "warn", "info") else "BLOCKED")
+            line = tk.Frame(checks_card, bg=self.card)
+            line.pack(fill="x", pady=(6, 0))
+            self.label(line, tag, 11, color, "bold").pack(side="left", anchor="n", padx=(0, 10))
+            body = tk.Frame(line, bg=self.card)
+            body.pack(side="left", fill="x", expand=True)
+            self.label(body, str(row.get("label") or row.get("name") or "Check"), 13,
+                       self.fg, "bold", justify="left", wraplength=680).pack(anchor="w")
+            if row.get("detail"):
+                self.label(body, str(row.get("detail")), 12, self.muted,
+                           justify="left", wraplength=680).pack(anchor="w", pady=(1, 0))
+            if row.get("remediation"):
+                self.label(body, "Fix: " + str(row.get("remediation")), 12, self.amber,
+                           justify="left", wraplength=680).pack(anchor="w", pady=(1, 0))
+        steps = [str(item) for item in (overview.get("steps") or []) if str(item)]
+        if steps:
+            self.label(checks_card, "Next steps", 13, self.fg, "bold").pack(anchor="w", pady=(14, 2))
+            for index, step in enumerate(steps, 1):
+                self.label(checks_card, f"{index}. {step}", 12, self.muted,
+                           justify="left", wraplength=760).pack(anchor="w", pady=(1, 0))
+        paths = overview.get("paths") or []
+        if paths:
+            self.label(checks_card, "Inspected paths", 13, self.fg, "bold").pack(anchor="w", pady=(14, 2))
+            for label_text, value in paths:
+                row = tk.Frame(checks_card, bg=self.card)
+                row.pack(fill="x", pady=1)
+                self.label(row, str(label_text), 12, self.muted, "bold").pack(side="left", anchor="n")
+                self.label(row, str(value), 12, self.fg, justify="left", wraplength=620).pack(
+                    side="left", anchor="n", padx=(10, 0))
+
+        opt_card = self._card(inner)
+        opt_card.pack(fill="x", pady=(0, 8))
+        self.surface.heading(self, opt_card, "Live hunting opt-in", "sliders")
+        self.label(opt_card,
+                   "Safe workspace defaults stay off until you explicitly acknowledge authorization and "
+                   "press Enable. Enabling updates pipeline config and the dispatch marker through the "
+                   "audited helper; it never creates scopes, grants, proxies or owner approval. "
+                   "Public report submission always needs independent review and per-report approval.",
+                   13, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(0, 8))
+        if result_summary:
+            self.label(opt_card, str(result_summary.get("message") or ""), 13,
+                       self.green if result_summary.get("ok") else self.red, "bold",
+                       justify="left", wraplength=760).pack(anchor="w", pady=(0, 8))
+        active_eval_var = tk.BooleanVar(master=self.root, value=bool(getattr(
+            self, "_readiness_active_testing", Desktop._READINESS_ACTIVE_TESTING_DEFAULT)))
+        opt_active_var = tk.BooleanVar(master=self.root, value=bool(getattr(
+            self, "_go_live_opt_in_active", True)))
+        opt_cron_var = tk.BooleanVar(master=self.root, value=bool(getattr(
+            self, "_go_live_opt_in_cron", True)))
+        acknowledged_var = tk.BooleanVar(master=self.root, value=bool(getattr(
+            self, "_go_live_acknowledged", False)))
+        widgets.update({
+            "active_eval": active_eval_var,
+            "opt_in_active": opt_active_var,
+            "opt_in_cron": opt_cron_var,
+            "acknowledged": acknowledged_var,
+        })
+        self._checkbox(
+            opt_card,
+            "Evaluate readiness for active online testing (requires a matching owner-approved grant)",
+            active_eval_var, wraplength=740,
+            command=lambda: self._go_live_option_changed("active_eval"),
+        ).pack(anchor="w", pady=(2, 0))
+        self._checkbox(
+            opt_card,
+            "Turn on active online testing by default when enabled (still requires a valid grant)",
+            opt_active_var, wraplength=740,
+            command=lambda: self._go_live_option_changed("opt_in_active"),
+        ).pack(anchor="w", pady=(6, 0))
+        self._checkbox(
+            opt_card,
+            "Turn on continuous scheduling when enabled (unpause cron while dispatch is on)",
+            opt_cron_var, wraplength=740,
+            command=lambda: self._go_live_option_changed("opt_in_cron"),
+        ).pack(anchor="w", pady=(2, 0))
+        self._checkbox(
+            opt_card,
+            "I confirm I have written authorization and owner approval for every live target in the scope file.",
+            acknowledged_var, wraplength=740,
+            command=lambda: self._go_live_option_changed("acknowledged"),
+        ).pack(anchor="w", pady=(6, 8))
+        actions_row = tk.Frame(opt_card, bg=self.card)
+        actions_row.pack(fill="x")
+        widgets["actions_row"] = actions_row
+        hint = self.label(opt_card, "", 12, self.muted, justify="left", wraplength=760)
+        hint.pack(anchor="w", pady=(8, 0))
+        widgets["hint"] = hint
+        self.label(opt_card,
+                   "After enabling, open Autonomy to start a campaign or run one cycle. Start still requires "
+                   "configured providers and passes the same fail-closed checks. CLI equivalents: "
+                   "bounty-hunter live-guide, go-live, live-status and live-off.",
+                   12, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(6, 0))
+        self._go_live_render_actions()
 
     # ------------------------------------------------------------------
     # Health page
