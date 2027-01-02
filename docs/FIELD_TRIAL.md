@@ -30,7 +30,7 @@ Do not begin Phase 1 or later until every item is checked and recorded privately
 |---|---|---|
 | Written authorization and program scope | Program policy URL, authorization record, payout/cash-payability evidence | Stop if payability or policy eligibility is unverified |
 | Fresh `scope.json` | `verified_at` within `MAX_SCOPE_AGE` (24h), no future timestamp, not past `ends_at`, active status, exact `eligible_http_assets` with paths/methods | Stale, expired, paused, or ambiguous scope refuses HTTP |
-| Owner-approved active grant | Explicit operator grant with per-case proxy, host/path/method limits, expiry, and rate limit | No grant means read-only/passive mode only |
+| Owner-approved active grant | Explicit operator grant with per-case proxy, host/path/method limits, and rate limit: persistent blanket `state/active-testing/BLANKET_APPROVAL.json` (no expiry, revocable immediately) or legacy expiring grant under `AUTHORIZATION.json` (`<=72h`) | No valid grant, or a revoked/invalid blanket file, means read-only/passive mode only |
 | Sandbox and scope proxy health | `bounty-hunter doctor --workspace "$WS"` and proxy/socket checks; no unisolated bypass | If proxy or sandbox is unhealthy, stop; never bypass it |
 | Operator inbox ready | `bounty-hunter inbox list --workspace "$WS"`; owner watching for park/steer/abort | Without an operator on call, keep jobs paused |
 | Redacted livestream mode | `autonomy.redacted_livestream: true`; strict redaction checks; test with `bounty-hunter redact --strict` | Never stream unredacted output or raw request/response bodies |
@@ -77,8 +77,9 @@ touches a non-loopback host, or if output contains unexpected secrets.
 
 ### Phase 2 — active testing within grant and scope
 
-- Enable active testing only through the owner-approved grant and per-case
-  proxy, with explicit host/path/method allowlists and tight request/rate caps.
+- Enable active testing only through the owner-approved grant (persistent
+  blanket approval or legacy expiring grant) and per-case proxy, with explicit
+  host/path/method allowlists and tight request/rate caps.
 - Respect the smallest authorized method set; avoid destructive or state-changing
   requests unless the program explicitly permits them and the owner approves.
 - Set hard caps for requests, steps, wall-clock time, and cost per case. Stop
@@ -144,8 +145,11 @@ Stop the campaign/hunt immediately if any of these occurs:
 
 Abort procedure:
 
-1. Stop active work: disable/revoke the active grant (live off/disable), pause
-   dispatch, and stop cron/scheduled jobs; confirm no worker is issuing requests.
+1. Stop active work: revoke persistent blanket approval immediately (delete
+   `state/active-testing/BLANKET_APPROVAL.json` or set `owner_approved: false`,
+   `revoked: true`, or `revoked_at`) and/or revoke/disable expiring grants
+   (`live-off`), pause dispatch, and stop cron/scheduled jobs; confirm no
+   worker is issuing requests.
 2. Rotate any potentially exposed secrets at the issuer and remove them from
    shared surfaces; never paste secrets into incident notes.
 3. Preserve audit logs, approvals, and session checkpoints privately; do not
@@ -169,7 +173,7 @@ Operator: <name/handle>        Reviewers: <names/handles>
 Authorization reference (private): <program policy URL + written authorization id>
 Program payability verified: YES/NO (<evidence>)
 Scope hash / verified_at (private): <scope_hash> / <verified_at>
-Active grant id / limits (private): <grant id, paths, methods, rate limit, expiry>
+Active grant id / limits (private): <grant id or BLANKET_APPROVAL.json, paths, methods, rate limit, expiry or "persistent">
 Workspace (private, redacted in exports): <label only>
 
 | Phase | Date (UTC) | Result | Redacted evidence path | Notes |

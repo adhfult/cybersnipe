@@ -5,6 +5,7 @@ before using these instructions. Existing downloads do not update automatically.
 
 | Start here | What changed |
 | --- | --- |
+| Go live | Review a read-only readiness guide that explains authorized target/scope and lists exact blockers, warnings and next steps before enabling live hunting. The owner may use a persistent blanket approval at `state/active-testing/BLANKET_APPROVAL.json` (no expiry, covers future live targets, immediately revocable) or the legacy expiring grant path; public report submission still requires independent review plus explicit per-report owner approval. Opt-in boxes for active testing and continuous scheduling start selected, but enabling still requires the separate written-authorization/owner-approval acknowledgement; safe defaults remain off until then. See [Guided live hunting](LIVE_HUNTING.md). |
 | Health → Statements | Browse daily spending for a UTC month, inspect provider subtotals, compare a local invoice CSV and export a statement. The report flags unpriced calls and estimates. See [Statements](STATEMENTS.md). |
 | Cases → Recovery | Opt in to a local recovery copy for the session, create a portable backup or check a copy before adding its cases. See [Case recovery](CASE_RECOVERY.md). |
 | About & Feedback → Privacy & storage | Check which local records are enabled, how long they last and how to stop or erase them. |

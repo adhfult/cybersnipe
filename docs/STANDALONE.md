@@ -50,6 +50,33 @@ The window uses CyberSnipe’s name and icon. On Windows it registers a dedicate
 taskbar identity before opening the first window. The bundled Python runtime
 can still appear in Task Manager.
 
+### Go-live readiness
+
+Open **Go live** (shield icon in the sidebar, or search Commands for **Open Go
+live**) before enabling any live work. The page is read-only until you press
+**Enable live hunting**: it explains what an authorized target and scope mean,
+then lists the exact blockers, warnings, next steps and local paths checked by
+the zero-network readiness guide. Fix every blocker first (fresh verified
+paying scope, loopback scope proxy, and for active testing a current
+owner-approved grant under `state/active-testing/`; the owner can use a
+persistent blanket approval at `state/active-testing/BLANKET_APPROVAL.json`
+that covers future live targets without re-approval or expiry and is revoked
+immediately by deleting the file or marking it not approved/revoked).
+
+The opt-in selections for active online testing and continuous scheduling
+start checked, but live hunting stays **off** until you separately confirm
+written authorization and owner approval. **Enable live hunting** is disabled
+until the guide is ready for the selected options and that acknowledgement is
+checked. Enabling records a backup and audit entry and updates the same
+pipeline gates as `bounty-hunter go-live`; it does not change scope or grant
+files, enable autonomy schedules, or submit reports. **Disable live hunting**
+restores safe defaults. Once a valid scope, owner-approved grant and proxy are
+present, active online requests run without further per-request approval; all
+other scope, grant, proxy and report-submission gates still fail closed. Public
+report submission still requires independent review plus explicit per-report
+owner approval. See [guided live hunting](LIVE_HUNTING.md) for exact file
+formats and limits.
+
 ### Daily spend
 
 Open **Health → Daily spend** or search Commands for **Daily spend**. The
@@ -607,7 +634,8 @@ When Lightpanda is unavailable (including all Windows builds), `browser_job`
 falls back to Chromium, which on Windows is the bundled Chromium Headless Shell.
 Full Chromium/Edge remains an on-demand fallback only for visual or parser needs
 and is external/operator-supplied. Browser jobs are dual-layer scope-enforced
-and fail closed; active testing still requires fresh scope and a grant.
+and fail closed; active testing still requires fresh scope and a grant
+(expiring or persistent blanket approval).
 
 ### Rebuild the five downloads
 

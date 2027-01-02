@@ -2,7 +2,7 @@
 
 This playbook combines the workspace's **7-rule reporting & evidence gate** with core methodology distilled from [bug-bounties.as93.net/learn/](https://bug-bounties.as93.net/learn/).
 
-> Safety reminder: active testing still requires a fresh `<=24h` `scope.json` with an active-testing grant. Passive OSINT signals and notes never override fail-closed scope, cash-eligibility, or per-report owner approval gates.
+> Safety reminder: active testing still requires a fresh `<=24h` `scope.json` with an active-testing grant (a revoked/invalid blanket file fails closed). Passive OSINT signals and notes never override fail-closed scope, cash-eligibility, or per-report owner approval gates.
 
 ---
 

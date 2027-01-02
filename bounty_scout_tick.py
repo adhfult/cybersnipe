@@ -573,7 +573,9 @@ def record_grantless_selections(workspace=WORKSPACE, limit=10):
         text = ' '.join(str(selected.get(k) or '') for k in ('asset', 'target', 'targets', 'reason', 'surface'))
         if not live.search(text):
             continue
-        if active_testing_grant.has_grant(program, workspace=workspace):
+        if (active_testing_grant.has_grant(program, workspace=workspace)
+                or getattr(active_testing_grant, 'blanket_allows_program', lambda *a, **k: False)(
+                    program, workspace=workspace)):
             continue
         if program in entries:
             continue

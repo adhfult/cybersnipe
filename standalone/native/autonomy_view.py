@@ -587,3 +587,413 @@ def finding_title(finding) -> str:
 
 def safe_field(value, limit: int = 500) -> str:
     return _text(value, limit)
+
+
+# ---------------------------------------------------------------------------
+# Go-live readiness helpers (pure, bounded, read-only)
+# ---------------------------------------------------------------------------
+
+GO_LIVE_SCOPE_LINES = (
+    "Authorized target/scope means you have written permission from the program or "
+    "owner for one exact program and its listed assets.",
+    "The scope file must be fresh (verified within 24 hours), status active, "
+    "cash-paying and policy-evidenced, with exact eligible HTTP assets: origin, "
+    "paths and excluded paths.",
+    "Source-only work instead needs pinned source assets; it cannot test live HTTP "
+    "targets or use active-testing methods.",
+    "Active online testing also needs an owner-approved grant under state/active-testing/ "
+    "matching the program, platform, hosts, assets, methods and rate limits: either an "
+    "unexpired grant (72 hours maximum) or a persistent grant derived from "
+    "BLANKET_APPROVAL.json with no expiry. Revoke persistent blanket approval immediately "
+    "by deleting BLANKET_APPROVAL.json, setting owner_approved: false, or setting "
+    "revoked: true / revoked_at.",
+    "A working loopback scope proxy socket and sandbox are required. Missing, "
+    "stale, ambiguous, paused, non-paying or out-of-scope authorization fails closed.",
+    "Public report submission is never automatic: every report still needs "
+    "independent review and explicit per-report owner approval.",
+)
+
+GO_LIVE_CHECK_LABELS = {
+    "workspace": "Workspace",
+    "state_directory": "State directory",
+    "config": "Pipeline config",
+    "autonomy_config": "Autonomy config",
+    "marker_consistency": "Dispatch marker",
+    "scope": "Authorized scope",
+    "active_grant": "Active-testing grant",
+    "active_grant_expiry": "Grant or approval status",
+    "proxy_config": "Scope proxy config",
+    "proxy_socket": "Loopback proxy socket",
+    "proxy_permissions": "Proxy directory permissions",
+    "sandbox": "Sandbox",
+    "bwrap": "Bubblewrap sandbox",
+    "operator_inbox": "Operator inbox",
+    "livestream_redaction": "Redacted livestream",
+    "authorization_acknowledgement": "Owner approval acknowledgement",
+}
+
+_GO_LIVE_CREDENTIAL = re.compile(
+    r"(?i)(?<![A-Za-z0-9])"
+    r"(api[ _-]?key|access[ _-]?token|refresh[ _-]?token|auth[ _-]?token|"
+    r"private[ _-]?key|token|secret|password|passwd|authorization)"
+    r"(\s*[:=]\s*)(?:(?:bearer|basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_GO_LIVE_TOKEN = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
+    r"AIza[0-9A-Za-z_-]{20,})\b"
+)
+_GO_LIVE_BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}=*")
+
+
+def _go_live_text(value, limit: int = 320) -> str:
+    """Bound, flatten and redact common credential shapes for display."""
+    text = _text(value, 4000)
+    text = _GO_LIVE_CREDENTIAL.sub(r"\1\2<redacted>", text)
+    text = _GO_LIVE_TOKEN.sub("<redacted>", text)
+    text = _GO_LIVE_BEARER.sub("Bearer <redacted>", text)
+    return _text(text, limit)
+
+
+def go_live_scope_explainer(limit: int = 6) -> list[str]:
+    """Return bounded plain-language lines explaining authorized target/scope."""
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 6
+    return [_go_live_text(line, 320) for line in GO_LIVE_SCOPE_LINES[:limit]]
+
+
+def go_live_check_label(name, limit: int = 48) -> str:
+    raw = _text(name, 80).strip()
+    if not raw:
+        return "Check"
+    label = GO_LIVE_CHECK_LABELS.get(raw)
+    if label:
+        return _text(label, limit)
+    human = re.sub(r"[_\-/]+", " ", raw).strip()
+    if human and human[0].islower():
+        human = human[0].upper() + human[1:]
+    return _go_live_text(human or raw, limit)
+
+
+def go_live_data(status) -> dict:
+    status = _mapping(status)
+    guide = status.get("go_live")
+    return guide if isinstance(guide, dict) else {}
+
+
+def go_live_checks(status, limit: int = 40) -> list[dict]:
+    """Return sanitized readiness check rows for display."""
+    guide = go_live_data(status)
+    preflight = _mapping(guide.get("preflight"))
+    raw_checks = _list(preflight.get("checks"))
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 40
+    rows: list[dict] = []
+    for item in raw_checks:
+        if not isinstance(item, dict):
+            continue
+        name = _go_live_text(item.get("name") or "check", 64)
+        ok = bool(item.get("ok"))
+        severity = _go_live_text(item.get("severity") or ("info" if ok else "blocker"), 24).lower()
+        detail = _go_live_text(item.get("detail") or item.get("message") or "", 320)
+        remediation = "" if ok else _go_live_text(item.get("remediation") or "", 400)
+        rows.append(
+            {
+                "name": name,
+                "label": go_live_check_label(name),
+                "ok": ok,
+                "severity": severity,
+                "detail": detail,
+                "remediation": remediation,
+            }
+        )
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def go_live_blockers(status, limit: int = 12) -> list[str]:
+    guide = go_live_data(status)
+    preflight = _mapping(guide.get("preflight"))
+    summary = _mapping(guide.get("preflight_summary"))
+    raw = _list(preflight.get("blockers")) or _list(summary.get("blockers"))
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 12
+    rows: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = _go_live_text(item, 320)
+        if text and text not in seen:
+            seen.add(text)
+            rows.append(text)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def go_live_warnings(status, limit: int = 12) -> list[str]:
+    guide = go_live_data(status)
+    preflight = _mapping(guide.get("preflight"))
+    summary = _mapping(guide.get("preflight_summary"))
+    raw = _list(preflight.get("warnings")) or _list(summary.get("warnings"))
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 12
+    rows: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = _go_live_text(item, 320)
+        if text and text not in seen:
+            seen.add(text)
+            rows.append(text)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def go_live_steps(status, limit: int = 14) -> list[str]:
+    """Return ordered remediation/next-step strings without duplicates."""
+    guide = go_live_data(status)
+    raw_steps = guide.get("next_steps")
+    rows: list[str] = []
+    if isinstance(raw_steps, (list, tuple)):
+        for item in raw_steps:
+            if isinstance(item, dict):
+                text = item.get("action") or item.get("step") or item.get("message")
+            else:
+                text = item
+            value = _go_live_text(text, 400)
+            if value and value not in rows:
+                rows.append(value)
+    if not rows:
+        for item in _list(_mapping(guide.get("preflight")).get("next_steps")):
+            if isinstance(item, dict):
+                value = _go_live_text(item.get("action") or "", 400)
+                if value and value not in rows:
+                    rows.append(value)
+    if not rows:
+        for item in _list(guide.get("steps")):
+            value = _go_live_text(item, 400)
+            if value and value not in rows:
+                rows.append(value)
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 14
+    return rows[:limit]
+
+
+def go_live_paths(status, limit: int = 12) -> list[tuple[str, str]]:
+    """Return labeled inspected paths for the readiness page."""
+    guide = go_live_data(status)
+    paths = _mapping(guide.get("paths"))
+    rows: list[tuple[str, str]] = []
+
+    def add(label: str, key: str, fallback: str = "") -> None:
+        value = paths.get(key)
+        if isinstance(value, str) and value:
+            rows.append((label, _go_live_text(value, 300)))
+        elif fallback:
+            rows.append((label, _go_live_text(fallback, 300)))
+
+    add("Workspace", "workspace")
+    add("Scope file", "scope", "Not found — expected under cases/<case>/scope.json")
+    candidates = _list(paths.get("scope_candidates"))
+    if candidates and not paths.get("scope"):
+        preview = ", ".join(_go_live_text(item, 180) for item in candidates[:3])
+        if preview:
+            rows.append(("Scope candidates", _go_live_text(preview, 300)))
+    add(
+        "Active-testing grant",
+        "grant",
+        "Not found — expected under state/active-testing/<platform>__<handle>.json",
+    )
+    add(
+        "Blanket approval",
+        "blanket_approval",
+        "Not found — optional persistent approval at state/active-testing/BLANKET_APPROVAL.json",
+    )
+    add("Pipeline config (YAML)", "config_yaml")
+    add("Pipeline config (JSON)", "config_json")
+    add("State directory", "state_directory")
+    add("Dispatch marker", "marker")
+    add("Scope proxy socket", "proxy_socket", "Not found — start the per-case loopback proxy")
+    proxy_sockets = _list(paths.get("proxy_socket_candidates"))
+    if proxy_sockets and not paths.get("proxy_socket"):
+        preview = ", ".join(_go_live_text(item, 180) for item in proxy_sockets[:3])
+        if preview:
+            rows.append(("Scope proxy candidates", _go_live_text(preview, 300)))
+    add("Grant directory", "grant_directory")
+    add("Audit log", "audit")
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 12
+    return rows[:limit]
+
+
+def go_live_controls(status) -> dict:
+    status = _mapping(status)
+    controls = _mapping(status.get("controls"))
+    dispatch_enabled = controls.get("dispatch_enabled")
+    active_enabled = controls.get("allow_active_testing_default")
+    cron_paused = controls.get("cron_paused")
+    if dispatch_enabled is None:
+        dispatch_enabled = str(controls.get("dispatch", "")).casefold() == "enabled"
+    if active_enabled is None:
+        active_enabled = str(controls.get("testing", "")).casefold() == "enabled"
+    if cron_paused is None:
+        cron_paused = str(controls.get("scheduled", "")).casefold() != "unpaused"
+    return {
+        "dispatch_enabled": dispatch_enabled is True,
+        "active_testing_enabled": active_enabled is True,
+        "cron_paused": cron_paused is not False,
+        "continuous_scheduling": cron_paused is False,
+    }
+
+
+def go_live_overview(status) -> dict:
+    """Summarize readiness, controls and opt-in safety state for the Go live page."""
+    status = _mapping(status)
+    guide = go_live_data(status)
+    summary = _mapping(guide.get("preflight_summary"))
+    blockers = go_live_blockers(status)
+    warnings = go_live_warnings(status)
+    checks = go_live_checks(status)
+    controls = go_live_controls(status)
+    available = bool(guide)
+    ready = bool(guide.get("ready")) if available else False
+    error = _go_live_text(guide.get("error") or status.get("go_live_error") or "", 240)
+    if not available:
+        error = error or "Live readiness checks have not reported yet. Refresh or reopen this page."
+    blocker_count = _int(
+        summary.get("blocker_count"),
+        len(blockers),
+        maximum=999,
+    )
+    warning_count = _int(
+        summary.get("warning_count"),
+        len(warnings),
+        maximum=999,
+    )
+    if blocker_count < len(blockers):
+        blocker_count = len(blockers)
+    return {
+        "available": available,
+        "ready": ready,
+        "status": "ready" if ready else "blocked",
+        "status_label": "Ready" if ready else ("Blocked" if available else "Checking"),
+        "headline": (
+            "Ready for explicit live opt-in"
+            if ready
+            else "Blocked — resolve the checks below"
+            if available
+            else "Readiness checks unavailable"
+        ),
+        "active_testing_evaluated": bool(guide.get("active_testing")),
+        "active_testing_requires_grant": bool(
+            guide.get("active_testing_requires_grant")
+            or guide.get("active_testing_requested")
+            or guide.get("grant_required")
+            or guide.get("requires_grant")
+        ),
+        "dispatch_enabled": controls["dispatch_enabled"],
+        "active_testing_enabled": controls["active_testing_enabled"],
+        "cron_paused": controls["cron_paused"],
+        "continuous_scheduling": controls["continuous_scheduling"],
+        "blocker_count": blocker_count,
+        "warning_count": warning_count,
+        "blockers": blockers,
+        "warnings": warnings,
+        "checks": checks,
+        "steps": go_live_steps(status),
+        "paths": go_live_paths(status),
+        "owner_approval_reminder": _go_live_text(
+            guide.get("owner_approval_reminder")
+            or "Confirm written authorization and owner approval for every live target.",
+            700,
+        ),
+        "acknowledgement_required": bool(guide.get("acknowledgement_required", True)),
+        "read_only": guide.get("read_only") is not False,
+        "network_io": bool(guide.get("network_io")) if available else False,
+        "error": error,
+    }
+
+
+def go_live_result_summary(result) -> dict:
+    """Sanitize an enable/disable payload into a short display summary."""
+    result = _mapping(result)
+    ok = result.get("ok") is True
+    error = _go_live_text(result.get("error") or "", 400)
+    dispatch = result.get("dispatch_enabled")
+    active = result.get("allow_active_testing_default")
+    cron_paused = result.get("cron_paused")
+    if ok:
+        if result.get("enabled") is True or dispatch is True:
+            parts = ["Live hunting enabled"]
+        elif result.get("changed") is False:
+            parts = ["Live hunting already disabled"]
+        else:
+            parts = ["Live hunting disabled"]
+        if dispatch is True:
+            parts.append("dispatch on")
+        elif dispatch is False:
+            parts.append("dispatch off")
+        if active is True:
+            parts.append("active testing on")
+        elif active is False:
+            parts.append("active testing off")
+        if cron_paused is True:
+            parts.append("schedules paused")
+        elif cron_paused is False:
+            parts.append("continuous scheduling unpaused")
+        message = ", ".join(parts) + "."
+    else:
+        message = error or "Live hunting change failed."
+    return {
+        "ok": ok,
+        "message": _go_live_text(message, 500),
+        "error": error,
+        "enabled": result.get("enabled") is True,
+        "unpause_cron_requested": result.get("unpause_cron_requested") is True,
+        "dispatch_enabled": dispatch if type(dispatch) is bool else None,
+        "active_testing_enabled": active if type(active) is bool else None,
+        "cron_paused": cron_paused if type(cron_paused) is bool else None,
+    }
+
+
+def go_live_signature(status) -> dict:
+    """Stable go-live snapshot for change detection (excludes timestamps)."""
+    overview = go_live_overview(status)
+    return {
+        "available": overview["available"],
+        "ready": overview["ready"],
+        "status": overview["status"],
+        "active_testing_evaluated": overview["active_testing_evaluated"],
+        "active_testing_requires_grant": overview["active_testing_requires_grant"],
+        "dispatch_enabled": overview["dispatch_enabled"],
+        "active_testing_enabled": overview["active_testing_enabled"],
+        "cron_paused": overview["cron_paused"],
+        "blockers": overview["blockers"],
+        "warnings": overview["warnings"],
+        "checks": [
+            (
+                row["name"],
+                row["ok"],
+                row["severity"],
+                row["detail"],
+                row["remediation"],
+            )
+            for row in overview["checks"]
+        ],
+        "steps": overview["steps"],
+        "paths": overview["paths"],
+        "error": overview["error"],
+    }

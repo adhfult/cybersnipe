@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from bounty_hunter.security import active_grant
 from bounty_hunter.tools.sdk.base import ToolSafetyError, redact_secrets
 
 MAX_INVENTORY_FIELDS = 200
@@ -504,7 +505,7 @@ def build_request_payload(
 POLICY_MODES = frozenset({"read_only", "dry_run", "live"})
 
 
-def _validate_grant(grant: Any, *, now: datetime) -> dict[str, Any]:
+def _validate_grant(grant: Any, *, now: datetime, workspace: Any = ".") -> dict[str, Any]:
     if not isinstance(grant, Mapping):
         raise PolicyViolation("grant_denied: explicit grant mapping is required")
     if grant.get("owner_approved") is not True:
@@ -512,9 +513,42 @@ def _validate_grant(grant: Any, *, now: datetime) -> dict[str, Any]:
     program_key = grant.get("program_key")
     if not isinstance(program_key, str) or not program_key.strip() or len(program_key) > 128:
         raise PolicyViolation("grant_denied: program_key is required")
-    expires_at = _parse_stamp(grant.get("expires_at"), "grant.expires_at")
-    if expires_at <= now:
-        raise PolicyViolation("grant_denied: grant is expired")
+    has_persistent_marker = (
+        grant.get("persistent") is True
+        or grant.get("approval_source") is not None
+        or grant.get("blanket_approval") is not None
+    )
+    if "expires_at" in grant:
+        if has_persistent_marker:
+            raise PolicyViolation(
+                "grant_denied: grant cannot mix expires_at with persistent/blanket markers"
+            )
+        if active_grant.blanket_approval_present(workspace):
+            raise PolicyViolation(
+                "grant_denied: persistent blanket approval is active; expiring grant fallback is disabled"
+            )
+        expires_at = _parse_stamp(grant.get("expires_at"), "grant.expires_at")
+        if expires_at <= now:
+            raise PolicyViolation("grant_denied: grant is expired")
+    else:
+        if grant.get("persistent") is not True:
+            raise PolicyViolation("grant_denied: persistent grant must carry persistent: true")
+        if (
+            grant.get("approval_source") != active_grant.BLANKET_APPROVAL_NAME
+            and grant.get("blanket_approval") != active_grant.BLANKET_APPROVAL_NAME
+        ):
+            raise PolicyViolation(
+                f"grant_denied: persistent grant must reference {active_grant.BLANKET_APPROVAL_NAME}"
+            )
+        try:
+            active_grant.validate_persistent_grant(
+                grant,
+                workspace=workspace,
+                now=now,
+                assets=([] if grant.get("eligible_http_assets") is None else None),
+            )
+        except active_grant.GrantError as exc:
+            raise PolicyViolation(f"grant_denied: {exc}") from exc
     allowed_fields = grant.get("allowed_fields")
     if allowed_fields is not None:
         if not isinstance(allowed_fields, (list, tuple)) or len(allowed_fields) > MAX_INVENTORY_FIELDS:
@@ -551,6 +585,7 @@ class MassAssignmentPolicy:
     max_requests: int = 10
     min_interval: float = 0.5
     now: Optional[datetime] = None
+    workspace: Any = "."
 
     def __post_init__(self) -> None:
         if self.mode not in POLICY_MODES:
@@ -591,7 +626,7 @@ class MassAssignmentPolicy:
             raise PolicyViolation("dry_run_mode: mutation not sent without live grant")
         if not self.owner_approved:
             raise PolicyViolation("grant_denied: owner_approved policy flag is required")
-        grant = _validate_grant(self.grant, now=self._now())
+        grant = _validate_grant(self.grant, now=self._now(), workspace=self.workspace)
         if operation == "merge":
             if not (self.allow_merge and self.merge_granted and grant.get("merge_granted") is True):
                 raise PolicyViolation("merge_not_granted: live JSON merge requires explicit merge grant")

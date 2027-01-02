@@ -62,9 +62,12 @@ MAX_REMEDIATION_CHARS = 500
 OWNER_APPROVAL_REMINDER = (
     "Real-target testing requires your own written authorization and explicit owner "
     "approval for every in-scope target. Active testing also requires a valid "
-    "owner_approved: true, unexpired grant matching the fresh active scope (<=72h "
-    "lifetime); preflight and this guide never create, renew, approve, or bypass "
-    "authorization. A green preflight is necessary, not permission by itself."
+    "owner_approved: true grant matching the fresh active scope: either an unexpired "
+    "grant (<=72h lifetime) or a persistent grant derived from BLANKET_APPROVAL.json "
+    "(no expiry; revocable immediately by deleting the file, setting owner_approved: false, "
+    "or setting revoked: true / revoked_at). Preflight and this guide never create, renew, "
+    "approve, revoke, or bypass authorization. A green preflight is necessary, not "
+    "permission by itself."
 )
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1099,7 +1102,13 @@ def _select_and_validate_scope(
         return info
 
 
-def _validate_explicit_grant_document(raw: Any, *, program_key: str, now: datetime) -> dict[str, Any]:
+def _validate_explicit_grant_document(
+    raw: Any,
+    *,
+    program_key: str,
+    now: datetime,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
     """Validate a grant document from an explicit path, mirroring active_grant.load_grant."""
     if not isinstance(raw, dict):
         raise ValueError("grant must be a JSON object")
@@ -1127,16 +1136,47 @@ def _validate_explicit_grant_document(raw: Any, *, program_key: str, now: dateti
     if not isinstance(evidence, str) or not evidence.strip():
         raise ValueError("grant must quote the policy sentence that authorizes testing")
 
-    granted_at = scope_guard.parse_time(raw.get("granted_at"), "grant.granted_at")
-    expires_at = scope_guard.parse_time(raw.get("expires_at"), "grant.expires_at")
-    if expires_at <= granted_at:
-        raise ValueError("grant expiry must be after it was granted")
-    if expires_at - granted_at > active_grant.MAX_GRANT_AGE:
-        raise ValueError("grant lifetime exceeds the 72h maximum")
-    if not now < expires_at:
-        raise ValueError("grant expired")
-    if granted_at - now > timedelta(minutes=5):
-        raise ValueError("grant is dated in the future")
+    has_persistent_marker = (
+        raw.get("persistent") is True
+        or raw.get("approval_source") is not None
+        or raw.get("blanket_approval") is not None
+    )
+    expires_at = None
+    persistent = False
+    if "expires_at" in raw:
+        if has_persistent_marker:
+            raise ValueError(
+                "grant cannot mix expires_at with persistent/blanket approval markers"
+            )
+        blanket_workspace = workspace if workspace is not None else Path(".")
+        if active_grant.blanket_approval_present(blanket_workspace):
+            raise ValueError(
+                "BLANKET_APPROVAL.json is active; expiring grant fallback is disabled"
+            )
+        granted_at = scope_guard.parse_time(raw.get("granted_at"), "grant.granted_at")
+        expires_at = scope_guard.parse_time(raw.get("expires_at"), "grant.expires_at")
+        if expires_at <= granted_at:
+            raise ValueError("grant expiry must be after it was granted")
+        if expires_at - granted_at > active_grant.MAX_GRANT_AGE:
+            raise ValueError("grant lifetime exceeds the 72h maximum")
+        if not now < expires_at:
+            raise ValueError("grant expired")
+        if granted_at - now > timedelta(minutes=5):
+            raise ValueError("grant is dated in the future")
+    else:
+        persistent = True
+        granted_at = scope_guard.parse_time(raw.get("granted_at"), "grant.granted_at")
+        if granted_at - now > timedelta(minutes=5):
+            raise ValueError("grant is dated in the future")
+        if raw.get("persistent") is not True:
+            raise ValueError("persistent grant must carry persistent: true")
+        if (
+            raw.get("approval_source") != active_grant.BLANKET_APPROVAL_NAME
+            and raw.get("blanket_approval") != active_grant.BLANKET_APPROVAL_NAME
+        ):
+            raise ValueError(
+                f"persistent grant must reference {active_grant.BLANKET_APPROVAL_NAME}"
+            )
 
     in_scope = raw.get("in_scope")
     if not isinstance(in_scope, list) or not in_scope:
@@ -1192,19 +1232,43 @@ def _validate_explicit_grant_document(raw: Any, *, program_key: str, now: dateti
             ):
                 raise ValueError(f"grant rate limit {key} must be positive and finite")
 
-    return {
+    if persistent:
+        blanket_workspace = workspace if workspace is not None else Path(".")
+        try:
+            checked = active_grant.validate_persistent_grant(
+                raw,
+                workspace=blanket_workspace,
+                program_key=expected_key,
+                now=now,
+                assets=assets,
+            )
+        except active_grant.GrantError as exc:
+            raise ValueError(str(exc)) from exc
+        rate_limits = dict(checked["rate_limits"])
+
+    result = {
         "platform": plat,
         "program_key": expected_key,
         "program": granted_program.strip(),
         "owner_approved": True,
         "policy_evidence": evidence.strip(),
         "granted_at": granted_at.isoformat(),
-        "expires_at": expires_at.isoformat(),
         "in_scope": hosts,
         "eligible_http_assets": assets,
         "rate_limits": dict(rate_limits),
         "notes": raw.get("notes") if isinstance(raw.get("notes"), str) else "",
     }
+    if persistent:
+        result.update(
+            {
+                "persistent": True,
+                "approval_source": active_grant.BLANKET_APPROVAL_NAME,
+                "blanket_approval": active_grant.BLANKET_APPROVAL_NAME,
+            }
+        )
+    else:
+        result["expires_at"] = expires_at.isoformat()
+    return result
 
 
 def _check_grant_matches_scope(scope: dict[str, Any], grant: Mapping[str, Any], *, now: datetime) -> None:
@@ -1274,7 +1338,9 @@ def _load_valid_grant(
             document = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError("grant file is not valid JSON") from exc
-        grant = _validate_explicit_grant_document(document, program_key=program_key, now=now)
+        grant = _validate_explicit_grant_document(
+            document, program_key=program_key, now=now, workspace=root
+        )
     else:
         canonical = active_grant.grant_path_for(program_key, workspace=root)
         candidates = [canonical]
@@ -1288,7 +1354,27 @@ def _load_valid_grant(
                 stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
             ):
                 raise ValueError("refusing invalid active-testing grant file")
-        grant = active_grant.load_grant(program_key, workspace=root, now=now)
+        if existing:
+            grant = active_grant.load_grant(program_key, workspace=root, now=now)
+        elif active_grant.blanket_approval_present(root):
+            # Persistent blanket approval covers new live targets without a per-program
+            # grant file: derive an in-memory grant from the fresh active scope, then
+            # revalidate it against the live blanket file.
+            blanket = active_grant.load_blanket_approval(workspace=root, now=now)
+            grant = active_grant.grant_from_scope(scope, blanket, now=now)
+            try:
+                checked = active_grant.validate_persistent_grant(
+                    grant,
+                    workspace=root,
+                    program_key=program_key,
+                    now=now,
+                    assets=grant.get("eligible_http_assets"),
+                )
+            except active_grant.GrantError as exc:
+                raise ValueError(str(exc)) from exc
+            grant["rate_limits"] = dict(checked["rate_limits"])
+        else:
+            grant = active_grant.load_grant(program_key, workspace=root, now=now)
     _check_grant_matches_scope(scope, grant, now=now)
     return grant
 
@@ -1708,32 +1794,48 @@ def _build_preflight(
                 except Exception:
                     plat, handle = active_grant.parse_program_key(program_key)
                     grant_file = root / active_grant.GRANT_DIR / f"{plat}__{handle}.json"
-            grant_info = (
-                f"valid owner-approved grant for {grant['program_key']} "
-                f"expiring {grant['expires_at']}"
-            )
-            add("active_grant", True, "blocker", grant_info)
-            try:
-                expires = scope_guard.parse_time(grant.get("expires_at"), "grant.expires_at")
-                if expires - now <= timedelta(hours=1):
-                    add(
-                        "active_grant_expiry",
-                        False,
-                        "warning",
-                        f"active-testing grant expires within 1h ({_iso(expires)})",
-                        f"Ask the owner to renew written approval before {_iso(expires)} and "
-                        f"update expires_at in {grant_file} (preflight never renews grants); "
-                        f"rerun: {_preflight_command(root, grant_path=grant_file)}",
-                    )
-                else:
-                    add(
-                        "active_grant_expiry",
-                        True,
-                        "warning",
-                        f"active-testing grant has time remaining until {_iso(expires)}",
-                    )
-            except ValueError:
-                pass
+            if grant.get("persistent") is True:
+                blanket_path = active_grant.blanket_approval_path(root)
+                grant_info = (
+                    f"valid persistent owner-approved grant for {grant['program_key']} "
+                    f"under {active_grant.BLANKET_APPROVAL_NAME} (no expiry; revocable immediately)"
+                )
+                add("active_grant", True, "blocker", grant_info)
+                add(
+                    "active_grant_expiry",
+                    True,
+                    "info",
+                    f"persistent blanket approval has no expiry; revoke immediately by deleting "
+                    f"{blanket_path}, setting owner_approved: false, or setting revoked: true / "
+                    f"revoked_at",
+                )
+            else:
+                grant_info = (
+                    f"valid owner-approved grant for {grant['program_key']} "
+                    f"expiring {grant['expires_at']}"
+                )
+                add("active_grant", True, "blocker", grant_info)
+                try:
+                    expires = scope_guard.parse_time(grant.get("expires_at"), "grant.expires_at")
+                    if expires - now <= timedelta(hours=1):
+                        add(
+                            "active_grant_expiry",
+                            False,
+                            "warning",
+                            f"active-testing grant expires within 1h ({_iso(expires)})",
+                            f"Ask the owner to renew written approval before {_iso(expires)} and "
+                            f"update expires_at in {grant_file} (preflight never renews grants); "
+                            f"rerun: {_preflight_command(root, grant_path=grant_file)}",
+                        )
+                    else:
+                        add(
+                            "active_grant_expiry",
+                            True,
+                            "warning",
+                            f"active-testing grant has time remaining until {_iso(expires)}",
+                        )
+                except ValueError:
+                    pass
         except (ValueError, active_grant.GrantError) as exc:
             detail = _sanitize_text(exc)
             low = detail.lower()
@@ -1749,17 +1851,25 @@ def _build_preflight(
                 scope_path=scope_info.get("path") or scope_path,
                 grant_path=grant_file,
             )
-            if "not found" in low or "no active-testing grant" in low:
+            blanket_path = active_grant.blanket_approval_path(root)
+            if "blanket approval" in low or active_grant.BLANKET_APPROVAL_NAME.lower() in low:
                 remediation = (
-                    f"Obtain written owner approval and create an owner_approved:true, "
-                    f"unexpired grant for {program_key} at {grant_text} (preflight never creates "
-                    f"grants); rerun: {command}"
+                    f"Persistent blanket approval at {blanket_path} is missing, invalid or "
+                    f"revoked: fix it (owner_approved: true, persistent: true, no expires_at) or "
+                    f"remove it and supply a matching owner-approved grant; rerun: {command}"
+                )
+            elif "not found" in low or "no active-testing grant" in low:
+                remediation = (
+                    f"Obtain written owner approval and create an owner_approved:true grant for "
+                    f"{program_key} at {grant_text}, or a persistent "
+                    f"{active_grant.BLANKET_APPROVAL_NAME} blanket approval (preflight never "
+                    f"creates grants); rerun: {command}"
                 )
             elif "expired" in low:
                 remediation = (
                     f"Grant for {program_key} at {grant_text} is expired: request renewed "
-                    f"written owner approval and update granted_at/expires_at (<=72h lifetime); "
-                    f"rerun: {command}"
+                    f"written owner approval and update granted_at/expires_at (<=72h lifetime), "
+                    f"or use a persistent {active_grant.BLANKET_APPROVAL_NAME}; rerun: {command}"
                 )
             elif "owner_approved" in low or "owner approval" in low:
                 remediation = (
@@ -1774,8 +1884,8 @@ def _build_preflight(
             else:
                 remediation = (
                     f"Invalid grant for {program_key} at {grant_text}: owner must supply a valid "
-                    f"owner_approved:true, unexpired grant matching scope hosts/assets; rerun: "
-                    f"{command}"
+                    f"owner_approved:true grant matching scope hosts/assets, or a persistent "
+                    f"{active_grant.BLANKET_APPROVAL_NAME} blanket approval; rerun: {command}"
                 )
             add("active_grant", False, "blocker", detail, remediation)
         except Exception:
@@ -2019,6 +2129,8 @@ def _readiness_paths(
         "grant": None,
         "grant_explicit": grant_path is not None,
         "grant_directory": str(root / active_grant.GRANT_DIR),
+        "blanket_approval": str(active_grant.blanket_approval_path(root)),
+        "blanket_approval_present": bool(active_grant.blanket_approval_present(root)),
         "audit": str(_audit_path(root)),
     }
 
@@ -2133,6 +2245,7 @@ def _flatten_paths_checked(paths: Mapping[str, Any]) -> list[str]:
         "workspace",
         "scope",
         "grant",
+        "blanket_approval",
         "config_yaml",
         "config_json",
         "state_directory",
@@ -2225,7 +2338,8 @@ def readiness_guide(
         )
     if active_testing:
         acknowledgement_action += (
-            " (active testing requires a valid owner-approved grant matching the active scope)"
+            " (active testing requires a valid owner-approved grant matching the active "
+            "scope: expiring <=72h or persistent under BLANKET_APPROVAL.json)"
         )
     elif grant_required:
         acknowledgement_action += (
@@ -2316,6 +2430,7 @@ def format_readiness_guide(
         "workspace",
         "scope",
         "grant",
+        "blanket_approval",
         "config_yaml",
         "config_json",
         "state_directory",
@@ -2550,6 +2665,7 @@ def enable_live_hunting(
         "dispatch_enabled": dispatch_enabled,
         "allow_active_testing_default": active_default,
         "cron_paused": cron_paused,
+        "unpause_cron_requested": bool(bool(unpause_cron) and dispatch_enabled),
         "dispatch_gate": str(policy.get("effective") or "Blocked"),
         "marker": str(policy.get("marker") or "Unknown"),
         "backup_path": str(backup_path) if backup_path is not None else None,

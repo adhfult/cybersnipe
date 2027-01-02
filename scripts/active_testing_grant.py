@@ -29,15 +29,20 @@ The grant file lives at ``<workspace>/state/active-testing/<program>.json``.
 from __future__ import annotations
 
 import json
+import math
+import os
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 GRANT_DIR = Path('state') / 'active-testing'
+BLANKET_APPROVAL_NAME = 'BLANKET_APPROVAL.json'
 
 # A grant may not outlive this, regardless of what the file says. Active testing is a live
 # contact with a third party; permission for it should be renewed deliberately.
+# Persistent grants derived from BLANKET_APPROVAL.json are the explicit exception.
 MAX_GRANT_AGE = timedelta(hours=72)
 
 # Methods a grant may authorize. Mutating methods are deliberately included but must be named
@@ -131,6 +136,274 @@ def _validate_safe_harbor_headers(value: Any) -> dict[str, str]:
     return clean
 
 
+def blanket_approval_path(workspace: Path | str = '.') -> Path:
+    return Path(workspace) / GRANT_DIR / BLANKET_APPROVAL_NAME
+
+
+def blanket_approval_present(workspace: Path | str = '.') -> bool:
+    return os.path.lexists(blanket_approval_path(workspace))
+
+
+def _read_strict_json(path: Path, label: str) -> Any:
+    try:
+        if os.path.islink(path.parent):
+            raise GrantError(f'{label} directory must not be a symlink')
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise GrantError(f'no {label} found') from None
+    except OSError as exc:
+        raise GrantError(f'{label} unreadable: {exc}') from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise GrantError(f'{label} must be a regular file')
+    if info.st_size > 1024 * 1024:
+        raise GrantError(f'{label} is too large')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise GrantError(f'{label} unreadable: {exc}') from None
+    try:
+        with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+            return json.load(handle)
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise GrantError(f'{label} unreadable: {exc}') from None
+
+
+def load_blanket_approval(*, workspace: Path | str = '.', now: datetime | None = None) -> dict[str, Any]:
+    """Load the owner's persistent blanket approval, or raise GrantError.
+
+    The blanket approval has no expiry. Delete the file, set owner_approved: false, or set
+    revoked: true / revoked_at to revoke it immediately.
+    """
+    now = now or datetime.now(timezone.utc)
+    path = blanket_approval_path(workspace)
+    raw = _read_strict_json(path, f'blanket approval ({BLANKET_APPROVAL_NAME})')
+    _require(isinstance(raw, dict), 'blanket approval must be a JSON object')
+    _require(raw.get('owner_approved') is True,
+             'blanket approval must carry owner_approved: true')
+    revoked = raw.get('revoked')
+    if revoked is not None:
+        _require(revoked is False, 'blanket approval is revoked (revoked: true)')
+    if raw.get('revoked_at') is not None:
+        raise GrantError('blanket approval is revoked (revoked_at is set)')
+    _require(raw.get('persistent') is True,
+             'blanket approval must carry persistent: true')
+    _require('expires_at' not in raw,
+             'persistent blanket approval must not carry expires_at')
+    approver = raw.get('approved_at') if raw.get('approved_at') is not None else raw.get('granted_at')
+    approved_at = _parse_stamp(approver, 'approved_at')
+    _require((approved_at - now) <= timedelta(minutes=5),
+             f'blanket approval is dated in the future: {approved_at.isoformat()}')
+    allowed = raw.get('allowed_programs')
+    _require(allowed is None or (isinstance(allowed, list) and bool(allowed)),
+             'blanket approval allowed_programs must be a nonempty list or omitted')
+    if allowed is not None:
+        for item in allowed:
+            _require(isinstance(item, str) and bool(item.strip()),
+                     'blanket approval allowed_programs entries must be nonempty strings')
+    rps = raw.get('max_requests_per_second', 0.2)
+    _require(not isinstance(rps, bool) and isinstance(rps, (int, float))
+             and math.isfinite(float(rps)) and 0 < float(rps) <= 1.0,
+             'blanket approval max_requests_per_second must be > 0 and <= 1')
+    methods = _validate_methods(raw.get('default_methods'))
+    return {
+        'owner_approved': True,
+        'persistent': True,
+        'approval_source': BLANKET_APPROVAL_NAME,
+        'blanket_approval': BLANKET_APPROVAL_NAME,
+        'approved_at': approved_at.isoformat(),
+        'max_requests_per_second': float(rps),
+        'allowed_programs': ([str(item).strip().lower() for item in allowed] if allowed else None),
+        'default_methods': methods,
+        'require_policy_evidence': raw.get('require_policy_evidence', True) is not False,
+        'notes': raw.get('notes') if isinstance(raw.get('notes'), str) else '',
+    }
+
+
+def _has_persistent_marker(raw: Mapping[str, Any]) -> bool:
+    return (raw.get('persistent') is True
+            or raw.get('approval_source') is not None
+            or raw.get('blanket_approval') is not None)
+
+
+def _persistent_marker_fields(raw: Mapping[str, Any]) -> None:
+    _require(raw.get('persistent') is True, 'persistent grant must carry persistent: true')
+    _require('expires_at' not in raw, 'persistent grant must not carry expires_at')
+    refs = []
+    for field in ('approval_source', 'blanket_approval'):
+        if field in raw and raw.get(field) is not None:
+            value = raw.get(field)
+            _require(isinstance(value, str) and value.strip() == BLANKET_APPROVAL_NAME,
+                     f'grant.{field} must reference {BLANKET_APPROVAL_NAME}')
+            refs.append(value.strip())
+    _require(bool(refs),
+             f'persistent grant must reference {BLANKET_APPROVAL_NAME} via approval_source or blanket_approval')
+
+
+def _check_blanket_allows_program(blanket: Mapping[str, Any], *, program: str,
+                                  program_key: str, platform: str = 'hackerone') -> None:
+    allowed = blanket.get('allowed_programs')
+    if allowed is not None:
+        permitted = program_key in allowed or (platform == 'hackerone' and program in allowed)
+        _require(permitted, f'{program!r} is not in the blanket approval allowlist')
+
+
+def _grant_program_identity(program: str | None, raw: Mapping[str, Any]) -> tuple[str, str]:
+    """Resolve (platform, handle) for a script-side grant, defaulting to hackerone.
+
+    Script-created handoffs only carry a bare program handle, but older/persistent grants
+    may also declare ``platform`` and ``program_key`` (e.g. ``bugcrowd:acme``). Use the
+    explicit fields when present so the blanket allowlist is checked with the real key.
+    """
+    platform = 'hackerone'
+    handle = None
+    raw_platform = raw.get('platform')
+    if isinstance(raw_platform, str) and raw_platform.strip():
+        platform = raw_platform.strip().lower()
+    raw_key = raw.get('program_key')
+    if isinstance(raw_key, str) and ':' in raw_key:
+        key_platform, key_handle = raw_key.split(':', 1)
+        if key_platform.strip():
+            platform = key_platform.strip().lower()
+        handle = key_handle.strip().lower()
+    if handle is None:
+        candidate = program if isinstance(program, str) and program.strip() else raw.get('program')
+        _require(isinstance(candidate, str) and candidate.strip(),
+                 'grant.program must name the program it authorizes')
+        candidate = candidate.strip().lower()
+        if ':' in candidate:
+            key_platform, key_handle = candidate.split(':', 1)
+            if key_platform.strip():
+                platform = key_platform.strip().lower()
+            handle = key_handle.strip().lower()
+        else:
+            handle = candidate
+    _require(bool(handle), 'grant.program must name the program it authorizes')
+    return platform, handle
+
+
+def _normalize_persistent_rate_limits(raw: Any, blanket: Mapping[str, Any]) -> dict[str, Any]:
+    _require(raw is None or isinstance(raw, Mapping), 'grant.rate_limits must be an object')
+    limits = dict(raw) if isinstance(raw, Mapping) else {}
+    max_rps = float(blanket['max_requests_per_second'])
+    rps = limits.get('requests_per_second')
+    min_interval = limits.get('min_interval_seconds')
+    for name, value in (('requests_per_second', rps), ('min_interval_seconds', min_interval)):
+        if value is not None:
+            _require(not isinstance(value, bool) and isinstance(value, (int, float))
+                     and math.isfinite(float(value)) and float(value) > 0,
+                     f'grant rate limit {name} must be positive and finite')
+    if rps is not None:
+        _require(float(rps) <= max_rps + 1e-12,
+                 f'grant requests_per_second exceeds blanket approval ceiling {max_rps}')
+    if min_interval is not None:
+        _require(1.0 / float(min_interval) <= max_rps + 1e-12,
+                 f'grant min_interval_seconds exceeds blanket approval ceiling {max_rps} RPS')
+    if rps is None and min_interval is None:
+        limits['requests_per_second'] = max_rps
+    return limits
+
+
+def _check_blanket_allows_methods(assets: list[dict[str, Any]], blanket: Mapping[str, Any]) -> None:
+    allowed = set(blanket['default_methods'])
+    for asset in assets:
+        for method in asset.get('methods') or ['GET', 'HEAD']:
+            _require(str(method).upper() in allowed,
+                     f'method {method!r} exceeds blanket approval default_methods')
+
+
+def validate_persistent_grant(raw: Mapping[str, Any], *, workspace: Path | str = '.',
+                              program: str | None = None, now: datetime | None = None,
+                              assets: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    now = now or datetime.now(timezone.utc)
+    _require(isinstance(raw, Mapping), 'persistent grant must be an object')
+    _persistent_marker_fields(raw)
+    granted_at = _parse_stamp(raw.get('granted_at'), 'granted_at')
+    _require((granted_at - now) <= timedelta(minutes=5),
+             f'grant is dated in the future: {granted_at.isoformat()}')
+    # Always re-read the live blanket approval from disk so deletion/revocation takes effect
+    # immediately; never validate against a stale in-memory copy.
+    live_blanket = load_blanket_approval(workspace=workspace, now=now)
+    raw_prog = raw.get('program')
+    if raw_prog is not None:
+        _require(isinstance(raw_prog, str) and raw_prog.strip(),
+                 'grant.program must name the program it authorizes')
+    raw_platform = raw.get('platform')
+    if raw_platform is not None:
+        _require(isinstance(raw_platform, str) and bool(raw_platform.strip()),
+                 'grant.platform must be a nonempty string')
+        raw_platform = raw_platform.strip().lower()
+    raw_key = raw.get('program_key')
+    key_platform = key_handle = None
+    if raw_key is not None:
+        _require(isinstance(raw_key, str) and raw_key.strip().count(':') == 1,
+                 'grant.program_key must be <platform>:<handle>')
+        key_platform, key_handle = (part.strip().lower() for part in raw_key.strip().split(':', 1))
+        _require(bool(key_platform) and bool(key_handle),
+                 'grant.program_key must be <platform>:<handle>')
+    if program is None:
+        if raw_key is not None:
+            platform, handle = key_platform, key_handle
+        else:
+            _require(raw_prog is not None and bool(raw_prog.strip()),
+                     'grant.program must name the program it authorizes')
+            candidate = raw_prog.strip().lower()
+            if ':' in candidate:
+                _require(candidate.count(':') == 1,
+                         'grant.program must be a handle or <platform>:<handle>')
+                platform, handle = (part.strip() for part in candidate.split(':', 1))
+            else:
+                platform = raw_platform or 'hackerone'
+                handle = candidate
+    else:
+        _require(isinstance(program, str) and bool(program.strip()),
+                 'a program name is required')
+        expected = program.strip().lower()
+        if ':' in expected:
+            _require(expected.count(':') == 1,
+                     'program must be a handle or <platform>:<handle>')
+            platform, handle = (part.strip() for part in expected.split(':', 1))
+        else:
+            handle = expected
+            platform = raw_platform or key_platform or 'hackerone'
+    _require(bool(platform) and bool(handle),
+             'grant.program must name the program it authorizes')
+    expected_program = handle
+    expected_key = f'{platform}:{expected_program}'
+    if raw_platform is not None:
+        _require(raw_platform == platform,
+                 f'grant platform {raw_platform!r} does not match {platform!r}')
+    if raw_key is not None:
+        _require(raw_key.strip().lower() == expected_key,
+                 f'grant program_key {raw_key!r} does not match {expected_key!r}')
+    if raw_prog is not None:
+        raw_clean = raw_prog.strip().lower()
+        _require(raw_clean in (expected_program, expected_key),
+                 f'grant is for {raw_prog!r}, not {expected_key!r}')
+    _check_blanket_allows_program(live_blanket, program=expected_program,
+                                  program_key=expected_key,
+                                  platform=platform)
+    checked_assets = assets
+    if checked_assets is None:
+        raw_assets = raw.get('eligible_http_assets')
+        _require(isinstance(raw_assets, list) and raw_assets,
+                 'grant.eligible_http_assets must name at least one exact asset')
+        checked_assets = []
+        for item in raw_assets:
+            _require(isinstance(item, Mapping), 'each eligible asset must be an object')
+            checked_assets.append({'methods': _validate_methods(item.get('methods'))})
+    _check_blanket_allows_methods(checked_assets, live_blanket)
+    rate_limits = _normalize_persistent_rate_limits(raw.get('rate_limits'), live_blanket)
+    return {
+        'blanket_approval': live_blanket,
+        'program': expected_program,
+        'platform': platform,
+        'program_key': f'{platform}:{expected_program}',
+        'rate_limits': rate_limits,
+        'granted_at': granted_at,
+    }
+
+
 def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | None = None) -> dict[str, Any]:
     """The validated grant for ``program``, or raise :class:`GrantError`.
 
@@ -163,14 +436,27 @@ def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | Non
     _require(isinstance(evidence, str) and evidence.strip(),
              'grant must quote the policy sentence that authorizes testing')
 
-    granted_at = _parse_stamp(raw.get('granted_at'), 'granted_at')
-    expires_at = _parse_stamp(raw.get('expires_at'), 'expires_at')
-    _require(expires_at > granted_at, 'grant expiry must be after it was granted')
-    _require(expires_at - granted_at <= MAX_GRANT_AGE,
-             f'grant lifetime exceeds the {int(MAX_GRANT_AGE.total_seconds() // 3600)}h maximum')
-    _require(now < expires_at, f'grant expired at {expires_at.isoformat()}')
-    _require((granted_at - now) <= timedelta(minutes=5),
-             f'grant is dated in the future: {granted_at.isoformat()}')
+    expires_at = None
+    persistent = False
+    rate_limits_for_result = None
+    persistent_identity = None
+    if 'expires_at' in raw:
+        _require(not _has_persistent_marker(raw),
+                 'grant cannot mix expires_at with persistent/blanket approval markers')
+        _require(not blanket_approval_present(workspace),
+                 'BLANKET_APPROVAL.json is active; expiring grant fallback is disabled')
+        granted_at = _parse_stamp(raw.get('granted_at'), 'granted_at')
+        expires_at = _parse_stamp(raw.get('expires_at'), 'expires_at')
+        _require(expires_at > granted_at, 'grant expiry must be after it was granted')
+        _require(expires_at - granted_at <= MAX_GRANT_AGE,
+                 f'grant lifetime exceeds the {int(MAX_GRANT_AGE.total_seconds() // 3600)}h maximum')
+        _require(now < expires_at, f'grant expired at {expires_at.isoformat()}')
+        _require((granted_at - now) <= timedelta(minutes=5),
+                 f'grant is dated in the future: {granted_at.isoformat()}')
+    else:
+        persistent = True
+        _persistent_marker_fields(raw)
+        granted_at = _parse_stamp(raw.get('granted_at'), 'granted_at')
 
     in_scope = raw.get('in_scope')
     _require(isinstance(in_scope, list) and in_scope, 'grant.in_scope must name at least one host')
@@ -202,6 +488,12 @@ def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | Non
     _require(any(a['bounty_eligible'] for a in assets),
              'at least one eligible asset must be marked bounty_eligible')
 
+    if persistent:
+        checked = validate_persistent_grant(raw, workspace=workspace, program=program,
+                                            now=now, assets=assets)
+        rate_limits_for_result = checked['rate_limits']
+        persistent_identity = (checked['platform'], checked['program_key'])
+
     headers_raw = (
         raw.get('safe_harbor_headers')
         if raw.get('safe_harbor_headers') is not None
@@ -213,12 +505,22 @@ def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | Non
         'owner_approved': True,
         'policy_evidence': evidence.strip(),
         'granted_at': granted_at.isoformat(),
-        'expires_at': expires_at.isoformat(),
         'in_scope': [h.strip().lower() for h in in_scope],
         'eligible_http_assets': assets,
-        'rate_limits': raw.get('rate_limits') if isinstance(raw.get('rate_limits'), dict) else {},
+        'rate_limits': (rate_limits_for_result if rate_limits_for_result is not None
+                        else raw.get('rate_limits') if isinstance(raw.get('rate_limits'), dict) else {}),
         'notes': raw.get('notes') if isinstance(raw.get('notes'), str) else '',
     }
+    if persistent:
+        result.update({
+            'persistent': True,
+            'platform': persistent_identity[0],
+            'program_key': persistent_identity[1],
+            'approval_source': BLANKET_APPROVAL_NAME,
+            'blanket_approval': BLANKET_APPROVAL_NAME,
+        })
+    else:
+        result['expires_at'] = expires_at.isoformat()
     if headers:
         result['safe_harbor_headers'] = headers
     return result
@@ -346,11 +648,15 @@ def grant_from_handoff(handoff: dict[str, Any], authorization: dict[str, Any],
     program = selected.get('program')
     _require(isinstance(program, str) and program.strip(), 'selected.program must be a name')
     program = program.strip()
+    program_platform, program_handle = _grant_program_identity(program, selected)
 
     allowed = authorization.get('allowed_programs')
     if allowed is not None:
-        _require(program.lower() in allowed,
-                 f'{program!r} is not in the authorization allowlist')
+        _require(
+            program.lower() in allowed
+            or f'{program_platform}:{program_handle}' in allowed,
+            f'{program!r} is not in the authorization allowlist',
+        )
 
     evidence = selected.get('active_testing_evidence') or selected.get('cash_evidence')
     if authorization.get('require_policy_evidence', True):
@@ -358,6 +664,32 @@ def grant_from_handoff(handoff: dict[str, Any], authorization: dict[str, Any],
                  'handoff must quote the policy sentence that authorizes testing')
 
     assets = _assets_from_handoff(selected, authorization)
+
+    if authorization.get('persistent') is True:
+        _check_blanket_allows_program(
+            authorization,
+            program=program_handle,
+            program_key=f'{program_platform}:{program_handle}',
+            platform=program_platform,
+        )
+        _check_blanket_allows_methods(assets, authorization)
+        return {
+            'program': program,
+            'platform': program_platform,
+            'program_key': f'{program_platform}:{program_handle}',
+            'owner_approved': True,
+            'persistent': True,
+            'approval_source': BLANKET_APPROVAL_NAME,
+            'blanket_approval': BLANKET_APPROVAL_NAME,
+            'policy_evidence': (evidence or '').strip() or 'authorized by persistent standing owner blanket approval',
+            'granted_at': now.isoformat(),
+            'in_scope': [urlsplit(a['origin']).hostname for a in assets],
+            'eligible_http_assets': assets,
+            'rate_limits': {'requests_per_second': authorization['max_requests_per_second']},
+            'notes': ("Derived from a Scout handoff under the owner's persistent blanket approval in "
+                      f'{BLANKET_APPROVAL_NAME} (no expiry; revocable immediately). Active testing '
+                      'only; sending a report still requires a separate per-report owner approval.'),
+        }
 
     lifetime = lifetime or timedelta(hours=authorization['max_grant_hours'])
     cap = timedelta(hours=authorization['max_grant_hours'])
@@ -378,6 +710,12 @@ def grant_from_handoff(handoff: dict[str, Any], authorization: dict[str, Any],
     }
 
 
+def grant_from_blanket(handoff: dict[str, Any], blanket: dict[str, Any], *,
+                       now: datetime | None = None) -> dict[str, Any]:
+    _require(blanket.get('persistent') is True, 'blanket approval must be persistent')
+    return grant_from_handoff(handoff, blanket, now=now)
+
+
 def ensure_grant_for(program: str, handoff: dict[str, Any], *, workspace: Path | str = '.',
                      now: datetime | None = None) -> dict[str, Any] | None:
     """Return a valid grant for ``program``, deriving and recording one if authorized.
@@ -387,13 +725,33 @@ def ensure_grant_for(program: str, handoff: dict[str, Any], *, workspace: Path |
     source-only. Never raises.
     """
     now = now or datetime.now(timezone.utc)
+    blanket_mode = blanket_approval_present(workspace)
     try:
-        return load_grant(program, workspace=workspace, now=now)
-    except GrantError:
-        pass
-    try:
-        authorization = load_authorization(workspace=workspace, now=now)
-        grant = grant_from_handoff(handoff, authorization, now=now)
+        if blanket_mode:
+            blanket = load_blanket_approval(workspace=workspace, now=now)
+        else:
+            blanket = None
+        try:
+            existing = load_grant(program, workspace=workspace, now=now)
+            if blanket_mode and existing.get('persistent') is not True:
+                # A blanket file is authoritative; do not fall back to an old expiring grant.
+                raise GrantError('blanket approval active; persistent grant required')
+            return existing
+        except GrantError:
+            pass
+        if blanket is not None:
+            selected = handoff.get('selected') if isinstance(handoff, dict) else None
+            platform, handle = _grant_program_identity(program, selected if isinstance(selected, Mapping) else {})
+            _check_blanket_allows_program(
+                blanket,
+                program=handle,
+                program_key=f'{platform}:{handle}',
+                platform=platform,
+            )
+            grant = grant_from_blanket(handoff, blanket, now=now)
+        else:
+            authorization = load_authorization(workspace=workspace, now=now)
+            grant = grant_from_handoff(handoff, authorization, now=now)
         directory = Path(workspace) / GRANT_DIR
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f'{program.strip().lower()}.json'
@@ -401,3 +759,26 @@ def ensure_grant_for(program: str, handoff: dict[str, Any], *, workspace: Path |
         return load_grant(program, workspace=workspace, now=now)
     except Exception:  # noqa: BLE001 - any doubt means source-only
         return None
+
+
+def blanket_allows_program(program: str, *, workspace: Path | str = '.',
+                           now: datetime | None = None) -> bool:
+    """True only when a live, valid BLANKET_APPROVAL.json permits ``program``.
+
+    This is not authority to contact a target by itself (exact assets still come from a
+    handoff/scope); it lets callers treat a blanket-approved program as not "grantless"
+    before its per-program persistent grant is derived. Never raises.
+    """
+    try:
+        _require(isinstance(program, str) and bool(program.strip()), 'program is required')
+        blanket = load_blanket_approval(workspace=workspace, now=now)
+        platform, handle = _grant_program_identity(program, {})
+        _check_blanket_allows_program(
+            blanket,
+            program=handle,
+            program_key=f'{platform}:{handle}',
+            platform=platform,
+        )
+        return True
+    except Exception:  # noqa: BLE001 - fail closed
+        return False

@@ -68,14 +68,18 @@ def research_cases(status):
     return names
 
 
-def _grant_needs_refresh(scope_path: Path) -> bool:
-    """True when the case's scope is missing, unreadable, or carries an expired grant.
+def _grant_needs_refresh(scope_path: Path, workspace: Path | None = None) -> bool:
+    """True when the case's scope is missing, unreadable, or its grant must be revalidated.
 
     The old check was ``if not scope.exists()``, so a scope written once was never revisited and its
     active-testing grant silently aged out. Two runs then started with a dead grant -- krisp 1h35m
     late, CLEAR 29m late -- and both agents correctly refused to send a single request, which looks
     exactly like "zero findings" unless you read their block reason. A grant is a short-lived
     credential; it has to be re-derived on the way in to every run, not once per case.
+
+    Persistent grants have no expiry, so they are revalidated against the live
+    ``BLANKET_APPROVAL.json`` instead: missing, revoked, or invalid blanket approval triggers a
+    republish (which fails closed to a source-only scope).
     """
     if not scope_path.exists():
         return True
@@ -83,18 +87,55 @@ def _grant_needs_refresh(scope_path: Path) -> bool:
         data = json.loads(scope_path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return True
-    expiry = data.get('grant_expires_at')
-    if not expiry:
-        return False  # a source-only scope has no grant to refresh
-    try:
-        stamp = datetime.fromisoformat(str(expiry).replace('Z', '+00:00'))
-    except ValueError:
+    if not isinstance(data, dict):
         return True
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=timezone.utc)
-    # Refresh slightly early: a grant that expires while the worker is mid-request is worse than
-    # one refreshed a minute sooner.
-    return datetime.now(timezone.utc) >= stamp - timedelta(minutes=5)
+    expiry = data.get('grant_expires_at')
+    persistent = bool(
+        data.get('grant_persistent') is True
+        or data.get('approval_source') == 'BLANKET_APPROVAL.json'
+        or data.get('blanket_approval') == 'BLANKET_APPROVAL.json'
+    )
+    if persistent:
+        try:
+            import active_testing_grant
+            root = workspace if workspace is not None else scope_path.parent.parent.parent
+            # Revalidate the full persistent scope grant against the live blanket approval:
+            # deletion/revocation, allowlist changes, method widening and rate-ceiling
+            # changes all force a republish (which fails closed to source-only if invalid).
+            candidate = {
+                'program': data.get('program_name'),
+                'platform': data.get('grant_platform'),
+                'program_key': data.get('grant_program_key'),
+                'owner_approved': True,
+                'persistent': True,
+                'approval_source': data.get('approval_source'),
+                'blanket_approval': data.get('blanket_approval'),
+                'granted_at': data.get('grant_granted_at'),
+                'eligible_http_assets': data.get('eligible_http_assets'),
+                'rate_limits': data.get('rate_limits'),
+            }
+            active_testing_grant.validate_persistent_grant(
+                candidate,
+                workspace=root,
+                program=str(data.get('program_name') or ''),
+            )
+            return False
+        except Exception:  # noqa: BLE001 - missing/invalid blanket fails closed to refresh
+            return True
+    if expiry:
+        try:
+            stamp = datetime.fromisoformat(str(expiry).replace('Z', '+00:00'))
+        except ValueError:
+            return True
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        # Refresh slightly early: a grant that expires while the worker is mid-request is worse
+        # than one refreshed a minute sooner.
+        return datetime.now(timezone.utc) >= stamp - timedelta(minutes=5)
+    # An active scope without an expiry or persistent marker is malformed: refresh (fail closed).
+    if data.get('allow_active_testing') is True:
+        return True
+    return False  # a source-only scope has no grant to refresh
 
 
 def publish_case_scope(case_dir: Path, workspace: Path = WORKSPACE) -> tuple[bool, str]:
@@ -131,7 +172,7 @@ def main() -> int:
     for name in live + ready:
         case_dir = WORKSPACE / 'cases' / name
         scope = case_dir / 'researcher-scope.json'
-        if _grant_needs_refresh(scope):
+        if _grant_needs_refresh(scope, WORKSPACE):
             ok, message = publish_case_scope(case_dir, WORKSPACE)
             if not ok:
                 print(f'  scope FAIL {name}: {message}', file=sys.stderr)

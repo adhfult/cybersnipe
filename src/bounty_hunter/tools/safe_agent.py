@@ -36,7 +36,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from bounty_hunter.core.models import ProgramDetail, ProgramSummary, ScopeAsset
 from bounty_hunter.llm.types import ToolDef
-from bounty_hunter.security import scope_guard
+from bounty_hunter.security import active_grant, scope_guard
 from bounty_hunter.security.active_grant import GrantError
 from bounty_hunter.tools.sdk import (
     ActiveGrantConfig,
@@ -1142,17 +1142,59 @@ class SafeTypedTools:
         now = self._now or datetime.now(timezone.utc)
         if doc.get("owner_approved") is not True:
             raise SafeToolError("active grant must carry owner_approved: true", code="invalid_grant", status=403)
-        try:
-            granted = scope_guard.parse_time(doc.get("granted_at"), "grant.granted_at")
-            expires = scope_guard.parse_time(doc.get("expires_at"), "grant.expires_at")
-        except ValueError as exc:
-            raise SafeToolError(f"active grant timestamps invalid: {exc}", code="invalid_grant", status=403) from exc
-        if expires <= granted:
-            raise SafeToolError("active grant expiry must be after granted_at", code="invalid_grant", status=403)
-        if now >= expires:
-            raise SafeToolError(f"active grant expired at {expires.isoformat()}", code="invalid_grant", status=403)
-        if (granted - now) > timedelta(minutes=5):
-            raise SafeToolError("active grant is dated in the future", code="invalid_grant", status=403)
+        has_persistent_marker = (
+            doc.get("persistent") is True
+            or doc.get("approval_source") is not None
+            or doc.get("blanket_approval") is not None
+        )
+        persistent = False
+        if "expires_at" in doc:
+            if has_persistent_marker:
+                raise SafeToolError(
+                    "active grant cannot mix expires_at with persistent/blanket approval markers",
+                    code="invalid_grant",
+                    status=403,
+                )
+            if active_grant.blanket_approval_present(self.workspace_root):
+                raise SafeToolError(
+                    "persistent blanket approval is active; expiring grant fallback is disabled",
+                    code="invalid_grant",
+                    status=403,
+                )
+            try:
+                granted = scope_guard.parse_time(doc.get("granted_at"), "grant.granted_at")
+                expires = scope_guard.parse_time(doc.get("expires_at"), "grant.expires_at")
+            except ValueError as exc:
+                raise SafeToolError(f"active grant timestamps invalid: {exc}", code="invalid_grant", status=403) from exc
+            if expires <= granted:
+                raise SafeToolError("active grant expiry must be after granted_at", code="invalid_grant", status=403)
+            if now >= expires:
+                raise SafeToolError(f"active grant expired at {expires.isoformat()}", code="invalid_grant", status=403)
+            if (granted - now) > timedelta(minutes=5):
+                raise SafeToolError("active grant is dated in the future", code="invalid_grant", status=403)
+        else:
+            persistent = True
+            if doc.get("persistent") is not True:
+                raise SafeToolError(
+                    "persistent active grant must carry persistent: true",
+                    code="invalid_grant",
+                    status=403,
+                )
+            if (
+                doc.get("approval_source") != active_grant.BLANKET_APPROVAL_NAME
+                and doc.get("blanket_approval") != active_grant.BLANKET_APPROVAL_NAME
+            ):
+                raise SafeToolError(
+                    f"persistent active grant must reference {active_grant.BLANKET_APPROVAL_NAME}",
+                    code="invalid_grant",
+                    status=403,
+                )
+            try:
+                granted = scope_guard.parse_time(doc.get("granted_at"), "grant.granted_at")
+            except ValueError as exc:
+                raise SafeToolError(f"active grant timestamps invalid: {exc}", code="invalid_grant", status=403) from exc
+            if (granted - now) > timedelta(minutes=5):
+                raise SafeToolError("active grant is dated in the future", code="invalid_grant", status=403)
 
         assets = doc.get("eligible_http_assets")
         if not isinstance(assets, list) or not assets or len(assets) > 100:
@@ -1181,6 +1223,20 @@ class SafeTypedTools:
                 prefixes.append(f"{origin_clean}{prefix}")
 
         rate_limits = doc.get("rate_limits") if isinstance(doc.get("rate_limits"), Mapping) else {}
+        if persistent:
+            try:
+                checked = active_grant.validate_persistent_grant(
+                    doc,
+                    workspace=self.workspace_root,
+                    now=now,
+                )
+            except GrantError as exc:
+                raise SafeToolError(
+                    f"persistent active grant invalid: {exc}",
+                    code="invalid_grant",
+                    status=403,
+                ) from exc
+            rate_limits = checked["rate_limits"]
         rps = self._max_rps
         if rps is None:
             raw_rps = rate_limits.get("requests_per_second")
@@ -2564,6 +2620,7 @@ class SafeTypedTools:
                 program=program,
                 authorization=live_cfg,
                 now=self._now,
+                workspace=self.workspace_root,
             )
         except ScenarioValidationError as exc:
             raise SafeToolError(
@@ -4225,6 +4282,7 @@ class SafeTypedTools:
                 identities=dict(identities),
                 authorization=live_cfg,
                 now=self._now,
+                workspace=self.workspace_root,
             )
         except DifferentialAuthError as exc:
             raise SafeToolError(

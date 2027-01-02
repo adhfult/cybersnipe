@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Add persistent blanket live-hunting approval at
+  `state/active-testing/BLANKET_APPROVAL.json`: one owner approval covers
+  future live targets without re-approval or expiry, while every load/request
+  revalidates derived persistent grants against the live file so deletion,
+  `owner_approved: false`, `revoked: true`, or `revoked_at` revokes immediately.
+  Keep the legacy `AUTHORIZATION.json` + per-program expiring grant path only
+  when no blanket file exists; an invalid/revoked blanket file fails closed.
+  Keep fresh scope, exact asset/proxy/rate/method/safe-harbor checks and
+  independent-review plus per-report owner approval for public submission
+  unchanged.
+- Add a desktop **Go live** readiness page that explains authorized
+  target/scope in plain language, shows the exact read-only/zero-network
+  preflight blockers, warnings and next steps, and exposes explicit live
+  hunting opt-in controls. Active online testing and continuous scheduling
+  opt-in boxes start selected, but enabling requires a separate
+  written-authorization/owner-approval acknowledgement, a ready guide for the
+  selected options, and a backup/audit write through
+  `live_ops.enable_live_hunting`; disabling restores safe defaults. Safe
+  workspace defaults remain off, scopes/grants are never edited by the UI, and
+  autonomy schedules are not changed. Add the `unpause_cron_requested` field
+  to the enable result and expose Go-live controls to Linux accessibility.
+  Real-world efficacy remains `UNPROVEN` without an authorized field trial.
 - Add a safety-first autonomous bug-finding hardening suite: deterministic
   response-semantics classification, a differential authorization harness for
   IDOR/BOLA/empty-account/list tips, mass-assignment and JSON-merge guardrail

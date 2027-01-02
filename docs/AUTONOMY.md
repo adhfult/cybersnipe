@@ -34,6 +34,11 @@ autonomy:
 
 Dispatch remains off and cron jobs remain paused unless an operator explicitly
 enables them (`bounty-hunter campaign --enable` / `compile_cron.py` flags).
+The desktop **Go live** page shows the same read-only readiness guidance and
+requires an explicit written-authorization/owner-approval acknowledgement
+before it will call `live_ops.enable_live_hunting`; its opt-in selections do
+not change the saved defaults by themselves and never alter
+`autonomy.enabled` or `autonomy.schedules_paused`.
 
 ## P0 — Goal loop, stop engine, park, skills, memory, checkpoints
 

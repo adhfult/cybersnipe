@@ -535,6 +535,7 @@ _SECTIONS = (
     ("setup", "Setup", "sliders"),
     ("health", "Health", "pulse"),
     ("cases", "Cases", "folder"),
+    ("go-live", "Go live", "shield"),
 )
 
 

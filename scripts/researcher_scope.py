@@ -160,6 +160,22 @@ def derive_researcher_scope(handoff: dict[str, Any], *, now: datetime | None = N
         # inherits nothing from the handoff here. The cash fields are required by
         # scope_guard.cash_eligible for any scope that authorizes active testing; the handoff
         # already asserted both before we got this far.
+        persistent = granted.get("persistent") is True
+        if persistent:
+            _require(
+                "expires_at" not in granted,
+                "persistent grant must not carry expires_at",
+            )
+            _require(
+                granted.get("approval_source") == "BLANKET_APPROVAL.json"
+                or granted.get("blanket_approval") == "BLANKET_APPROVAL.json",
+                "persistent grant must reference BLANKET_APPROVAL.json",
+            )
+        else:
+            _require(
+                isinstance(granted.get("expires_at"), str) and bool(granted["expires_at"].strip()),
+                "expiring grant must carry expires_at or persistent blanket approval markers",
+            )
         scope_out.update({
             "status": "active",
             "allow_active_testing": True,
@@ -168,12 +184,34 @@ def derive_researcher_scope(handoff: dict[str, Any], *, now: datetime | None = N
             "in_scope": list(granted["in_scope"]),
             "eligible_http_assets": list(granted["eligible_http_assets"]),
             "policy_evidence": granted["policy_evidence"],
-            "notes": (f"ACTIVE TESTING GRANTED by the owner until {granted['expires_at']}. "
-                      f"Only the exact assets in eligible_http_assets may be contacted, at the "
-                      f"rate limit in rate_limits. Sending a report still requires a separate "
-                      f"per-report owner approval."),
-            "grant_expires_at": granted["expires_at"],
         })
+        if persistent:
+            scope_out.update({
+                "notes": (
+                    "ACTIVE TESTING GRANTED by the owner under persistent blanket approval "
+                    "(BLANKET_APPROVAL.json); no expiry, revocable immediately by deleting the "
+                    "blanket file, setting owner_approved: false, or setting revoked: true / "
+                    "revoked_at. Only the exact assets in eligible_http_assets may be contacted, "
+                    "at the rate limit in rate_limits. Sending a report still requires a separate "
+                    "per-report owner approval."
+                ),
+                "grant_persistent": True,
+                "approval_source": "BLANKET_APPROVAL.json",
+                "blanket_approval": "BLANKET_APPROVAL.json",
+                "grant_granted_at": granted.get("granted_at"),
+                "grant_platform": granted.get("platform"),
+                "grant_program_key": granted.get("program_key"),
+            })
+        else:
+            scope_out.update({
+                "notes": (
+                    f"ACTIVE TESTING GRANTED by the owner until {granted['expires_at']}. "
+                    "Only the exact assets in eligible_http_assets may be contacted, at the "
+                    "rate limit in rate_limits. Sending a report still requires a separate "
+                    "per-report owner approval."
+                ),
+                "grant_expires_at": granted["expires_at"],
+            })
         if granted.get("rate_limits"):
             scope_out["rate_limits"] = dict(granted["rate_limits"])
         required_headers = _active_required_headers(granted, scope, selected)
@@ -303,7 +341,8 @@ def write_researcher_scope(case_dir: Path, handoff: dict[str, Any], *,
     Falls back to a sibling of ``case_dir`` for callers that keep them together.
 
     An owner active-testing grant for the selected program is picked up automatically from
-    ``<workspace>/state/active-testing/<program>.json``. A missing, expired or mismatched grant
+    ``<workspace>/state/active-testing/<program>.json`` (or derived from a persistent
+    ``BLANKET_APPROVAL.json``). A missing, invalid, revoked, expired or mismatched grant
     leaves the scope source-only; it never raises.
     """
     case_dir = Path(case_dir)
@@ -323,6 +362,24 @@ def write_researcher_scope(case_dir: Path, handoff: dict[str, Any], *,
             # scope below is source-only unless a fully valid grant comes back.
             grant = active_testing_grant.ensure_grant_for(
                 program, handoff, workspace=workspace or case_dir.parent.parent, now=now)
+    workspace_root = Path(workspace) if workspace is not None else case_dir.parent.parent
+    if grant is not None:
+        # Revalidate a supplied grant too: a persistent grant is only valid while the live
+        # blanket approval exists and permits it, and an expiring grant is disabled while a
+        # blanket file is present. Any failure fails closed to source-only.
+        try:
+            import active_testing_grant
+            if grant.get("persistent") is True:
+                active_testing_grant.validate_persistent_grant(
+                    grant,
+                    workspace=workspace_root,
+                    program=str(grant.get("program") or ""),
+                    now=now,
+                )
+            elif active_testing_grant.blanket_approval_present(workspace_root):
+                grant = None
+        except Exception:  # noqa: BLE001 - fail closed to source-only
+            grant = None
     derived = derive_researcher_scope(handoff, now=now, scope=scope, grant=grant)
     case_dir.mkdir(parents=True, exist_ok=True)
     path = case_dir / RESEARCHER_SCOPE_NAME
