@@ -24,7 +24,10 @@ or running preflight.
 > expiry, and remains immediately revocable. Public report submission is never
 > covered by that blanket and still requires independent review plus explicit
 > per-report owner approval. A green preflight is necessary, not permission by
-> itself.
+> itself. When active testing has no grant yet, the desktop **Go live** page or
+> `go-live --create-persistent-approval` offers an explicit one-click owner
+> step that creates `BLANKET_APPROVAL.json` after your acknowledgement; it never
+> overrides an existing grant or invalid/revoked blanket file.
 
 ## Desktop Go-live readiness
 
@@ -41,7 +44,7 @@ and paths. An *active-testing grant* (under `state/active-testing/`) is the
 owner's explicit approval for active HTTP/browser testing against those exact
 assets. Two grant paths exist:
 
-- **Persistent blanket approval (recommended):** the owner writes
+- **Persistent blanket approval (recommended):** the owner creates
   `state/active-testing/BLANKET_APPROVAL.json` with `owner_approved: true`,
   `persistent: true`, `approved_at` (or `granted_at`),
   `max_requests_per_second` in `(0, 1]`, `default_methods` (no `CONNECT`), and
@@ -52,6 +55,17 @@ assets. Two grant paths exist:
   revalidated against the live blanket file on every load and request. Revoke
   immediately by deleting `BLANKET_APPROVAL.json` or setting
   `owner_approved: false`, `revoked: true`, or `revoked_at`.
+
+  **One-click setup:** when active testing has a valid scope, loopback proxy and
+  no blocker other than the missing grant, the desktop **Go live** page creates
+  this file as part of its explicit acknowledged Enable action (or use
+  `bounty-hunter go-live --create-persistent-approval`). It writes the narrow
+  defaults `max_requests_per_second: 0.2` and
+  `default_methods: ["GET", "HEAD"]`, no `allowed_programs` restriction and no
+  expiry, with mode `0600`, exclusive atomic creation, and an audit record. If
+  any other blocker exists, or an existing blanket file or per-program grant
+  file is present, setup fails closed instead of overwriting or replacing it.
+  The read-only guide (`live-guide`, opening Go live) never writes anything.
 - **Legacy expiring grants:** `state/active-testing/AUTHORIZATION.json` plus
   per-program `<platform>__<handle>.json` files bounded to 72 hours or less.
   This path remains backward-compatible only when no `BLANKET_APPROVAL.json`
@@ -68,16 +82,21 @@ The **Live hunting opt-in** area starts with two convenience selections checked
 (active online testing and continuous scheduling); they are *not* enabled
 until you also check the separate written-authorization/owner-approval
 acknowledgement. The acknowledgement resets when you leave the page or after
-enabling/disabling. **Enable live hunting** stays disabled until the readiness
-guide is ready for the selected active-testing option and the acknowledgement
-is checked. Enabling delegates to `enable_live_hunting` (backup, audit record,
-dispatch marker, `dispatch_enabled`, `allow_active_testing_default` and
-optional `cron_paused` unpause); it never edits scopes or grants, never
-unpauses autonomy schedules (`autonomy.enabled` / `schedules_paused` stay
-unchanged), and never submits a report. **Disable live hunting** restores safe
-defaults (`live-off`). Once a valid scope, owner-approved active grant and
-proxy exist, active online requests run without per-request approval; the
-existing scope, grant, proxy and header gates still fail closed.
+enabling/disabling. **Enable live hunting** stays disabled until the
+acknowledgement is checked and either the readiness guide is ready for the
+selected options or one-click setup is available for active testing (all
+non-grant blockers resolved and no grant exists yet). Enabling delegates to
+`enable_live_hunting` (backup, audit record, dispatch marker,
+`dispatch_enabled`, `allow_active_testing_default` and optional `cron_paused`
+unpause). With the active-testing opt-in selected, it can create
+`BLANKET_APPROVAL.json` in that same explicit owner action and rolls the new
+file back if enabling subsequently fails. It never edits scopes, legacy grant
+files, or proxies, never modifies an existing blanket file, never unpauses
+autonomy schedules (`autonomy.enabled` / `schedules_paused` stay unchanged),
+and never submits a report. **Disable live hunting** restores safe defaults
+(`live-off`). Once a valid scope, owner-approved active grant and proxy exist,
+active online requests run without per-request approval; the existing scope,
+grant, proxy and header gates still fail closed.
 
 ## Module API
 
@@ -122,7 +141,29 @@ enable_live_hunting(
     scope_path=None,
     grant_path=None,
     unpause_cron=False,
+    create_persistent_approval=False,
+    persistent_max_requests_per_second=0.2,
+    persistent_default_methods=None,
+    persistent_allowed_programs=None,
 ) -> dict
+# Default create_persistent_approval=False stays non-creating; existing tests and
+# read-only workflows never write grants. When explicitly True with active
+# testing and a missing grant, creates BLANKET_APPROVAL.json with the safe
+# defaults above (without overwriting existing files) as part of the explicit
+# acknowledged enable, and rolls it back if enablement fails.
+
+create_persistent_blanket_approval(
+    workspace, *,
+    acknowledge_authorized_scope=False,
+    now=None,
+    max_requests_per_second=0.2,
+    default_methods=None,       # defaults to ["GET", "HEAD"]
+    allowed_programs=None,      # None covers future live targets
+    notes="Owner-approved persistent live hunting via Go-live setup.",
+    append_audit=True,
+) -> dict
+# Explicit owner write action; requires acknowledgement, mode 0600, exclusive
+# atomic create, validation via active_grant.load_blanket_approval, and audit.
 
 disable_live_hunting(workspace, *, now=None) -> dict
 
@@ -134,7 +175,8 @@ format_preflight(report) -> str
 The CLI exposes `bounty-hunter go-live`, `live-status`, `live-off`, and
 `live-preflight` as thin wrappers over these functions (`--json` returns the
 dict forms; `go-live` maps to `enable_live_hunting` with
-`--acknowledge-authorized-scope`, `--active-testing`, and `--unpause-cron`).
+`--acknowledge-authorized-scope`, `--active-testing`, `--unpause-cron`, and
+`--create-persistent-approval`).
 
 ## Preflight checks
 
@@ -200,7 +242,11 @@ The readiness guide returns a JSON-safe dict with:
   `active_testing_requires_grant` (`grant_required`), reflecting whether active
   testing (explicitly or via the scope/config) requires a valid
   owner-approved grant;
-- `owner_approval_reminder` and `acknowledgement_required: true`.
+- `owner_approval_reminder` and `acknowledgement_required: true`;
+- `persistent_approval_present`, `persistent_approval_valid`,
+  `can_create_persistent_approval`, and `one_click_setup_available`, so the
+  desktop page can offer one-click setup only when the missing grant is the
+  sole blocker and no existing grant/blanket file would be overwritten.
 
 Passing `active_testing=True` evaluates preflight as if active testing were
 requested, so source-only scopes or missing/invalid/expired grants surface as
@@ -210,8 +256,10 @@ operator to fabricate, bypass, or disable a gate, and never includes secrets.
 Real-target testing still requires your own written authorization and explicit
 owner approval for every target; a ready guide is necessary, not permission by
 itself. Enabling remains an explicit `go-live` call with
-`--acknowledge-authorized-scope` (and `--active-testing` only when backed by a
-valid owner-approved grant).
+`--acknowledge-authorized-scope`; `--active-testing` requires either an existing
+valid owner-approved grant/blanket file or explicit
+`--create-persistent-approval` on a workspace whose only blocker is the missing
+grant.
 
 ## Enable / status / disable
 
@@ -228,6 +276,11 @@ bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope
 
 # Request active testing too (requires active scope + matching valid grant)
 bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope --active-testing
+
+# One-click active setup: after confirming authorization, create persistent
+# BLANKET_APPROVAL.json with safe defaults if no grant exists, then enable
+bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope \
+  --active-testing --unpause-cron --create-persistent-approval
 
 # Optional: explicitly unpause scheduled jobs too (still off unless asked)
 bounty-hunter go-live --workspace "$WS" --acknowledge-authorized-scope --unpause-cron
@@ -252,8 +305,10 @@ appends an audit record to `state/autonomy/live_enable.json` (`0600`, atomic,
 symlink-rejecting). `cron_paused` stays `true` unless `unpause_cron=True` and
 dispatch is enabled; the success payload reports `unpause_cron_requested` so
 callers can tell whether scheduling was actually unpaused. Any verification
-failure rolls the config and marker back. Grants and scopes are never created
-or changed.
+failure rolls the config, marker, and any newly created persistent approval
+back. Scopes, legacy per-program grants, and proxies are never created or
+changed; only the explicit opt-in one-click path may create
+`BLANKET_APPROVAL.json`, and it never overwrites an existing file.
 
 `live_status` returns a compact, JSON-safe summary of config flags/dispatch
 gate, marker, preflight readiness/blocker count, a `guidance` summary with the
@@ -286,7 +341,10 @@ as a record of opt-in/opt-out.
 - Never submits a report autonomously. Public submission still requires
   independent review plus explicit per-report owner approval; a persistent
   blanket approval for live hunting is never a submission approval.
-- Never creates, edits, or approves an active-testing grant or authorization.
+- Never silently creates, edits, or approves an active-testing grant or
+  authorization. The only write is the explicit, acknowledged owner one-click
+  action that creates `BLANKET_APPROVAL.json` with safe defaults when no grant
+  or blanket file exists; read-only preflight/go-live viewing never writes.
 - Never bypasses `scope_guard`, the scope proxy, exact asset allowlists, rate
   limits, or the dispatch gate.
 - Never performs network I/O during preflight, readiness-guide, or

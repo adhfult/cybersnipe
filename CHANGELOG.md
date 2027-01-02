@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Add explicit one-click live-hunting setup: when active testing has a valid
+  scope/proxy and only the grant is missing, the desktop Go-live Enable action
+  or `bounty-hunter go-live --create-persistent-approval` creates
+  `state/active-testing/BLANKET_APPROVAL.json` with safe defaults (GET/HEAD,
+  0.2 RPS, no expiry, immediately revocable) after the owner acknowledgement,
+  records an audit entry, and enables live hunting atomically with rollback on
+  failure. Existing blanket files and per-program grants are never overwritten
+  or replaced; read-only guides/preflight remain zero-write, and the default
+  `enable_live_hunting` path remains non-creating unless explicitly opted in.
+  Public report submission still requires independent review plus per-report
+  owner approval.
 - Add persistent blanket live-hunting approval at
   `state/active-testing/BLANKET_APPROVAL.json`: one owner approval covers
   future live targets without re-approval or expiry, while every load/request
@@ -18,10 +29,12 @@
   hunting opt-in controls. Active online testing and continuous scheduling
   opt-in boxes start selected, but enabling requires a separate
   written-authorization/owner-approval acknowledgement, a ready guide for the
-  selected options, and a backup/audit write through
-  `live_ops.enable_live_hunting`; disabling restores safe defaults. Safe
-  workspace defaults remain off, scopes/grants are never edited by the UI, and
-  autonomy schedules are not changed. Add the `unpause_cron_requested` field
+  selected options (or one-click persistent-approval setup for the sole missing
+  grant), and a backup/audit write through `live_ops.enable_live_hunting`;
+  disabling restores safe defaults. Safe workspace defaults remain off, scopes,
+  legacy grants, and proxies are never edited by the UI, existing blanket files
+  are never overwritten, and autonomy schedules are not changed. Add the
+  `unpause_cron_requested` field
   to the enable result and expose Go-live controls to Linux accessibility.
   Real-world efficacy remains `UNPROVEN` without an authorized field trial.
 - Add a safety-first autonomous bug-finding hardening suite: deterministic

@@ -50,10 +50,14 @@ is role discipline audited by the independent reviewer and the owner.
   immediately revocable by deletion, `owner_approved: false`, `revoked: true`, or
   `revoked_at`). Derived persistent grants must carry `persistent: true` and
   `approval_source`/`blanket_approval` = `BLANKET_APPROVAL.json` and are revalidated
-  against the live file on every load/request. Legacy expiring grants bounded by
-  `AUTHORIZATION.json` (`<=72h`) work only when no blanket file exists; an invalid or
-  revoked blanket file fails closed. Public report submission is never blanket-approved
-  and still requires independent review plus explicit per-report owner approval.
+  against the live file on every load/request. When no grant exists, the explicit
+  acknowledged Go-live one-click action or `go-live --create-persistent-approval`
+  creates `BLANKET_APPROVAL.json` with safe defaults (GET/HEAD, 0.2 RPS, no expiry)
+  and never overwrites an existing grant or blanket file. Legacy expiring grants
+  bounded by `AUTHORIZATION.json` (`<=72h`) work only when no blanket file exists;
+  an invalid or revoked blanket file fails closed. Public report submission is never
+  blanket-approved and still requires independent review plus explicit per-report
+  owner approval.
 - **Dedicated board & DB binding (`PRAGMA database_list`):** Both `core/store.py` (`Store.verify_binding`)
   and `security/board_store.py` / `scripts/handoff_guard.py` (`bug-bounty` board only) prove from
   the open SQLite connection via `PRAGMA database_list` that the connection is bound to the exact

@@ -453,9 +453,13 @@ Persistent derived grants carry `persistent: true` and
 `approval_source`/`blanket_approval` = `BLANKET_APPROVAL.json`, and are
 revalidated against the live blanket file on every load and request. If
 `BLANKET_APPROVAL.json` exists but is invalid or revoked, the expiring fallback
-fails closed. Preflight and runbooks never create, edit, or approve grants, and
-a green preflight is not permission by itself. A persistent blanket approval
-never authorizes public report submission.
+fails closed. Preflight, readiness guides and runbooks never create, edit, or
+approve grants; only an explicit, acknowledged owner action in the **Go live**
+page or `go-live --create-persistent-approval` can create
+`BLANKET_APPROVAL.json` with safe defaults when no grant exists, and it never
+overwrites an existing grant or blanket file. A green preflight is not
+permission by itself. A persistent blanket approval never authorizes public
+report submission.
 
 | Activity | Required authorization | Fail-closed behavior |
 |---|---|---|
@@ -473,10 +477,11 @@ retrying around a denial. Park scope or grant questions in the operator inbox.
 The desktop **Go live** page summarizes these scope/grant requirements,
 including a plain-language explanation of what an authorized target/scope
 means, and blocks enabling until the read-only readiness guide has no blockers
-and you explicitly confirm written authorization and owner approval. After a
-valid scope, owner-approved active grant and loopback proxy are in place,
-active online requests execute autonomously without per-request approval; any
-missing, stale, expired or mismatched requirement still fails closed.
+(or one-click setup is available for the sole missing grant) and you
+explicitly confirm written authorization and owner approval. After a valid
+scope, owner-approved active grant and loopback proxy are in place, active
+online requests execute autonomously without per-request approval; any missing,
+stale, expired or mismatched requirement still fails closed.
 
 ## Redaction protocol
 

@@ -2699,6 +2699,9 @@ def _run_live(args: argparse.Namespace) -> int:
                 now=getattr(args, "now", None),
                 scope_path=getattr(args, "scope_path", None),
                 grant_path=getattr(args, "grant_path", None),
+                create_persistent_approval=bool(
+                    getattr(args, "create_persistent_approval", False)
+                ),
             )
             if args.json:
                 print(json.dumps(payload, indent=2, default=str))
@@ -2711,6 +2714,11 @@ def _run_live(args: argparse.Namespace) -> int:
                     )
                     if payload.get("unpause_cron_requested"):
                         print("Cron jobs were explicitly unpaused as requested.")
+                    if payload.get("persistent_approval_created"):
+                        print(
+                            "Persistent blanket approval created at "
+                            f"{payload.get('persistent_approval_path')}."
+                        )
                 else:
                     print(f"Live enable blocked: {payload.get('error')}", file=sys.stderr)
                     pre = payload.get("preflight") or {}
@@ -3517,6 +3525,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_golive.add_argument("--active-testing", action="store_true")
     p_golive.add_argument("--unpause-cron", action="store_true")
+    p_golive.add_argument(
+        "--create-persistent-approval",
+        action="store_true",
+        help=(
+            "When active testing has no grant, create the persistent, immediately "
+            "revocable state/active-testing/BLANKET_APPROVAL.json as part of this "
+            "explicit owner enable action"
+        ),
+    )
     p_golive.add_argument("--scope-path")
     p_golive.add_argument("--grant-path")
     p_golive.add_argument("--now")
