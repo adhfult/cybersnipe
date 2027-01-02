@@ -160,7 +160,7 @@ plain-text JSON file. Neither action submits an issue.
 | --- | --- |
 | Set up a workspace and providers | [Setup guide](docs/SETUP.md) · [Desktop and standalone](docs/STANDALONE.md) |
 | Understand the autonomous pipeline | [Pipeline contract](PIPELINE.md) · [Architecture](docs/ARCHITECTURE.md) · [Autonomy harness](docs/AUTONOMY.md) · [Research playbook](docs/RESEARCH_PLAYBOOK.md) |
-| Enable and run live hunting safely | [Live hunting opt-in](docs/LIVE_HUNTING.md) · [Field-trial protocol](docs/FIELD_TRIAL.md) |
+| Enable and run live hunting safely | [Live hunting opt-in](docs/LIVE_HUNTING.md) · [Field-trial protocol](docs/FIELD_TRIAL.md) · [Advanced testing](docs/ADVANCED_TESTING.md) |
 | Configure automation and schedules | [Local automation](docs/AUTOMATION.md) |
 | Check or recover a workspace | [Health and diagnostics](docs/MAINTENANCE.md#health-and-diagnostics) · [Backups and migration](docs/MAINTENANCE.md#backups-and-migration) |
 | Assess the security model | [Threat model](docs/THREAT_MODEL.md) · [Owner review](docs/ASSURANCE.md#owner-review) · [Independent review](docs/REVIEW.md) |

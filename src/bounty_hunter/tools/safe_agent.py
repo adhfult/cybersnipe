@@ -19,11 +19,14 @@ Safety model (fail closed):
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import math
 import os
 import re
 import stat
+import threading
 import time
 import urllib.parse
 from dataclasses import asdict, is_dataclass, replace
@@ -82,7 +85,39 @@ DEFAULT_LIST_RESULTS = 200
 MAX_LIST_RESULTS = 1000
 MAX_GLOB_LENGTH = 300
 
+BROWSER_JOB_ACTIONS = frozenset(
+    {
+        "extract_policy",
+        "collect_endpoints",
+        "inspect_dom",
+        "verify_client_sink",
+    }
+)
+BROWSER_JOB_MODES = frozenset({"inspect_and_draft", "scout", "active_test"})
+BROWSER_JOB_BLOCKED_ACTIONS = frozenset({"stage_submission_draft"})
+BROWSER_JOB_BLOCKED_MODES = frozenset({"submit"})
+DEFAULT_BROWSER_TIMEOUT_SECONDS = 20.0
+MIN_BROWSER_TIMEOUT_SECONDS = 0.1
+MAX_BROWSER_TIMEOUT_SECONDS = 60.0
+MAX_BROWSER_TEXT_CHARS = MAX_OUTPUT_CHARS
+MAX_BROWSER_TITLE_CHARS = 300
+MAX_BROWSER_ENDPOINTS = 100
+MAX_BROWSER_ENDPOINT_CHARS = 500
+MAX_BROWSER_AUDIT_EVENTS = 100
+MAX_BROWSER_STRUCT_CHARS = 8192
+MAX_BROWSER_STRUCT_ITEMS = 100
+MAX_BROWSER_STRUCT_STR = 1000
+
+MIN_STATEFUL_TIMEOUT_SECONDS = 0.1
+MAX_STATEFUL_TIMEOUT_SECONDS = 30.0
+DEFAULT_STATEFUL_TIMEOUT_SECONDS = 10.0
+MAX_STATEFUL_REPORT_CHARS = 32768
+MAX_STATEFUL_STRUCT_ITEMS = 100
+MAX_STATEFUL_STRUCT_STR = 1000
+MAX_STATEFUL_STRUCT_DEPTH = 10
+
 _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _FORBIDDEN_REQUEST_HEADERS = frozenset(
     {
         "host",
@@ -163,12 +198,215 @@ def _json_safe(value: Any) -> Any:
 
 
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b(set-cookie|cookie)(\s*:\s*)([^;\r\n]+)")
+_STATEFUL_KV_REDACT_RE = re.compile(
+    r"(?i)((?:token|secret|password|passwd|session|csrf|state|code|auth|sid)"
+    r"[\"']?\s*[:=]\s*[\"']?)([^\"'\s,&;]{3,})"
+)
+_STATEFUL_QUERY_REDACT_RE = re.compile(r"([?&][^=\s&?#]+=)([^&\s#)]+)")
 
 
 def _redact_finding_text(text: str) -> str:
     """Redact secret tokens and raw cookie values from finding text."""
     redacted = redact_secrets(text)
     return _COOKIE_HEADER_RE.sub(r"\1\2[REDACTED:COOKIE]", redacted)
+
+
+def _collect_stateful_sensitive_values(scenario: Any) -> tuple[str, ...]:
+    """Collect bounded string values from a scenario that must never be echoed."""
+    values: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str):
+            if 3 <= len(value) <= 4096 and value not in seen:
+                seen.add(value)
+                values.append(value)
+            return
+        if isinstance(value, Mapping):
+            for item in value.values():
+                _add(item)
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                _add(item)
+
+    if isinstance(scenario, Mapping):
+        _add(scenario.get("variables"))
+        identities = scenario.get("identities")
+        if isinstance(identities, Mapping):
+            for identity in identities.values():
+                if isinstance(identity, Mapping):
+                    _add(identity.get("cookies"))
+                    _add(identity.get("headers"))
+    values.sort(key=len, reverse=True)
+    return tuple(values)
+
+
+def _redact_stateful_text(text: str, sensitive: Sequence[str]) -> str:
+    redacted = _redact_finding_text(str(text))
+    redacted = _STATEFUL_KV_REDACT_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _STATEFUL_QUERY_REDACT_RE.sub(r"\1[REDACTED]", redacted)
+    for value in sensitive:
+        if value and value in redacted:
+            redacted = redacted.replace(value, "[REDACTED:SECRET]")
+    return redacted
+
+
+def _scrub_stateful_value(value: Any, sensitive: Sequence[str], *, _depth: int = 0) -> Any:
+    if _depth > 20:
+        return "[TRUNCATED]"
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for raw_key, raw_value in value.items():
+            raw_key_text = str(raw_key)
+            key = _redact_stateful_text(raw_key_text, sensitive)[:200]
+            if raw_key_text == "body_snippet" and raw_value:
+                # Raw response snippets can contain credentials or tenant data
+                # that were not known in advance; never return their contents.
+                out[key] = "[EVIDENCE_REDACTED]"
+                continue
+            out[key] = _scrub_stateful_value(raw_value, sensitive, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_scrub_stateful_value(item, sensitive, _depth=_depth + 1) for item in value]
+    if isinstance(value, Path):
+        return _redact_stateful_text(str(value), sensitive)
+    if isinstance(value, str):
+        return _redact_stateful_text(value, sensitive)
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if is_dataclass(value):
+        return _scrub_stateful_value(asdict(value), sensitive, _depth=_depth + 1)
+    return _scrub_stateful_value(_json_safe(value), sensitive, _depth=_depth + 1)
+
+
+def _compact_stateful_result(result: Mapping[str, Any], *, max_chars: int) -> dict[str, Any]:
+    """Return a bounded, deterministic summary when the full report exceeds *max_chars*."""
+    steps_raw = result.get("steps")
+    step_list = list(steps_raw) if isinstance(steps_raw, list) else []
+    compact: dict[str, Any] = {
+        "ok": bool(result.get("ok")),
+        "tool": "stateful_scenario",
+        "truncated": True,
+        "output_truncated": True,
+        "steps_count": len(step_list),
+    }
+    for key in ("name", "program_key", "authorization", "limits", "assertions"):
+        if key in result:
+            compact[key] = result[key]
+    variables = result.get("variables")
+    if isinstance(variables, list):
+        compact["variables"] = variables[:200]
+        if len(variables) > 200:
+            compact["variables_truncated"] = True
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        compact["errors"] = [
+            item[:300] if isinstance(item, str) else item for item in errors[:20]
+        ]
+        if len(errors) > 20:
+            compact["errors_truncated"] = True
+    races = result.get("race_observations")
+    if isinstance(races, list):
+        compact["race_observations"] = races[:10]
+
+    kept: list[dict[str, Any]] = []
+    step_keys = (
+        "index",
+        "name",
+        "kind",
+        "identity",
+        "method",
+        "url",
+        "status",
+        "sent",
+        "ok",
+        "skipped",
+        "count",
+        "workers",
+        "barrier",
+    )
+    for step in step_list:
+        if not isinstance(step, Mapping):
+            continue
+        summary: dict[str, Any] = {}
+        for key in step_keys:
+            if key not in step:
+                continue
+            value = step[key]
+            if isinstance(value, str) and len(value) > 500:
+                value = value[:500]
+            summary[key] = value
+        step_errors = step.get("errors")
+        if isinstance(step_errors, list):
+            summary["errors"] = [
+                item[:200] if isinstance(item, str) else item for item in step_errors[:5]
+            ]
+        step_assertions = step.get("assertions")
+        if isinstance(step_assertions, list):
+            summary["assertions"] = step_assertions[:5]
+        trial = dict(compact)
+        trial["steps"] = kept + [summary]
+        try:
+            trial_len = len(json.dumps(trial, sort_keys=True, ensure_ascii=False))
+        except (TypeError, ValueError):
+            trial_len = max_chars + 1
+        if trial_len > max_chars - 64:
+            compact["steps_truncated"] = True
+            break
+        kept.append(summary)
+    compact["steps"] = kept
+    if len(kept) < len(step_list):
+        compact["steps_truncated"] = True
+    try:
+        encoded = json.dumps(compact, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        encoded = "x" * (max_chars + 1)
+    if len(encoded) <= max_chars:
+        return compact
+    return {
+        "ok": bool(result.get("ok")),
+        "tool": "stateful_scenario",
+        "name": compact.get("name"),
+        "program_key": compact.get("program_key"),
+        "steps_count": len(step_list),
+        "steps_truncated": True,
+        "truncated": True,
+        "output_truncated": True,
+        "error": "stateful scenario report exceeded output size bound",
+    }
+
+
+def _bound_stateful_result(
+    result: Mapping[str, Any],
+    sensitive: Sequence[str],
+) -> dict[str, Any]:
+    """Deeply redact, JSON-safely bound, and flag a stateful scenario report."""
+    scrubbed = _scrub_stateful_value(result, sensitive)
+    if not isinstance(scrubbed, Mapping):
+        scrubbed = {"value": scrubbed}
+    bounded, truncated = _bounded_redacted_value(
+        scrubbed,
+        max_str=MAX_STATEFUL_STRUCT_STR,
+        max_items=MAX_STATEFUL_STRUCT_ITEMS,
+        max_depth=MAX_STATEFUL_STRUCT_DEPTH,
+    )
+    if not isinstance(bounded, Mapping):
+        bounded = {"value": bounded}
+        truncated = True
+    out = dict(bounded)
+    out["tool"] = "stateful_scenario"
+    out["ok"] = bool(out.get("ok"))
+    out["truncated"] = bool(out.get("truncated")) or bool(truncated)
+    try:
+        encoded = json.dumps(out, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return _compact_stateful_result(out, max_chars=MAX_STATEFUL_REPORT_CHARS)
+    if len(encoded) > MAX_STATEFUL_REPORT_CHARS:
+        out = _compact_stateful_result(out, max_chars=MAX_STATEFUL_REPORT_CHARS)
+    return out
 
 
 def _redact_json_value(value: Any) -> Any:
@@ -189,6 +427,107 @@ def _redact_json_value(value: Any) -> Any:
     if value is None or isinstance(value, (int, float, bool)):
         return value
     return _redact_json_value(_json_safe(value))
+
+
+def _bounded_redacted_value(
+    value: Any,
+    *,
+    max_str: int = MAX_BROWSER_STRUCT_STR,
+    max_items: int = MAX_BROWSER_STRUCT_ITEMS,
+    max_depth: int = 5,
+    _depth: int = 0,
+) -> tuple[Any, bool]:
+    """Return a JSON-safe, secret-redacted, bounded copy of *value* and a truncation flag."""
+    if _depth > max_depth:
+        return "[TRUNCATED]", True
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, False
+    if isinstance(value, str):
+        redacted = _redact_finding_text(value)
+        if len(redacted) > max_str:
+            return redacted[:max_str], True
+        return redacted, False
+    if isinstance(value, Path):
+        return _bounded_redacted_value(str(value), max_str=max_str, max_items=max_items, max_depth=max_depth, _depth=_depth)
+    if is_dataclass(value):
+        return _bounded_redacted_value(
+            asdict(value),
+            max_str=max_str,
+            max_items=max_items,
+            max_depth=max_depth,
+            _depth=_depth + 1,
+        )
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        truncated = False
+        items = list(value.items())
+        for idx, (raw_key, raw_val) in enumerate(items):
+            if idx >= max_items:
+                out["_truncated"] = True
+                truncated = True
+                break
+            key = _redact_finding_text(str(raw_key))
+            if len(key) > 200:
+                key = key[:200]
+                truncated = True
+            clean_val, was_truncated = _bounded_redacted_value(
+                raw_val,
+                max_str=max_str,
+                max_items=max_items,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+            )
+            out[key] = clean_val
+            truncated = truncated or was_truncated
+        return out, truncated
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seq = list(value)
+        out_list: list[Any] = []
+        truncated = False
+        for idx, item in enumerate(seq):
+            if idx >= max_items:
+                out_list.append("[TRUNCATED]")
+                truncated = True
+                break
+            clean_item, was_truncated = _bounded_redacted_value(
+                item,
+                max_str=max_str,
+                max_items=max_items,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+            )
+            out_list.append(clean_item)
+            truncated = truncated or was_truncated
+        return out_list, truncated
+    return _bounded_redacted_value(
+        _json_safe(value),
+        max_str=max_str,
+        max_items=max_items,
+        max_depth=max_depth,
+        _depth=_depth + 1,
+    )
+
+
+def _bounded_browser_mapping(
+    value: Any,
+    *,
+    max_chars: int = MAX_BROWSER_STRUCT_CHARS,
+) -> tuple[dict[str, Any], bool]:
+    """Return a bounded redacted object for browser result mappings."""
+    if not value:
+        return {}, False
+    bounded, truncated = _bounded_redacted_value(value)
+    if isinstance(bounded, Mapping):
+        out = dict(bounded)
+    else:
+        out = {"value": bounded}
+    try:
+        encoded = json.dumps(out, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return {"truncated": True, "preview": str(out)[:max_chars]}, True
+    if len(encoded) > max_chars:
+        return {"truncated": True, "preview": encoded[:max_chars]}, True
+    return out, truncated
 
 
 def _secret_path_reason(parts: Sequence[str]) -> Optional[tuple[str, str]]:
@@ -473,6 +812,8 @@ class SafeTypedTools:
         sdk_overrides: Optional[Mapping[str, Any]] = None,
         max_file_bytes: int = MAX_WRITE_BYTES,
         http_client_factory: Any = None,
+        browser_job_runner: Any = None,
+        browser_engine: Any = None,
     ) -> None:
         if case_dir is None and workspace is None:
             raise ValueError("SafeTypedTools requires case_dir and/or workspace")
@@ -498,6 +839,7 @@ class SafeTypedTools:
         self._max_rps = float(max_rps) if max_rps is not None else None
         self._rate_limiter = rate_limiter
         self._limiter: Any = None
+        self._limiter_lock = threading.RLock()
         self._pacing_interval = float(pacing_interval) if pacing_interval is not None else None
         self._clock = clock
         self._sleep = sleep
@@ -506,6 +848,16 @@ class SafeTypedTools:
         self._http_client_factory = http_client_factory
 
         overrides = dict(sdk_overrides or {})
+        self._browser_job_runner = (
+            browser_job_runner
+            if browser_job_runner is not None
+            else overrides.get("browser_job_runner")
+        )
+        self._browser_engine = (
+            browser_engine
+            if browser_engine is not None
+            else overrides.get("browser_engine")
+        )
         self.nuclei_sdk = overrides.get("nuclei") or NucleiSDK()
         self.httpx_sdk = overrides.get("httpx") or HttpxSDK()
         self.ffuf_sdk = overrides.get("ffuf") or FfufSDK()
@@ -885,6 +1237,62 @@ class SafeTypedTools:
             clean.append(url)
         return cfg, clean
 
+    @staticmethod
+    def _grant_document_allows_method(doc: Mapping[str, Any], url: str, method: str) -> bool:
+        """Fail closed unless a raw grant document authorizes *method* for *url*."""
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        origin = f"https://{host}"
+        path = parsed.path or "/"
+        assets = doc.get("eligible_http_assets")
+        if not isinstance(assets, list) or not assets:
+            return False
+        candidates: list[Mapping[str, Any]] = []
+        for item in assets:
+            if not isinstance(item, Mapping):
+                return False
+            item_origin = item.get("origin")
+            if not isinstance(item_origin, str):
+                return False
+            if item_origin.rstrip("/").lower() != origin:
+                continue
+            paths = item.get("paths")
+            if not isinstance(paths, list) or not paths:
+                return False
+            if not all(isinstance(prefix, str) for prefix in paths):
+                return False
+            if any(path.startswith(prefix) for prefix in paths):
+                candidates.append(item)
+        if not candidates:
+            return False
+        for item in candidates:
+            excluded = item.get("excluded_paths") or []
+            if not isinstance(excluded, list) or not all(isinstance(prefix, str) for prefix in excluded):
+                return False
+            if any(path.startswith(prefix) for prefix in excluded):
+                return False
+        permitted: set[str] = set()
+        for item in candidates:
+            raw_methods = item.get("methods")
+            if raw_methods is None:
+                permitted.update(("GET", "HEAD"))
+            elif isinstance(raw_methods, list) and raw_methods:
+                for entry in raw_methods:
+                    if not isinstance(entry, str):
+                        return False
+                    clean = entry.strip().upper()
+                    if not clean or clean not in _SAFE_HTTP_METHODS:
+                        return False
+                    permitted.add(clean)
+            else:
+                return False
+        return method in permitted
+
     def _pace(self, cfg: ActiveGrantConfig, urls: Sequence[str]) -> None:
         hosts: list[str] = []
         for url in urls:
@@ -895,20 +1303,24 @@ class SafeTypedTools:
                 hosts.append(host)
         limiter = self._rate_limiter
         if limiter is None:
-            if self._limiter is None:
-                try:
-                    scope_interval = scope_guard.min_interval(self.scope or {}, now=self._now)
-                except (ValueError, TypeError) as exc:
-                    raise SafeToolError(f"scope rate limit invalid: {exc}", code="scope_denied", status=403) from exc
-                grant_interval = 1.0 / max(float(cfg.max_rps), 0.0001)
-                configured = float(self._pacing_interval or 0.0)
-                interval = max(scope_interval, grant_interval, configured, scope_guard.MIN_INTERVAL)
-                self._limiter = scope_guard.RateLimiter(
-                    interval,
-                    clock=self._clock,
-                    sleep=self._sleep,
-                )
-            limiter = self._limiter
+            # Lazy limiter creation can run concurrently from stateful scenario
+            # parallel groups; guard it so two threads cannot install separate
+            # limiters and bypass per-host pacing.
+            with self._limiter_lock:
+                if self._limiter is None:
+                    try:
+                        scope_interval = scope_guard.min_interval(self.scope or {}, now=self._now)
+                    except (ValueError, TypeError) as exc:
+                        raise SafeToolError(f"scope rate limit invalid: {exc}", code="scope_denied", status=403) from exc
+                    grant_interval = 1.0 / max(float(cfg.max_rps), 0.0001)
+                    configured = float(self._pacing_interval or 0.0)
+                    interval = max(scope_interval, grant_interval, configured, scope_guard.MIN_INTERVAL)
+                    self._limiter = scope_guard.RateLimiter(
+                        interval,
+                        clock=self._clock,
+                        sleep=self._sleep,
+                    )
+                limiter = self._limiter
         for host in hosts:
             limiter.wait(host)
 
@@ -1468,6 +1880,868 @@ class SafeTypedTools:
         if truncated_findings:
             result["findings_truncated"] = True
         return result
+
+    # ------------------------------------------------------------------
+    # Deterministic stateful scenario engine (delegates to discovery)
+    # ------------------------------------------------------------------
+    def _impl_stateful_scenario(
+        self,
+        scenario: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"stateful_scenario only accepts scenario and timeout_seconds (got {names})",
+                code="invalid_arguments",
+                status=400,
+            )
+        if not isinstance(scenario, Mapping) or isinstance(scenario, (str, bytes)):
+            raise SafeToolError(
+                "scenario must be a JSON object",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        timeout_override: Optional[float] = None
+        if timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise SafeToolError(
+                    "timeout_seconds must be a number",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            timeout_override = float(timeout_seconds)
+            if (
+                not math.isfinite(timeout_override)
+                or timeout_override < MIN_STATEFUL_TIMEOUT_SECONDS
+                or timeout_override > MAX_STATEFUL_TIMEOUT_SECONDS
+            ):
+                raise SafeToolError(
+                    f"timeout_seconds must be in {MIN_STATEFUL_TIMEOUT_SECONDS}..{MAX_STATEFUL_TIMEOUT_SECONDS}",
+                    code="invalid_arguments",
+                    status=400,
+                )
+
+        base_scenario = dict(scenario)
+        sensitive = _collect_stateful_sensitive_values(base_scenario)
+        from bounty_hunter.discovery.stateful_scenarios import (
+            ScenarioValidationError,
+            StatefulScenarioEngine,
+            parse_scenario,
+        )
+
+        try:
+            parse_scenario(base_scenario)
+        except ScenarioValidationError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive)[:2000],
+                code="invalid_arguments",
+                status=400,
+            ) from exc
+        except ToolSafetyError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive)[:2000],
+                code="safety_denied",
+                status=403,
+            ) from exc
+
+        scenario_copy = dict(base_scenario)
+        if timeout_override is not None:
+            scenario_copy["timeout_seconds"] = timeout_override
+
+        # Every execution path requires a live owner active grant plus a valid,
+        # fresh, cash-paying scope authorization before any request is made.
+        live_cfg = self._require_grant_config()
+        try:
+            safe_harbor = _parse_http_headers(
+                live_cfg.safe_harbor_headers,
+                label="safe-harbor headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+        except SafeToolError as exc:
+            raise SafeToolError(
+                f"active grant safe-harbor headers invalid: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not safe_harbor:
+            raise SafeToolError(
+                "active grant requires non-empty safe_harbor_headers",
+                code="invalid_grant",
+                status=403,
+            )
+
+        if not isinstance(self.scope, Mapping) or not self.scope:
+            raise SafeToolError(
+                "active tool denied: missing or invalid scope authorization",
+                code="missing_scope",
+                status=403,
+            )
+        try:
+            scope_dict = dict(self.scope)
+            scope_guard.validate_scope(scope_dict)
+            if scope_dict.get("status") != "active" or not scope_dict.get("allow_active_testing"):
+                raise ValueError("active HTTP testing is not authorized by scope")
+            scope_guard.check_fresh(scope_dict, now=self._now)
+            scope_guard.min_interval(scope_dict, now=self._now)
+            scope_guard.cash_eligible(scope_dict)
+            key = scope_guard.program_key(scope_dict)
+            platform, handle = key.split(":", 1)
+            evaluated_assets = scope_guard.eligible_assets(scope_dict)
+            verified_at = scope_guard.parse_time(scope_dict.get("verified_at"), "scope.verified_at")
+            try:
+                scope_hash = scope_guard.scope_hash(scope_dict)
+            except (TypeError, ValueError):
+                scope_hash = ""
+            summary = ProgramSummary(
+                platform=platform,
+                handle=handle,
+                name=str(scope_dict.get("program_name") or ""),
+                program_url=str(scope_dict.get("program_url") or ""),
+                policy_url=str(scope_dict.get("policy_url") or ""),
+                submission_state="open",
+                offers_bounties=True,
+                has_live_surface=True,
+                updated_at=verified_at,
+            )
+            program_assets = tuple(
+                ScopeAsset(
+                    platform=platform,
+                    program_handle=handle,
+                    asset_type="http",
+                    identifier=str(asset["origin"]),
+                    origin=str(asset["origin"]),
+                    paths=tuple(asset.get("paths") or ()),
+                    excluded_paths=tuple(asset.get("excluded_paths") or ()),
+                    bounty_eligible=True,
+                )
+                for asset in evaluated_assets
+            )
+            raw_rate_limits = scope_dict.get("rate_limits")
+            program = ProgramDetail(
+                summary=summary,
+                policy_evidence=str(scope_dict.get("policy_evidence") or ""),
+                cash_paying=True,
+                cash_bounty_verified=True,
+                allow_active_testing=True,
+                rate_limits=dict(raw_rate_limits) if isinstance(raw_rate_limits, Mapping) else {},
+                required_headers=dict(safe_harbor),
+                assets=program_assets,
+                verified_at=verified_at,
+                scope_hash=scope_hash,
+            )
+        except (ValueError, TypeError, KeyError) as exc:
+            raise SafeToolError(
+                f"scope authorization invalid for stateful scenario: {_redact_stateful_text(str(exc), sensitive)[:1000]}",
+                code="scope_denied",
+                status=403,
+            ) from exc
+
+        def adapter_fetcher(
+            url: str,
+            *,
+            method: str = "GET",
+            headers: Optional[Mapping[str, str]] = None,
+            body: Any = None,
+            timeout: float = DEFAULT_STATEFUL_TIMEOUT_SECONDS,
+        ) -> tuple[int, dict[str, str], str]:
+            if not isinstance(url, str) or not url.strip():
+                raise SafeToolError(
+                    "stateful scenario request requires a non-empty URL",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            raw_url = url.strip()
+            if len(raw_url) > MAX_URL_LENGTH or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw_url):
+                raise SafeToolError(
+                    "stateful scenario request URL is invalid",
+                    code="scope_denied",
+                    status=403,
+                )
+            try:
+                parsed = urllib.parse.urlsplit(raw_url)
+                parsed_port = parsed.port
+            except ValueError as exc:
+                raise SafeToolError(
+                    "stateful scenario request URL is malformed",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            if parsed.scheme.lower() != "https" or not parsed.hostname:
+                raise SafeToolError(
+                    "stateful scenario requires an absolute https URL with a host",
+                    code="scope_denied",
+                    status=403,
+                )
+            if (
+                parsed.username is not None
+                or parsed.password is not None
+                or parsed_port is not None
+                or parsed.fragment
+            ):
+                raise SafeToolError(
+                    "stateful scenario URL must not include credentials, explicit port, or fragment",
+                    code="scope_denied",
+                    status=403,
+                )
+
+            if not isinstance(method, str):
+                raise SafeToolError(
+                    "stateful scenario requested an invalid HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+            clean_method = method.strip().upper()
+            if clean_method not in _SAFE_HTTP_METHODS:
+                raise SafeToolError(
+                    "stateful scenario requested an unsupported HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+
+            # Revalidate the active grant (including raw-grant expiry) on every
+            # request so a multi-step or parallel scenario cannot outlive it.
+            request_cfg = self._require_grant_config()
+            try:
+                request_cfg.validate_target_url(raw_url)
+            except ToolSafetyError as exc:
+                raise SafeToolError(
+                    "active grant denied stateful scenario request",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            try:
+                scope_guard.authorize(scope_dict, raw_url, now=self._now, method=clean_method)
+            except (ValueError, TypeError) as exc:
+                raise SafeToolError(
+                    "scope denied stateful scenario request",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            if isinstance(self.active_grant, Mapping) and not self._grant_document_allows_method(
+                self.active_grant, raw_url, clean_method
+            ):
+                raise SafeToolError(
+                    "active grant denied stateful scenario HTTP method",
+                    code="scope_denied",
+                    status=403,
+                )
+
+            try:
+                request_headers = _parse_http_headers(
+                    headers,
+                    label="stateful scenario headers",
+                    forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+                )
+            except SafeToolError as exc:
+                raise SafeToolError(
+                    _redact_stateful_text(f"stateful scenario headers invalid: {exc}", sensitive)[:1000],
+                    code=exc.code,
+                    status=exc.status,
+                ) from exc
+            try:
+                harbor = _parse_http_headers(
+                    request_cfg.safe_harbor_headers,
+                    label="safe-harbor headers",
+                    forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+                )
+            except SafeToolError as exc:
+                raise SafeToolError(
+                    "active grant safe-harbor headers invalid",
+                    code="invalid_grant",
+                    status=403,
+                ) from exc
+            if not harbor:
+                raise SafeToolError(
+                    "active grant requires non-empty safe_harbor_headers",
+                    code="invalid_grant",
+                    status=403,
+                )
+            harbor_lower = {name.lower() for name in harbor}
+            merged_headers = {
+                name: value
+                for name, value in request_headers.items()
+                if name.lower() not in harbor_lower
+            }
+            merged_headers.update(harbor)
+
+            if body is None:
+                data: Optional[bytes] = None
+            elif isinstance(body, bytes):
+                data = body
+            elif isinstance(body, bytearray):
+                data = bytes(body)
+            elif isinstance(body, str):
+                try:
+                    data = body.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise SafeToolError(
+                        "stateful scenario request body is not valid UTF-8",
+                        code="invalid_arguments",
+                        status=400,
+                    ) from exc
+            else:
+                raise SafeToolError(
+                    "stateful scenario request body must be text or bytes",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            if data is not None and len(data) > MAX_HTTP_BODY_BYTES:
+                raise SafeToolError(
+                    f"stateful scenario request body exceeds max size ({MAX_HTTP_BODY_BYTES} bytes)",
+                    code="size_limit",
+                    status=413,
+                )
+
+            if timeout is None:
+                timeout_value = DEFAULT_STATEFUL_TIMEOUT_SECONDS
+            else:
+                if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                    raise SafeToolError(
+                        "timeout_seconds must be a number",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+                timeout_value = float(timeout)
+                if not math.isfinite(timeout_value) or timeout_value <= 0:
+                    raise SafeToolError(
+                        "timeout_seconds must be positive and finite",
+                        code="invalid_arguments",
+                        status=400,
+                    )
+                timeout_value = min(
+                    max(timeout_value, MIN_STATEFUL_TIMEOUT_SECONDS),
+                    MAX_STATEFUL_TIMEOUT_SECONDS,
+                )
+
+            self._pace(request_cfg, [raw_url])
+            try:
+                status, response_headers, _location, body_bytes, _truncated = self._http_send(
+                    cfg=request_cfg,
+                    method=clean_method,
+                    url=raw_url,
+                    headers=merged_headers,
+                    data=data,
+                    timeout=timeout_value,
+                    max_body_bytes=MAX_PROTOCOL_RESPONSE_BYTES,
+                )
+            except SafeToolError as exc:
+                # A single transport failure is reported by the engine as a failed
+                # step; authorization and validation denials still fail closed.
+                if exc.code in {"timeout", "proxy_error", "connection_error", "request_error"}:
+                    return 0, {}, ""
+                raise
+            return status, response_headers, body_bytes.decode("utf-8", "replace")
+
+        engine = StatefulScenarioEngine(http_fetcher=adapter_fetcher, throttle_seconds=0.0)
+        try:
+            report = engine.run(
+                scenario_copy,
+                program=program,
+                authorization=live_cfg,
+                now=self._now,
+            )
+        except ScenarioValidationError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive)[:2000],
+                code="invalid_arguments",
+                status=400,
+            ) from exc
+        except SafeToolError as exc:
+            raise SafeToolError(
+                _redact_stateful_text(str(exc), sensitive)[:2000],
+                code=exc.code,
+                status=exc.status,
+            ) from exc
+        except ToolSafetyError as exc:
+            # Engine safety errors may quote a request URL that contains an
+            # extracted secret substituted mid-run; never echo the raw message.
+            # Classify only by generic terms so the returned error can never
+            # contain scenario/response secret material.
+            low = str(exc).lower()
+            scope_related = any(
+                term in low
+                for term in (
+                    "scope",
+                    "excluded",
+                    "eligible",
+                    "target",
+                    "url",
+                    "method",
+                    "grant",
+                    "authorization",
+                    "cash",
+                    "active testing",
+                )
+            )
+            raise SafeToolError(
+                "stateful scenario denied by safety policy",
+                code="scope_denied" if scope_related else "safety_denied",
+                status=403,
+            ) from exc
+        except (OSError, TimeoutError) as exc:
+            raise SafeToolError(
+                f"stateful scenario transport error ({type(exc).__name__})",
+                code="request_error",
+                status=502,
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never leak raw engine errors/secrets
+            raise SafeToolError(
+                f"stateful scenario failed safely ({type(exc).__name__})",
+                code="tool_error",
+                status=500,
+            ) from exc
+
+        if not isinstance(report, Mapping):
+            raise SafeToolError(
+                "stateful scenario engine returned an unsupported result",
+                code="sdk_error",
+                status=500,
+            )
+        result = dict(report)
+        result["ok"] = bool(result.get("ok"))
+        result["tool"] = "stateful_scenario"
+        return _bound_stateful_result(result, sensitive)
+
+    # ------------------------------------------------------------------
+    # Scoped browser plane tool (read-only / inspection actions only)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _run_coro_sync(coro_factory: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro_factory())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro_factory()).result()
+
+    @staticmethod
+    def _browser_error_status(blocker_kind: str) -> int:
+        if blocker_kind in {
+            "scope_denied",
+            "submit_gate_denied",
+            "submission_only_human_action",
+            "invalid_action",
+            "invalid_mode",
+            "action_denied",
+            "mode_denied",
+        }:
+            return 403
+        if blocker_kind in {"engine_unavailable", "unavailable"}:
+            return 503
+        if blocker_kind in {"engine_error", "browser_engine_error"}:
+            return 502
+        return 502
+
+    def _impl_browser_job(
+        self,
+        url: Any = None,
+        action: Any = "inspect_dom",
+        mode: Any = "inspect_and_draft",
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if kwargs:
+            names = ", ".join(sorted(str(k) for k in kwargs))
+            raise SafeToolError(
+                f"browser_job only accepts url, action, mode, and timeout_seconds (got {names})",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        raw_mode = "inspect_and_draft" if mode is None else mode
+        if not isinstance(raw_mode, str):
+            raise SafeToolError("mode must be a string", code="invalid_arguments", status=400)
+        clean_mode = raw_mode.strip().lower()
+        if not clean_mode:
+            raise SafeToolError("mode must be a non-empty string", code="invalid_arguments", status=400)
+        if clean_mode in BROWSER_JOB_BLOCKED_MODES or clean_mode == "submit":
+            raise SafeToolError(
+                "browser_job does not permit submit mode; public submission requires the owner approval path",
+                code="mode_denied",
+                status=403,
+            )
+        if clean_mode not in BROWSER_JOB_MODES:
+            raise SafeToolError(
+                f"unsupported browser_job mode {mode!r}; allowed: {', '.join(sorted(BROWSER_JOB_MODES))}",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        raw_action = "inspect_dom" if action is None else action
+        if not isinstance(raw_action, str):
+            raise SafeToolError("action must be a string", code="invalid_arguments", status=400)
+        clean_action = raw_action.strip().lower()
+        if not clean_action:
+            raise SafeToolError("action must be a non-empty string", code="invalid_arguments", status=400)
+        if clean_action in BROWSER_JOB_BLOCKED_ACTIONS or clean_action == "stage_submission_draft":
+            raise SafeToolError(
+                "browser_job does not permit stage_submission_draft; draft staging is unavailable to autonomous tools",
+                code="action_denied",
+                status=403,
+            )
+        if clean_action not in BROWSER_JOB_ACTIONS:
+            raise SafeToolError(
+                f"unsupported browser_job action {action!r}; allowed: {', '.join(sorted(BROWSER_JOB_ACTIONS))}",
+                code="invalid_arguments",
+                status=400,
+            )
+
+        if not isinstance(url, str) or not url.strip():
+            raise SafeToolError("url must be a non-empty string", code="invalid_arguments", status=400)
+        raw_url = url.strip()
+        if len(raw_url) > MAX_URL_LENGTH or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in raw_url):
+            raise SafeToolError("invalid browser_job URL", code="invalid_arguments", status=400)
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+        except ValueError as exc:
+            raise SafeToolError("invalid browser_job URL", code="invalid_arguments", status=400) from exc
+        if parsed.scheme != "https":
+            raise SafeToolError(
+                "browser_job requires an absolute https:// URL",
+                code="scope_denied",
+                status=403,
+            )
+        if not parsed.hostname:
+            raise SafeToolError("browser_job URL must include a host", code="invalid_arguments", status=400)
+        if parsed.username is not None or parsed.password is not None:
+            raise SafeToolError(
+                "browser_job URL must not contain credentials",
+                code="scope_denied",
+                status=403,
+            )
+        if parsed.fragment:
+            raise SafeToolError(
+                "browser_job URL must not contain a fragment",
+                code="scope_denied",
+                status=403,
+            )
+
+        if timeout_seconds is None:
+            timeout = DEFAULT_BROWSER_TIMEOUT_SECONDS
+        else:
+            if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+                raise SafeToolError("timeout_seconds must be a number", code="invalid_arguments", status=400)
+            timeout = float(timeout_seconds)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise SafeToolError(
+                    "timeout_seconds must be positive and finite",
+                    code="invalid_arguments",
+                    status=400,
+                )
+            timeout = min(
+                max(timeout, MIN_BROWSER_TIMEOUT_SECONDS),
+                MAX_BROWSER_TIMEOUT_SECONDS,
+            )
+
+        # Every browser_job navigates to a network URL. Fail closed unless both a
+        # valid owner active grant and scope authorization cover the target, even
+        # for inspect_and_draft/scout modes.
+        cfg, clean_urls = self._authorize_active_inputs([raw_url], method="GET")
+        clean_url = clean_urls[0]
+
+        try:
+            safe_harbor = _parse_http_headers(
+                cfg.safe_harbor_headers,
+                label="safe-harbor headers",
+                forbidden_names=_FORBIDDEN_REQUEST_HEADERS,
+            )
+        except SafeToolError as exc:
+            raise SafeToolError(
+                f"active grant safe-harbor headers invalid: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not safe_harbor:
+            raise SafeToolError(
+                "active grant requires non-empty safe_harbor_headers",
+                code="invalid_grant",
+                status=403,
+            )
+        for header_name, header_value in safe_harbor.items():
+            if len(header_name) > 64 or len(header_value) > 256:
+                raise SafeToolError(
+                    "active grant safe-harbor headers exceed browser limits",
+                    code="invalid_grant",
+                    status=403,
+                )
+
+        from bounty_hunter.browser.actions import BrowserJob, BrowserJobResult, run_browser_job
+        from bounty_hunter.browser.engine import (
+            EngineError,
+            EngineUnavailableError,
+            validate_loopback_proxy_url,
+        )
+
+        try:
+            proxy_url = validate_loopback_proxy_url(cfg.proxy_url)
+        except (TypeError, ValueError) as exc:
+            raise SafeToolError(
+                f"active grant proxy_url is not a valid loopback HTTP proxy for browser_job: {exc}",
+                code="invalid_grant",
+                status=403,
+            ) from exc
+        if not proxy_url:
+            raise SafeToolError(
+                "active grant requires an explicit loopback proxy_url",
+                code="invalid_grant",
+                status=403,
+            )
+
+        job_scope = dict(self.scope) if isinstance(self.scope, Mapping) else {}
+        job_scope["required_headers"] = dict(safe_harbor)
+
+        directory_hosts: tuple[str, ...] = ()
+        directory_paths: tuple[str, ...] = ("/",)
+        if clean_mode == "scout":
+            host = (parsed.hostname or "").lower()
+            try:
+                target_path = scope_guard.safe_path(parsed)
+                evaluated_assets = scope_guard.eligible_assets(dict(self.scope or {}))
+            except (TypeError, ValueError) as exc:
+                raise SafeToolError(
+                    f"scope denied browser_job target: {exc}",
+                    code="scope_denied",
+                    status=403,
+                ) from exc
+            excluded_paths = [
+                excluded
+                for asset in evaluated_assets
+                if str(asset.get("host") or "").lower() == host
+                for excluded in (asset.get("excluded_paths") or [])
+            ]
+            target_prefix = target_path if target_path.endswith("/") else target_path + "/"
+            if any(
+                excluded == target_path or str(excluded).startswith(target_prefix)
+                for excluded in excluded_paths
+            ):
+                raise SafeToolError(
+                    "scout mode cannot express excluded scope paths for this URL; use inspect_and_draft mode",
+                    code="scope_denied",
+                    status=403,
+                )
+            directory_hosts = (host,)
+            directory_paths = (target_path,)
+
+        job = BrowserJob(
+            action=clean_action,
+            url=clean_url,
+            mode=clean_mode,
+            scope=job_scope,
+            directory_hosts=directory_hosts,
+            directory_paths=directory_paths,
+            require_visual=False,
+            require_chromium_parser=False,
+            zero_js=False,
+            form_fields={},
+            submit_context=None,
+            audit_path=None,
+            case_name="safe-agent-browser",
+            state_dir=None,
+            proxy_socket=None,
+            proxy_url=proxy_url,
+            allow_loopback_http=False,
+            allowed_loopback_ports=(),
+            timeout_seconds=timeout,
+            sink_expression="",
+        )
+
+        self._pace(cfg, clean_urls)
+
+        async def _invoke() -> Any:
+            try:
+                if self._browser_job_runner is not None:
+                    created = self._browser_job_runner(job, engine=self._browser_engine)
+                else:
+                    created = run_browser_job(job, engine=self._browser_engine)
+                if hasattr(created, "__await__"):
+                    return await asyncio.wait_for(created, timeout=timeout)
+                return created
+            except SafeToolError as exc:
+                raise SafeToolError(
+                    _redact_finding_text(str(exc))[:2000],
+                    code=exc.code,
+                    status=exc.status,
+                ) from exc
+            except ToolSafetyError as exc:
+                raise SafeToolError(
+                    _redact_finding_text(str(exc))[:2000],
+                    code="safety_denied",
+                    status=403,
+                ) from exc
+            except asyncio.TimeoutError as exc:
+                raise SafeToolError("browser job timed out", code="timeout", status=504) from exc
+            except EngineUnavailableError as exc:
+                raise SafeToolError(
+                    _redact_finding_text(f"browser engine unavailable: {exc}")[:2000],
+                    code="unavailable",
+                    status=503,
+                ) from exc
+            except EngineError as exc:
+                raise SafeToolError(
+                    _redact_finding_text(f"browser engine error: {exc}")[:2000],
+                    code="browser_engine_error",
+                    status=502,
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - never leak raw browser errors/secrets
+                raise SafeToolError(
+                    _redact_finding_text(f"{type(exc).__name__}: {exc}")[:2000],
+                    code="tool_error",
+                    status=500,
+                ) from exc
+
+        result = self._run_coro_sync(_invoke)
+        if not isinstance(result, (BrowserJobResult, Mapping)):
+            raise SafeToolError(
+                "browser job returned an unsupported result type",
+                code="sdk_error",
+                status=500,
+            )
+
+        is_mapping = isinstance(result, Mapping)
+
+        def _field(name: str, default: Any = None) -> Any:
+            if is_mapping:
+                return result.get(name, default)
+            return getattr(result, name, default)
+
+        try:
+            page_status = int(_field("status", 0) or 0)
+        except (TypeError, ValueError):
+            page_status = 0
+
+        out_url = _redact_finding_text(clean_url)[:MAX_URL_LENGTH]
+        raw_final_url = str(_field("final_url", "") or clean_url)
+        out_final_url = _redact_finding_text(raw_final_url)[:MAX_URL_LENGTH]
+
+        truncated = False
+        raw_text = _redact_finding_text(str(_field("raw_text", "") or ""))
+        if len(raw_text) > MAX_BROWSER_TEXT_CHARS:
+            raw_text = raw_text[:MAX_BROWSER_TEXT_CHARS]
+            truncated = True
+        html_excerpt = _redact_finding_text(str(_field("html_excerpt", "") or ""))
+        if len(html_excerpt) > 2000:
+            html_excerpt = html_excerpt[:2000]
+            truncated = True
+        title = _redact_finding_text(str(_field("title", "") or ""))
+        if len(title) > MAX_BROWSER_TITLE_CHARS:
+            title = title[:MAX_BROWSER_TITLE_CHARS]
+            truncated = True
+        engine_used = _redact_finding_text(str(_field("engine_used", "") or ""))[:200]
+        error_text = _redact_finding_text(str(_field("error", "") or ""))
+        if len(error_text) > 2000:
+            error_text = error_text[:2000]
+            truncated = True
+
+        raw_endpoints = _field("endpoints", ()) or ()
+        if isinstance(raw_endpoints, (str, bytes)) or not isinstance(raw_endpoints, (list, tuple)):
+            raw_endpoints = ()
+        endpoints: list[str] = []
+        endpoints_truncated = False
+        for idx, endpoint in enumerate(raw_endpoints):
+            if idx >= MAX_BROWSER_ENDPOINTS:
+                endpoints_truncated = True
+                truncated = True
+                break
+            text = _redact_finding_text(str(endpoint))
+            if len(text) > MAX_BROWSER_ENDPOINT_CHARS:
+                text = text[:MAX_BROWSER_ENDPOINT_CHARS]
+                truncated = True
+            endpoints.append(text)
+
+        dom_summary, dom_truncated = _bounded_browser_mapping(_field("dom_summary", {}))
+        sink_findings, sink_truncated = _bounded_browser_mapping(_field("sink_findings", {}))
+        truncated = truncated or dom_truncated or sink_truncated
+
+        raw_events = _field("audit_events", ()) or ()
+        if isinstance(raw_events, (str, bytes)) or not isinstance(raw_events, (list, tuple)):
+            raw_events = ()
+        audit_events: list[Any] = []
+        audit_events_truncated = False
+        for idx, event in enumerate(raw_events):
+            if idx >= MAX_BROWSER_AUDIT_EVENTS:
+                audit_events_truncated = True
+                truncated = True
+                break
+            bounded_event, event_truncated = _bounded_redacted_value(
+                event,
+                max_str=500,
+                max_items=20,
+                max_depth=4,
+            )
+            audit_events.append(bounded_event)
+            if event_truncated:
+                truncated = True
+
+        raw_blocker = _field("blocker", None)
+        blocker: dict[str, Any] = {}
+        if raw_blocker is not None:
+            bounded_blocker, blocker_truncated = _bounded_redacted_value(
+                raw_blocker,
+                max_str=1000,
+                max_items=20,
+                max_depth=4,
+            )
+            if isinstance(bounded_blocker, Mapping):
+                blocker = dict(bounded_blocker)
+            else:
+                blocker = {"value": bounded_blocker}
+            if blocker_truncated:
+                truncated = True
+
+        ok = bool(_field("ok", False)) and not blocker
+        if not ok:
+            blocker_kind = str(blocker.get("kind") or "") if blocker else ""
+            if not blocker_kind:
+                blocker_kind = "browser_job_failed"
+            error_status = self._browser_error_status(blocker_kind)
+            return {
+                "ok": False,
+                "tool": "browser_job",
+                "action": clean_action,
+                "mode": clean_mode,
+                "url": out_url,
+                "final_url": out_final_url,
+                "status": error_status,
+                "page_status": page_status,
+                "code": blocker_kind,
+                "error": error_text or f"browser job failed: {blocker_kind}",
+                "blocker": blocker,
+                "title": title,
+                "raw_text": raw_text,
+                "html_excerpt": html_excerpt,
+                "audit_events": audit_events,
+                "audit_events_count": len(audit_events),
+                "audit_events_truncated": audit_events_truncated,
+                "engine_used": engine_used,
+                "truncated": truncated,
+            }
+
+        return {
+            "ok": True,
+            "tool": "browser_job",
+            "action": clean_action,
+            "mode": clean_mode,
+            "url": out_url,
+            "final_url": out_final_url,
+            "status": page_status,
+            "status_code": page_status,
+            "title": title,
+            "raw_text": raw_text,
+            "html_excerpt": html_excerpt,
+            "endpoints": endpoints,
+            "endpoints_count": len(endpoints),
+            "endpoints_truncated": endpoints_truncated,
+            "dom_summary": dom_summary,
+            "sink_findings": sink_findings,
+            "audit_events": audit_events,
+            "audit_events_count": len(audit_events),
+            "audit_events_truncated": audit_events_truncated,
+            "engine_used": engine_used,
+            "truncated": truncated,
+        }
 
     # ------------------------------------------------------------------
     # Active SDK tools
@@ -2230,6 +3504,38 @@ class SafeTypedTools:
             **kwargs,
         )
 
+    def stateful_scenario(
+        self,
+        scenario: Any = None,
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "stateful_scenario",
+            self._impl_stateful_scenario,
+            scenario=scenario,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+
+    def browser_job(
+        self,
+        url: Any = None,
+        action: Any = "inspect_dom",
+        mode: Any = "inspect_and_draft",
+        timeout_seconds: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._call_impl(
+            "browser_job",
+            self._impl_browser_job,
+            url=url,
+            action=action,
+            mode=mode,
+            timeout_seconds=timeout_seconds,
+            **kwargs,
+        )
+
     def list_files(
         self,
         path: Any = ".",
@@ -2584,6 +3890,79 @@ SAFE_TYPED_TOOL_DEFINITIONS: tuple[ToolDef, ...] = (
         },
     ),
     ToolDef(
+        name="stateful_scenario",
+        description=(
+            "Run a bounded deterministic stateful multi-step/parallel HTTP scenario against an "
+            "in-scope https:// target through the active-grant loopback proxy and safe-harbor "
+            "headers. Requires a valid owner active grant and scope authorization; mutating "
+            "methods require explicit grant and scope permission, redirects are refused, and "
+            "secrets/cookies/evidence are redacted with bounded output."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "scenario": {
+                    "type": "object",
+                    "description": (
+                        "Bounded scenario object (base_url, identities, variables, allowed_methods, "
+                        "steps/parallel requests, extracts, assertions). Validated fail-closed by "
+                        "the deterministic scenario engine; values and response evidence are never returned."
+                    ),
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": MIN_STATEFUL_TIMEOUT_SECONDS,
+                    "maximum": MAX_STATEFUL_TIMEOUT_SECONDS,
+                    "description": "Optional bounded per-request/scenario timeout in seconds (0.1..30).",
+                },
+            },
+            "required": ["scenario"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
+        name="browser_job",
+        description=(
+            "Run a bounded read-only scoped browser job against an in-scope https:// URL through the "
+            "active-grant loopback proxy and scope interceptor. Supports extract_policy, collect_endpoints, "
+            "inspect_dom, and verify_client_sink actions in inspect_and_draft, scout, or active_test modes. "
+            "submit mode, stage_submission_draft, custom scripts/sink expressions, and form posting are "
+            "unavailable. Requires a valid owner active grant and scope authorization."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "In-scope absolute https:// URL."},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "extract_policy",
+                        "collect_endpoints",
+                        "inspect_dom",
+                        "verify_client_sink",
+                    ],
+                    "default": "inspect_dom",
+                    "description": "Built-in read-only browser action (default inspect_dom).",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["inspect_and_draft", "scout", "active_test"],
+                    "default": "inspect_and_draft",
+                    "description": "Scoped browser mode (submit mode is not permitted).",
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "minimum": MIN_BROWSER_TIMEOUT_SECONDS,
+                    "maximum": MAX_BROWSER_TIMEOUT_SECONDS,
+                    "default": DEFAULT_BROWSER_TIMEOUT_SECONDS,
+                    "description": "Optional bounded browser job timeout in seconds (default 20, max 60).",
+                },
+            },
+            "required": ["url"],
+            "additionalProperties": False,
+        },
+    ),
+    ToolDef(
         name="list_files",
         description=(
             "List contained files/directories under case_dir/workspace with optional glob filtering "
@@ -2662,10 +4041,20 @@ SAFE_TYPED_TOOL_DEFINITIONS: tuple[ToolDef, ...] = (
 _TOOL_NAMES = frozenset(d.name for d in SAFE_TYPED_TOOL_DEFINITIONS)
 
 __all__ = [
+    "BROWSER_JOB_ACTIONS",
+    "BROWSER_JOB_MODES",
+    "MAX_BROWSER_AUDIT_EVENTS",
+    "MAX_BROWSER_ENDPOINTS",
+    "MAX_BROWSER_ENDPOINT_CHARS",
+    "MAX_BROWSER_TEXT_CHARS",
+    "MAX_BROWSER_TIMEOUT_SECONDS",
     "MAX_HTTP_BODY_BYTES",
     "MAX_HTTP_RESPONSE_BYTES",
     "MAX_LIST_RESULTS",
+    "MAX_STATEFUL_REPORT_CHARS",
+    "MAX_STATEFUL_TIMEOUT_SECONDS",
     "MAX_WRITE_BYTES",
+    "MIN_STATEFUL_TIMEOUT_SECONDS",
     "SAFE_TYPED_TOOL_DEFINITIONS",
     "SafeToolError",
     "SafeTypedTools",
