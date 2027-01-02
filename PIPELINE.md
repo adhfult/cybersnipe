@@ -41,10 +41,19 @@ is role discipline audited by the independent reviewer and the owner.
 ## Storage, board binding, and workspace
 
 - **Canonical keys:** Every program, scope, case, active grant (`state/active-testing/<platform>__<handle>.json`),
-  and approval uses canonical `platform:handle` (supported platforms: `hackerone`, `bugcrowd`,
+  persistent blanket approval (`state/active-testing/BLANKET_APPROVAL.json`), and approval uses canonical `platform:handle` (supported platforms: `hackerone`, `bugcrowd`,
   `intigriti`, `yeswehack`, `huntr`, `immunefi`, `hackenproof`, `direct_vendor`). Legacy
   `scope.json` without `platform` defaults to `hackerone` ONLY when `program_url` host is
   `hackerone.com`/`www.hackerone.com`, otherwise fails closed.
+- **Active-testing approval:** The owner may grant persistent blanket approval in
+  `state/active-testing/BLANKET_APPROVAL.json` (no expiry, covering future live targets,
+  immediately revocable by deletion, `owner_approved: false`, `revoked: true`, or
+  `revoked_at`). Derived persistent grants must carry `persistent: true` and
+  `approval_source`/`blanket_approval` = `BLANKET_APPROVAL.json` and are revalidated
+  against the live file on every load/request. Legacy expiring grants bounded by
+  `AUTHORIZATION.json` (`<=72h`) work only when no blanket file exists; an invalid or
+  revoked blanket file fails closed. Public report submission is never blanket-approved
+  and still requires independent review plus explicit per-report owner approval.
 - **Dedicated board & DB binding (`PRAGMA database_list`):** Both `core/store.py` (`Store.verify_binding`)
   and `security/board_store.py` / `scripts/handoff_guard.py` (`bug-bounty` board only) prove from
   the open SQLite connection via `PRAGMA database_list` that the connection is bound to the exact

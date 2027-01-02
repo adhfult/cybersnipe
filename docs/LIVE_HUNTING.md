@@ -17,8 +17,14 @@ or running preflight.
 
 > Real-target testing requires your own written authorization/owner approval
 > for every target, plus fresh verified scope and (when active testing is
-> requested) a valid owner-approved active-testing grant. A green preflight is
-> necessary, not permission by itself.
+> requested) a valid owner-approved active-testing grant. The owner may grant
+> active testing through the expiring per-program path or a persistent blanket
+> approval at `state/active-testing/BLANKET_APPROVAL.json`: one blanket approval
+> covers future live targets selected by the pipeline without re-approval or
+> expiry, and remains immediately revocable. Public report submission is never
+> covered by that blanket and still requires independent review plus explicit
+> per-report owner approval. A green preflight is necessary, not permission by
+> itself.
 
 ## Desktop Go-live readiness
 
@@ -31,13 +37,32 @@ writes files or contacts a target.
 **What authorized target / scope means.** A scope is the program's written
 permission and its exact asset list: one verified program, fresh (24 hours or
 less), active, cash-paying with policy evidence, and explicit in-scope hosts
-and paths. An *active-testing grant* (under `state/active-testing/`, bounded by
-the standing `AUTHORIZATION.json` ceiling to 72 hours or less) is the owner's
-explicit approval for active HTTP/browser testing against those exact assets.
+and paths. An *active-testing grant* (under `state/active-testing/`) is the
+owner's explicit approval for active HTTP/browser testing against those exact
+assets. Two grant paths exist:
+
+- **Persistent blanket approval (recommended):** the owner writes
+  `state/active-testing/BLANKET_APPROVAL.json` with `owner_approved: true`,
+  `persistent: true`, `approved_at` (or `granted_at`),
+  `max_requests_per_second` in `(0, 1]`, `default_methods` (no `CONNECT`), and
+  optional `allowed_programs`. It has **no `expires_at` and no 72-hour cap**:
+  one approval covers future live targets selected by the pipeline without
+  re-approval or expiry. Derived per-program grants carry `persistent: true`,
+  `approval_source`/`blanket_approval` = `BLANKET_APPROVAL.json`, and are
+  revalidated against the live blanket file on every load and request. Revoke
+  immediately by deleting `BLANKET_APPROVAL.json` or setting
+  `owner_approved: false`, `revoked: true`, or `revoked_at`.
+- **Legacy expiring grants:** `state/active-testing/AUTHORIZATION.json` plus
+  per-program `<platform>__<handle>.json` files bounded to 72 hours or less.
+  This path remains backward-compatible only when no `BLANKET_APPROVAL.json`
+  exists; if a blanket file exists but is invalid or revoked, every grant
+  check fails closed instead of falling back.
+
 Requests still go through the loopback scope proxy and per-request fail-closed
-checks. Missing, stale, expired, ambiguous or non-paying scope, a missing or
-mismatched grant, or a missing proxy remains blocked. The provider's bug
-bounty policy, a lab fixture, or a green checklist is not permission by itself.
+checks. Missing, stale, expired, ambiguous or non-paying scope, a missing,
+mismatched or revoked grant, or a missing proxy remains blocked. The provider's
+bug bounty policy, a lab fixture, or a green checklist is not permission by
+itself. The persistent blanket never approves public report submission.
 
 The **Live hunting opt-in** area starts with two convenience selections checked
 (active online testing and continuous scheduling); they are *not* enabled
@@ -128,9 +153,12 @@ dict forms; `go-live` maps to `enable_live_hunting` with
   policy-evidenced, and carry exact `eligible_http_assets`.
 - **Active-testing grant**: required when active testing is requested (config
   flag or `allow_active_testing: true` in scope). Validated read-only via
-  `security.active_grant` rules: owner-approved, unexpired (<=72h lifetime),
-  matching `program_key`/platform, hosts and exact assets covered by scope.
-  Preflight never creates, edits, or approves a grant.
+  `security.active_grant` rules against the live blanket file: a valid
+  persistent `BLANKET_APPROVAL.json` allows owner-approved persistent grants
+  with no expiry; otherwise the legacy expiring path requires `<=72h`
+  lifetime. In both cases matching `program_key`/platform, hosts, exact assets,
+  methods and rate limits must be covered by a fresh active scope. Preflight
+  never creates, edits, or approves a grant.
 - **Loopback scope proxy**: configured proxy/egress settings are loopback
   scope-proxy only; the per-case `proxy.sock` exists on disk inside an exclusive
   private directory. Preflight never connects to or health-checks the socket.
@@ -166,7 +194,8 @@ The readiness guide returns a JSON-safe dict with:
 - `steps` (ordered remediation strings) and structured `next_steps`, ending
   with the explicit enable/acknowledgement reminder;
 - `paths` and `paths_checked`: workspace config/state/marker/audit, scope
-  candidates, active-testing grant path, and expected proxy socket path;
+  candidates, active-testing grant path, persistent blanket approval path
+  (`state/active-testing/BLANKET_APPROVAL.json`) and expected proxy socket path;
 - `active_testing`, `active_testing_requested`,
   `active_testing_requires_grant` (`grant_required`), reflecting whether active
   testing (explicitly or via the scope/config) requires a valid
@@ -244,14 +273,19 @@ pipeline:
 
 It removes `state/scout_dispatch.enabled` safely, appends a `disable` audit
 record, and is idempotent (`changed: false` when already safe). For immediate
-containment, also stop any running per-case scope proxy and remove or replace
-the owner grant file under `state/active-testing/` and active scope if needed.
-The audit log remains as a record of opt-in/opt-out.
+containment, also stop any running per-case scope proxy and revoke active
+testing: delete `state/active-testing/BLANKET_APPROVAL.json` (or set
+`owner_approved: false`, `revoked: true`, or `revoked_at`) and remove or replace
+any per-program grant file and active scope if needed. Persistent grants are
+revalidated against the live blanket file on every load/request, so revocation
+takes effect without waiting for a grant file to expire. The audit log remains
+as a record of opt-in/opt-out.
 
 ## What live hunting never does
 
 - Never submits a report autonomously. Public submission still requires
-  independent review plus explicit per-report owner approval.
+  independent review plus explicit per-report owner approval; a persistent
+  blanket approval for live hunting is never a submission approval.
 - Never creates, edits, or approves an active-testing grant or authorization.
 - Never bypasses `scope_guard`, the scope proxy, exact asset allowlists, rate
   limits, or the dispatch gate.

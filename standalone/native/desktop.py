@@ -3377,6 +3377,8 @@ class Desktop:
                    "Safe workspace defaults stay off until you explicitly acknowledge authorization and "
                    "press Enable. Enabling updates pipeline config and the dispatch marker through the "
                    "audited helper; it never creates scopes, grants, proxies or owner approval. "
+                   "Persistent blanket approval (BLANKET_APPROVAL.json) has no expiry and is revoked "
+                   "immediately by deleting it, setting owner_approved: false, or setting revoked: true. "
                    "Public report submission always needs independent review and per-report approval.",
                    13, self.muted, justify="left", wraplength=760).pack(anchor="w", pady=(0, 8))
         if result_summary:
@@ -3399,13 +3401,13 @@ class Desktop:
         })
         self._checkbox(
             opt_card,
-            "Evaluate readiness for active online testing (requires a matching owner-approved grant)",
+            "Evaluate readiness for active online testing (requires a matching owner-approved grant or persistent BLANKET_APPROVAL.json)",
             active_eval_var, wraplength=740,
             command=lambda: self._go_live_option_changed("active_eval"),
         ).pack(anchor="w", pady=(2, 0))
         self._checkbox(
             opt_card,
-            "Turn on active online testing by default when enabled (still requires a valid grant)",
+            "Turn on active online testing by default when enabled (still requires a valid grant or persistent blanket approval)",
             opt_active_var, wraplength=740,
             command=lambda: self._go_live_option_changed("opt_in_active"),
         ).pack(anchor="w", pady=(6, 0))

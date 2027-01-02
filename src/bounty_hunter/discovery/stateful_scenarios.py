@@ -31,6 +31,7 @@ from bounty_hunter.discovery.protocol_scanner import (
     _merge_safe_headers,
 )
 from bounty_hunter.intel._http import Fetcher
+from bounty_hunter.security import active_grant
 from bounty_hunter.security.scope_guard import (
     MAX_QUERY_LEN,
     MIN_INTERVAL,
@@ -1304,7 +1305,11 @@ class _StatefulScenarioEngineBase:
 
     @staticmethod
     def _validate_grant_doc(
-        raw: Mapping[str, Any], program: Optional[ProgramDetail], *, now: datetime
+        raw: Mapping[str, Any],
+        program: Optional[ProgramDetail],
+        *,
+        now: datetime,
+        workspace: Any = ".",
     ) -> dict[str, Any]:
         grant = _require_mapping(raw, "grant")
         if grant.get("owner_approved") is not True:
@@ -1313,15 +1318,43 @@ class _StatefulScenarioEngineBase:
         if not isinstance(evidence, str) or not evidence.strip():
             raise ToolSafetyError("grant must quote policy_evidence")
         granted_at = _parse_stamp(grant.get("granted_at"), "grant.granted_at")
-        expires_at = _parse_stamp(grant.get("expires_at"), "grant.expires_at")
-        if expires_at <= granted_at:
-            raise ToolSafetyError("grant expiry must be after granted_at")
-        if expires_at - granted_at > MAX_GRANT_AGE:
-            raise ToolSafetyError("grant lifetime exceeds 72h maximum")
-        if now >= expires_at:
-            raise ToolSafetyError("grant is expired")
-        if (granted_at - now) > timedelta(minutes=5):
-            raise ToolSafetyError("grant is dated in the future")
+        has_persistent_marker = (
+            grant.get("persistent") is True
+            or grant.get("approval_source") is not None
+            or grant.get("blanket_approval") is not None
+        )
+        persistent = False
+        if "expires_at" in grant:
+            if has_persistent_marker:
+                raise ToolSafetyError(
+                    "grant cannot mix expires_at with persistent/blanket approval markers"
+                )
+            if active_grant.blanket_approval_present(workspace):
+                raise ToolSafetyError(
+                    "persistent blanket approval is active; expiring grant fallback is disabled"
+                )
+            expires_at = _parse_stamp(grant.get("expires_at"), "grant.expires_at")
+            if expires_at <= granted_at:
+                raise ToolSafetyError("grant expiry must be after granted_at")
+            if expires_at - granted_at > MAX_GRANT_AGE:
+                raise ToolSafetyError("grant lifetime exceeds 72h maximum")
+            if now >= expires_at:
+                raise ToolSafetyError("grant is expired")
+            if (granted_at - now) > timedelta(minutes=5):
+                raise ToolSafetyError("grant is dated in the future")
+        else:
+            persistent = True
+            if grant.get("persistent") is not True:
+                raise ToolSafetyError("persistent grant must carry persistent: true")
+            if (
+                grant.get("approval_source") != active_grant.BLANKET_APPROVAL_NAME
+                and grant.get("blanket_approval") != active_grant.BLANKET_APPROVAL_NAME
+            ):
+                raise ToolSafetyError(
+                    f"persistent grant must reference {active_grant.BLANKET_APPROVAL_NAME}"
+                )
+            if (granted_at - now) > timedelta(minutes=5):
+                raise ToolSafetyError("grant is dated in the future")
         if program is not None:
             raw_key = grant.get("program_key")
             if raw_key is not None:
@@ -1405,6 +1438,18 @@ class _StatefulScenarioEngineBase:
         if not any(asset["bounty_eligible"] for asset in assets):
             raise ToolSafetyError("at least one grant asset must be bounty_eligible")
         rate_limits = grant.get("rate_limits")
+        if persistent:
+            try:
+                checked = active_grant.validate_persistent_grant(
+                    grant,
+                    workspace=workspace,
+                    program_key=program.program_key if program is not None else None,
+                    now=now,
+                    assets=assets,
+                )
+            except active_grant.GrantError as exc:
+                raise ToolSafetyError(f"grant invalid: {exc}") from exc
+            rate_limits = checked["rate_limits"]
         interval = 0.0
         if isinstance(rate_limits, Mapping):
             rps = rate_limits.get("requests_per_second")
@@ -1976,6 +2021,7 @@ class StatefulScenarioEngine(_StatefulScenarioEngineBase):
         grant: Optional[Mapping[str, Any]] = None,
         authorization: Optional[ActiveGrantConfig] = None,
         now: Optional[datetime] = None,
+        workspace: Any = ".",
     ) -> dict[str, Any]:
         """Execute a strictly validated scenario and return a deterministic report."""
         plan = parse_scenario(scenario)
@@ -1991,7 +2037,11 @@ class StatefulScenarioEngine(_StatefulScenarioEngineBase):
         if authorization is not None and not isinstance(authorization, ActiveGrantConfig):
             raise ToolSafetyError("authorization must be an ActiveGrantConfig")
         grant_doc = (
-            self._validate_grant_doc(grant, program, now=current) if grant is not None else None
+            self._validate_grant_doc(
+                grant, program, now=current, workspace=workspace
+            )
+            if grant is not None
+            else None
         )
         self._preflight(
             plan,

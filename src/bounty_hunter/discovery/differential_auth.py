@@ -1936,9 +1936,15 @@ class DifferentialAuthHarness:
 
     @staticmethod
     def _validate_grant_doc(
-        raw: Mapping[str, Any], program: Optional[ProgramDetail], *, now: datetime
+        raw: Mapping[str, Any],
+        program: Optional[ProgramDetail],
+        *,
+        now: datetime,
+        workspace: Any = ".",
     ) -> dict[str, Any]:
-        return StatefulScenarioEngine._validate_grant_doc(raw, program, now=now)
+        return StatefulScenarioEngine._validate_grant_doc(
+            raw, program, now=now, workspace=workspace
+        )
 
     @staticmethod
     def _authorize_target(
@@ -2056,6 +2062,7 @@ class DifferentialAuthHarness:
         identities: Optional[Mapping[str, Any]] = None,
         authorization: Optional[ActiveGrantConfig] = None,
         now: Optional[datetime] = None,
+        workspace: Any = ".",
     ) -> dict[str, Any]:
         """Execute a bounded differential-authorization plan and return a report."""
         return _run_harness(
@@ -2066,6 +2073,7 @@ class DifferentialAuthHarness:
             identities=identities,
             authorization=authorization,
             now=now,
+            workspace=workspace,
         )
 
 
@@ -2186,6 +2194,7 @@ def _run_harness(
     identities: Optional[Mapping[str, Any]],
     authorization: Optional[ActiveGrantConfig],
     now: Optional[datetime],
+    workspace: Any = ".",
 ) -> dict[str, Any]:
     tip = parse_tip(tip_raw)
     current = now or datetime.now(timezone.utc)
@@ -2198,7 +2207,9 @@ def _run_harness(
         raise ToolSafetyError("differential auth requires an owner-approved active-testing grant")
     if not isinstance(grant, Mapping):
         raise ToolSafetyError("grant must be an object")
-    grant_doc = harness._validate_grant_doc(grant, program, now=current)
+    grant_doc = harness._validate_grant_doc(
+        grant, program, now=current, workspace=workspace
+    )
     if authorization is not None and not isinstance(authorization, ActiveGrantConfig):
         raise ToolSafetyError("authorization must be an ActiveGrantConfig")
 
@@ -2831,6 +2842,7 @@ def run_differential_auth(
     proxy_url: str = "",
     safe_harbor_headers: Optional[Mapping[str, str]] = None,
     throttle_seconds: float = 0.0,
+    workspace: Any = ".",
 ) -> dict[str, Any]:
     """Convenience entry point that builds a harness and runs one differential plan."""
     harness = DifferentialAuthHarness(
@@ -2846,6 +2858,7 @@ def run_differential_auth(
         identities=identities,
         authorization=authorization,
         now=now,
+        workspace=workspace,
     )
 
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add persistent blanket live-hunting approval at
+  `state/active-testing/BLANKET_APPROVAL.json`: one owner approval covers
+  future live targets without re-approval or expiry, while every load/request
+  revalidates derived persistent grants against the live file so deletion,
+  `owner_approved: false`, `revoked: true`, or `revoked_at` revokes immediately.
+  Keep the legacy `AUTHORIZATION.json` + per-program expiring grant path only
+  when no blanket file exists; an invalid/revoked blanket file fails closed.
+  Keep fresh scope, exact asset/proxy/rate/method/safe-harbor checks and
+  independent-review plus per-report owner approval for public submission
+  unchanged.
 - Add a desktop **Go live** readiness page that explains authorized
   target/scope in plain language, shows the exact read-only/zero-network
   preflight blockers, warnings and next steps, and exposes explicit live

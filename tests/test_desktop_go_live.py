@@ -134,6 +134,27 @@ def _write_grant(workspace: Path) -> Path:
     return path
 
 
+def _write_persistent_blanket(workspace: Path, *, revoked: bool = False) -> Path:
+    now = _now()
+    path = workspace / "state" / "active-testing" / "BLANKET_APPROVAL.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "owner_approved": not revoked,
+                "persistent": True,
+                "approved_at": (now - timedelta(hours=1)).isoformat(),
+                "max_requests_per_second": 0.5,
+                "allowed_programs": ["hackerone:acme"],
+                "default_methods": ["GET", "HEAD"],
+                **({"revoked": True} if revoked else {}),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def _write_proxy_socket(workspace: Path) -> Path:
     from bounty_hunter.security import proxy_manager
 
@@ -597,3 +618,58 @@ def test_go_live_evaluation_toggle_refreshes_readiness_without_writes(
     assert app._go_live_widgets["active_eval"].get() is True
     assert app._go_live_widgets["overview"]["active_testing_evaluated"] is True
     assert _snapshot(ws) == before
+
+
+def test_go_live_page_shows_persistent_blanket_approval_and_revocation(
+    short_tmp, desktop_factory
+):
+    make, desktop = desktop_factory
+    ws = short_tmp / "ws"
+    _write_config(ws)
+    _write_scope(ws, active=True)
+    _write_proxy_socket(ws)
+    blanket = _write_persistent_blanket(ws)
+
+    guide = desktop.Desktop._read_go_live(ws, active_testing=True)
+    assert guide["ready"] is True
+    assert guide["paths"]["blanket_approval"] == str(blanket)
+    assert guide["paths"]["blanket_approval_present"] is True
+    assert "BLANKET_APPROVAL.json" in guide["owner_approval_reminder"]
+    assert "revoke" in guide["owner_approval_reminder"].lower()
+
+    status = {
+        "initialized": True,
+        "controls": _controls(),
+        "go_live": guide,
+    }
+    root, app, errors = make(ws)
+    before = _snapshot(ws)
+    app.status = status
+    app._show_page("go-live")
+    root.update()
+
+    assert not errors
+    assert app._go_live_widgets["overview"]["ready"] is True
+    assert app._go_live_can_enable() is False
+    texts = _texts(app.panel)
+    assert any("persistent blanket approval" in text.lower() for text in texts)
+    assert any("BLANKET_APPROVAL.json" in text for text in texts)
+    assert _snapshot(ws) == before
+
+    # Revocation takes effect on the next read-only refresh, without page writes.
+    _write_persistent_blanket(ws, revoked=True)
+    revoked_guide = desktop.Desktop._read_go_live(ws, active_testing=True)
+    assert revoked_guide["ready"] is False
+    assert any(
+        "blanket approval" in str(check.get("remediation", "")).lower()
+        or "BLANKET_APPROVAL.json" in str(check.get("remediation", ""))
+        for check in revoked_guide["preflight"]["checks"]
+    )
+    assert any("BLANKET_APPROVAL.json" in step for step in revoked_guide["steps"])
+    status["go_live"] = revoked_guide
+    app.status = status
+    app._drawn_page = "health"
+    app._show_page("go-live")
+    root.update()
+    assert not errors
+    assert app._go_live_widgets["overview"]["ready"] is False

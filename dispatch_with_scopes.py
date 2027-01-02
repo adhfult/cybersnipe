@@ -133,7 +133,11 @@ def script_handoff(name: str, workspace=None):
         if str(program.get('handle') or '').lower() == handle.lower():
             repos = list(program.get('repos') or [])
             break
-    if not repos and not active_testing_grant.has_grant(handle, workspace=ws):
+    if (
+        not repos
+        and not active_testing_grant.has_grant(handle, workspace=ws)
+        and not active_testing_grant.blanket_allows_program(handle, workspace=ws)
+    ):
         return None
     assets = [{'url': f'https://github.com/{repo}', 'ref': 'HEAD'} for repo in repos[:20]]
     selected = {

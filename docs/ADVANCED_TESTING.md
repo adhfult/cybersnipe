@@ -53,7 +53,7 @@ Related docs: [autonomy](AUTONOMY.md), [guided live hunting](LIVE_HUNTING.md),
 | False-positive ledger | Bounded, private, atomic, redacted workspace memory of killed false positives with reason/category/fingerprint | Workspace-local only | No secrets; used for repeat/similar detection before promotion | Killed false-positive reason and prior-kill references |
 | Isolated exploit lab | Local pinned source, mock, or disposable sandbox with no egress and synthetic data | Lab only; live validation additionally needs fresh scope + active grant + explicit owner approval | Never send custom payloads to live targets without exact authorization; deterministic oracle; cleanup | `lab_only` (or scoped live evidence only when explicitly authorized) |
 | Authorized source remediation | Clone, apply verified `fix.patch` + `fix-test/`, offline before/after tests, commit; dry-run default | Owner-approved remediation grant bound to finding, pinned SHA, paths, test command, expiry | PR-only via `cybersnipe/...` branch; push/PR require grant flags + `--apply`; never live target modification/injection | Redacted `remediation-report.json` with before/after results |
-| Active HTTP testing | Scoped requests through the scope proxy | Fresh scope + owner-approved per-program active-testing grant + standing `AUTHORIZATION.json` ceiling | Exact hosts/paths/methods, rate limits, no `CONNECT`, no automatic cross-scope redirects | Redacted proxy/audit evidence |
+| Active HTTP testing | Scoped requests through the scope proxy | Fresh scope + owner-approved active-testing grant: persistent blanket `BLANKET_APPROVAL.json` (no expiry, immediately revocable) or legacy per-program grant under the standing `AUTHORIZATION.json` ceiling (lifetime `<= 72h`) | Exact hosts/paths/methods, rate limits, no `CONNECT`, no automatic cross-scope redirects | Redacted proxy/audit evidence |
 
 ## Scenario runner protocol
 
@@ -403,9 +403,18 @@ bounty-hunter remediate --finding "$FINDING_DIR" --grant "$GRANT_JSON" --output 
 Once a fresh scope and an owner-approved active testing grant are loaded, the
 researcher runs online autonomously: it does not ask for per-request or
 per-test approval inside the grant envelope. The grant itself is the approval
-boundary, and every online tool still fails closed on missing/stale scope,
-missing grant, missing proxy, out-of-scope targets, disallowed methods, or rate
-limits. Public report submission remains the only separate owner gate.
+boundary. The owner can grant it with the legacy expiring per-program path
+(bounded by `state/active-testing/AUTHORIZATION.json` to 72 hours or less) or
+with persistent blanket approval at
+`state/active-testing/BLANKET_APPROVAL.json`, which covers future live targets
+without re-approval or expiry and remains immediately revocable. Persistent
+grants are revalidated against the live blanket file on every load and request;
+if a blanket file exists but is invalid or revoked, expiring fallback is
+disabled and every check fails closed. Every online tool still fails closed on
+missing/stale scope, missing or revoked grant, missing proxy, out-of-scope
+targets, disallowed methods, or rate limits. Public report submission remains
+the only separate owner gate and always requires independent review plus
+explicit per-report owner approval.
 
 The runtime wires deterministic helpers directly into that online loop rather
 than leaving them as local-only commands:
@@ -434,15 +443,25 @@ than leaving them as local-only commands:
 
 ## Required authorization grants
 
-Grants are narrow, expiring, owner-approved envelopes. Preflight and runbooks
-never create, edit, or approve them, and a green preflight is not permission by
-itself.
+Grants are owner-approved envelopes. The owner may use the legacy expiring
+path (standing `AUTHORIZATION.json` ceiling plus per-program grants with
+lifetime `<= 72h`) or the persistent blanket approval at
+`state/active-testing/BLANKET_APPROVAL.json`: one approval covers future live
+targets without re-approval or expiry and is revoked immediately by deleting
+the file or setting `owner_approved: false`, `revoked: true`, or `revoked_at`.
+Persistent derived grants carry `persistent: true` and
+`approval_source`/`blanket_approval` = `BLANKET_APPROVAL.json`, and are
+revalidated against the live blanket file on every load and request. If
+`BLANKET_APPROVAL.json` exists but is invalid or revoked, the expiring fallback
+fails closed. Preflight and runbooks never create, edit, or approve grants, and
+a green preflight is not permission by itself. A persistent blanket approval
+never authorizes public report submission.
 
 | Activity | Required authorization | Fail-closed behavior |
 |---|---|---|
 | Offline fixture/lab work and local static analysis | No target grant; must stay loopback/local with synthetic data | Non-loopback binding/connection is refused; no live claims |
 | Passive scoped read-only validation | Fresh verified scope (`<= 24h`, active, paying, exact eligible assets), proxy, dispatch gate when applicable | Stale, expired, paused, non-paying, or ambiguous scope refuses HTTP |
-| Active HTTP testing | Fresh scope plus owner-approved per-program grant under `state/active-testing/` and the standing `AUTHORIZATION.json` ceiling (lifetime `<= 72h`, exact hosts/paths/methods, rate limits, no `CONNECT`) | Missing/expired/mismatched grant falls back to refused active testing |
+| Active HTTP testing | Fresh scope plus owner-approved grant under `state/active-testing/`: persistent blanket `BLANKET_APPROVAL.json` (no expiry, immediately revocable) or legacy per-program grant under the standing `AUTHORIZATION.json` ceiling (lifetime `<= 72h`), with exact hosts/paths/methods, rate limits, no `CONNECT` | Missing/expired/revoked/mismatched grant falls back to refused active testing |
 | Browser `active_test` / state-changing or concurrent flows | Same active grant, with methods and explicit concurrency/state-change permission where required | Missing coverage blocks the action; redirects outside scope are refused |
 | Live exploit validation | Fresh scope + active grant covering exact target/method/path + explicit owner approval for the test plan | Any missing approval or coverage keeps the work lab-only |
 | Authorized source remediation | Owner-approved remediation grant bound to finding/pinned SHA/paths/tests/expiry; `--apply` for push/PR when grant flags allow | Invalid/expired/mismatched grant denies before clone/test; no live target contact |

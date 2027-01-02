@@ -519,9 +519,26 @@ class NativeHarness(AgentHarness):
                 program_key = f"{scope.get('platform')}:{scope.get('handle')}"
             if program_key:
                 try:
-                    from bounty_hunter.security.active_grant import load_grant
+                    from bounty_hunter.security import active_grant
 
-                    grant = load_grant(program_key, workspace=workspace)
+                    try:
+                        grant = active_grant.load_grant(program_key, workspace=workspace)
+                    except Exception:
+                        if not active_grant.blanket_approval_present(workspace):
+                            raise
+                        # A valid persistent BLANKET_APPROVAL.json covers new live
+                        # targets without a per-program grant file. Derive an
+                        # in-memory grant from the active scope and revalidate it
+                        # against the live blanket approval; revocation fails closed.
+                        blanket = active_grant.load_blanket_approval(workspace=workspace)
+                        candidate = active_grant.grant_from_scope(scope, blanket)
+                        active_grant.validate_persistent_grant(
+                            candidate,
+                            workspace=workspace,
+                            program_key=program_key,
+                            assets=candidate.get("eligible_http_assets"),
+                        )
+                        grant = candidate
                 except Exception:
                     grant = None
         proxy_url = str(meta.get("active_proxy_url") or "").strip()

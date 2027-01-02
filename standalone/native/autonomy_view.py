@@ -601,9 +601,12 @@ GO_LIVE_SCOPE_LINES = (
     "paths and excluded paths.",
     "Source-only work instead needs pinned source assets; it cannot test live HTTP "
     "targets or use active-testing methods.",
-    "Active online testing also needs an owner-approved, unexpired grant (72 hours "
-    "maximum) under state/active-testing/ matching the program, platform, hosts, "
-    "assets, methods and rate limits.",
+    "Active online testing also needs an owner-approved grant under state/active-testing/ "
+    "matching the program, platform, hosts, assets, methods and rate limits: either an "
+    "unexpired grant (72 hours maximum) or a persistent grant derived from "
+    "BLANKET_APPROVAL.json with no expiry. Revoke persistent blanket approval immediately "
+    "by deleting BLANKET_APPROVAL.json, setting owner_approved: false, or setting "
+    "revoked: true / revoked_at.",
     "A working loopback scope proxy socket and sandbox are required. Missing, "
     "stale, ambiguous, paused, non-paying or out-of-scope authorization fails closed.",
     "Public report submission is never automatic: every report still needs "
@@ -618,7 +621,7 @@ GO_LIVE_CHECK_LABELS = {
     "marker_consistency": "Dispatch marker",
     "scope": "Authorized scope",
     "active_grant": "Active-testing grant",
-    "active_grant_expiry": "Grant expiry",
+    "active_grant_expiry": "Grant or approval status",
     "proxy_config": "Scope proxy config",
     "proxy_socket": "Loopback proxy socket",
     "proxy_permissions": "Proxy directory permissions",
@@ -811,6 +814,11 @@ def go_live_paths(status, limit: int = 12) -> list[tuple[str, str]]:
         "Active-testing grant",
         "grant",
         "Not found — expected under state/active-testing/<platform>__<handle>.json",
+    )
+    add(
+        "Blanket approval",
+        "blanket_approval",
+        "Not found — optional persistent approval at state/active-testing/BLANKET_APPROVAL.json",
     )
     add("Pipeline config (YAML)", "config_yaml")
     add("Pipeline config (JSON)", "config_json")
