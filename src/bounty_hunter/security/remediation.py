@@ -32,7 +32,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
-from bounty_hunter.sandboxes import create_sandbox
 from bounty_hunter.sandboxes.base import (
     ExecutionSandbox,
     PreflightResult,
@@ -676,6 +675,8 @@ def _copy_test_files(repo: Path, target_dir: str, files: Mapping[str, bytes]) ->
 
 
 def _default_sandbox_factory(spec: SandboxSpec) -> ExecutionSandbox:
+    from bounty_hunter.sandboxes import create_sandbox
+
     return create_sandbox(spec, backend="bwrap")
 
 
@@ -1300,7 +1301,11 @@ class RemediationWorkflow:
             raise RemediationError("cannot write remediation report", stage="report") from exc
 
 
-def load_grant_file(path: Path | str) -> RemediationGrant:
+def load_grant_file(
+    path: Path | str,
+    *,
+    now: Optional[datetime] = None,
+) -> RemediationGrant:
     """Read a bounded regular grant JSON file (no symlinks) and validate it."""
     raw_path = Path(path)
     try:
@@ -1341,7 +1346,7 @@ def load_grant_file(path: Path | str) -> RemediationGrant:
         raw = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         raise RemediationError("remediation grant is not valid JSON") from exc
-    return RemediationGrant.from_mapping(raw)
+    return RemediationGrant.from_mapping(raw, now=now)
 
 
 __all__ = [

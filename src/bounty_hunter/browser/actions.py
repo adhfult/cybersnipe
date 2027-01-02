@@ -84,6 +84,43 @@ class BrowserJobResult:
     screenshot_b64: str = ""
     engine_used: str = ""
     error: str = ""
+    identity: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a bounded, secret-redacted JSON-safe evidence mapping."""
+        from bounty_hunter.browser.evidence import sanitize_session_evidence
+
+        blocker_dict = None
+        if self.blocker is not None:
+            blocker_dict = {
+                "kind": self.blocker.kind,
+                "reason": self.blocker.reason,
+                "url": self.blocker.url,
+                "marker": self.blocker.marker,
+                "details": dict(self.blocker.details),
+            }
+        return sanitize_session_evidence(
+            {
+                "ok": self.ok,
+                "action": self.action,
+                "url": self.url,
+                "final_url": self.final_url,
+                "status": self.status,
+                "raw_text": self.raw_text,
+                "title": self.title,
+                "html_excerpt": self.html_excerpt,
+                "endpoints": list(self.endpoints),
+                "dom_summary": dict(self.dom_summary),
+                "sink_findings": dict(self.sink_findings),
+                "staged_draft": dict(self.staged_draft),
+                "blocker": blocker_dict,
+                "audit_events": [dict(e) for e in self.audit_events],
+                "screenshot_b64": self.screenshot_b64,
+                "engine_used": self.engine_used,
+                "error": self.error,
+                "identity": self.identity,
+            }
+        )
 
 
 def _action_eval_js(job: BrowserJob) -> Optional[str]:

@@ -132,6 +132,12 @@ class GateResult:
     duplicate_ok: bool = False
     score: int = 0
     severity_cap: str = "info"
+    promotion_decision: str = ""
+    tip_evidence: dict[str, Any] = field(default_factory=dict)
+    false_positive_matches: list[dict[str, Any]] = field(default_factory=list)
+    cvss_score: float | None = None
+    cvss_severity: str = ""
+    cvss_vector: str = ""
 
     @property
     def cap(self) -> str:
@@ -371,6 +377,8 @@ def evaluate_finding(
     duplicate_check: Mapping[str, Any] | None = None,
     strict: bool = False,
     finding_dir: Path | str | None = None,
+    false_positive_ledger: Any = None,
+    workspace: Path | str | None = None,
 ) -> GateResult:
     """Deterministically gate a finding mapping and return a :class:`GateResult`."""
     if not isinstance(finding, Mapping) or not finding:
@@ -428,6 +436,97 @@ def evaluate_finding(
     dup = duplicate_check if duplicate_check is not None else finding.get("duplicate_check")
     duplicate_ok, dup_errors = _validate_duplicate_check(dup)
     errors.extend(dup_errors)
+
+    # --- optional structured tip evidence + known false-positive catalog ---
+    tip_normalized: dict[str, Any] = {}
+    false_positive_matches: list[dict[str, Any]] = []
+    ledger_obj: Any = false_positive_ledger
+    try:
+        from bounty_hunter.discovery.fp_ledger import (
+            FalsePositiveLedger,
+            extract_tip_evidence,
+            match_false_positive,
+            record_finding_false_positive,
+            tip_evidence_gate_errors,
+        )
+    except Exception as exc:  # noqa: BLE001 — fail closed, never hide import issues
+        errors.append(f"tip_evidence_error: failed to load tip evidence validator: {exc}")
+        FalsePositiveLedger = None  # type: ignore[assignment]
+        extract_tip_evidence = None  # type: ignore[assignment]
+        match_false_positive = None  # type: ignore[assignment]
+        record_finding_false_positive = None  # type: ignore[assignment]
+        tip_evidence_gate_errors = None  # type: ignore[assignment]
+
+    if extract_tip_evidence is not None:
+        tip_normalized, tip_errors = extract_tip_evidence(finding)
+        errors.extend(tip_errors)
+        if tip_normalized:
+            errors.extend(tip_evidence_gate_errors(tip_normalized, finding=finding))
+    promoted_from_status = finding.get("promotion_decision")
+    if not tip_normalized and isinstance(promoted_from_status, str):
+        # A bare top-level promotion decision without the structured tip packet
+        # is not enough to promote; existing findings without tip_evidence stay valid.
+        if promoted_from_status.strip().lower() == "reportable":
+            errors.append(
+                "tip_evidence_promotion_missing: promotion_decision='reportable' requires "
+                "a structured tip_evidence packet"
+            )
+
+    catalog_matches: list[dict[str, Any]] = []
+    if match_false_positive is not None:
+        catalog_matches = match_false_positive(finding)
+        false_positive_matches.extend(catalog_matches)
+        if catalog_matches:
+            ids = ", ".join(str(item.get("id") or "") for item in catalog_matches[:4])
+            first = catalog_matches[0]
+            errors.append(
+                f"known_false_positive: finding matches known false-positive pattern(s) "
+                f"{ids}: {first.get('title', '')} — {first.get('reason', '')}"
+            )
+
+    if FalsePositiveLedger is not None and ledger_obj is None and workspace is not None:
+        try:
+            ledger_obj = FalsePositiveLedger(workspace)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"false_positive_ledger_error: {exc}")
+            ledger_obj = None
+    elif FalsePositiveLedger is not None and isinstance(ledger_obj, (str, Path)):
+        try:
+            ledger_obj = FalsePositiveLedger(ledger_obj)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"false_positive_ledger_error: {exc}")
+            ledger_obj = None
+
+    if ledger_obj is not None and hasattr(ledger_obj, "lookup_matches"):
+        try:
+            prior_matches = ledger_obj.lookup_matches(finding, limit=5)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"false_positive_ledger_error: {exc}")
+            prior_matches = []
+        for prior in prior_matches:
+            entry = dict(prior)
+            entry["kind"] = "ledger"
+            false_positive_matches.append(entry)
+        if prior_matches:
+            top = prior_matches[0]
+            errors.append(
+                "known_false_positive_repeat: matches prior killed false positive "
+                f"{top.get('key', '')} ({top.get('match_reason', 'similar')}): "
+                f"{top.get('reason', '')}"
+            )
+        decision = str(tip_normalized.get("promotion_decision") or "")
+        if (
+            record_finding_false_positive is not None
+            and (decision == "killed_false_positive" or bool(catalog_matches))
+        ):
+            try:
+                record_finding_false_positive(
+                    ledger_obj,
+                    finding,
+                    catalog_matches=catalog_matches,
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"false_positive_ledger_error: {exc}")
 
     # --- severity allowlist (strict, no synonym coercion) -----------------
     sev_raw = finding.get("severity")
@@ -513,6 +612,59 @@ def evaluate_finding(
     else:
         effective_severity = "info"
 
+    # --- optional deterministic CVSS v3.1 rating --------------------------
+    cvss_score: float | None = None
+    cvss_severity = ""
+    cvss_vector_out = ""
+    cvss_present = any(
+        key in finding for key in ("cvss", "cvss_vector", "cvss_metrics")
+    )
+    if cvss_present:
+        try:
+            from bounty_hunter.security.cvss import (
+                evaluate_cvss,
+                severity_rank,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail closed on import problems
+            errors.append(f"invalid_cvss: failed to load CVSS evaluator: {exc}")
+        else:
+            try:
+                raw_cvss = finding.get("cvss")
+                vector = finding.get("cvss_vector")
+                metrics = finding.get("cvss_metrics")
+                if isinstance(raw_cvss, str) and vector is None:
+                    vector = raw_cvss
+                elif isinstance(raw_cvss, Mapping) and metrics is None:
+                    metrics = raw_cvss
+                elif raw_cvss is not None and vector is None and metrics is None:
+                    raise ValueError("cvss must be a vector string or metrics object")
+                capabilities = finding.get("cvss_capabilities", finding.get("capabilities"))
+                dubious = bool(
+                    finding.get("cvss_dubious") is True
+                    or str(tip_normalized.get("promotion_decision") or "") == "downgraded"
+                )
+                max_score = finding.get("cvss_max_score")
+                rating = evaluate_cvss(
+                    vector=vector,
+                    metrics=metrics,
+                    capabilities=capabilities,
+                    max_score=max_score,
+                    dubious=dubious,
+                )
+                cvss_score = float(rating["score"])
+                cvss_severity = str(rating["severity"])
+                cvss_vector_out = str(rating["vector"])
+                if severity_valid and severity_rank(cvss_severity) != _SEVERITY_RANK[effective_severity]:
+                    _warn_or_error(
+                        "cvss_severity_mismatch: computed CVSS severity "
+                        f"{cvss_severity!r} differs from effective severity {effective_severity!r}",
+                        errors,
+                        warnings,
+                        strict=strict,
+                    )
+            except ValueError as exc:
+                errors.append(f"invalid_cvss: {exc}")
+
     # --- lint warnings -----------------------------------------------------
     if _COUNT_CLAIM_RE.search(combined_impact) and not _DENOMINATOR_RE.search(
         " ".join([combined_impact, poc_text])
@@ -580,6 +732,12 @@ def evaluate_finding(
         duplicate_ok=duplicate_ok,
         score=score,
         severity_cap=cap_severity,
+        promotion_decision=str(tip_normalized.get("promotion_decision") or ""),
+        tip_evidence=dict(tip_normalized),
+        false_positive_matches=false_positive_matches,
+        cvss_score=cvss_score,
+        cvss_severity=cvss_severity,
+        cvss_vector=cvss_vector_out,
     )
 
 
@@ -700,11 +858,30 @@ def duplicate_scan(
     return matches
 
 
+def false_positive_scan(
+    finding: Mapping[str, Any],
+    *,
+    ledger: Any = None,
+    workspace: Path | str | None = None,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Return catalog and prior-ledger false-positive matches for *finding*.
+
+    Non-breaking companion to :func:`duplicate_scan`.
+    """
+    try:
+        from bounty_hunter.discovery.fp_ledger import false_positive_scan as _scan
+    except Exception:
+        return []
+    return _scan(finding, ledger=ledger, workspace=workspace, limit=limit)
+
+
 __all__ = [
     "GateResult",
     "SEVERITIES",
     "TIER_CAPS",
     "duplicate_scan",
     "evaluate_finding",
+    "false_positive_scan",
     "resolve_evidence_paths",
 ]

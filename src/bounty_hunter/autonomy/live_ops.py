@@ -2665,7 +2665,11 @@ def disable_live_hunting(
     }
 
 
-def live_status(workspace: Path | str) -> dict[str, Any]:
+def live_status(
+    workspace: Path | str,
+    *,
+    now: datetime | str | None = None,
+) -> dict[str, Any]:
     """Compact, JSON-safe live-hunting status summary (read-only)."""
     root = Path(workspace).expanduser()
     exists = False
@@ -2708,7 +2712,7 @@ def live_status(workspace: Path | str) -> dict[str, Any]:
         "next_steps": [],
     }
     try:
-        report = live_preflight(root)
+        report = live_preflight(root, now=now)
         preflight_summary = {
             "ready": bool(report.ready),
             "blockers": len(report.blockers),

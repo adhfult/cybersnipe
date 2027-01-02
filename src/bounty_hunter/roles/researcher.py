@@ -124,6 +124,7 @@ class ResearcherRole:
         max_turns: Optional[int] = None,
         timeout_seconds: Optional[float] = None,
         on_event: Optional[EventCallback] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
     ) -> ResearcherResult:
         """Validate scope, execute hypothesis branches, and trigger zero-idle handoff on NO FINDING."""
         cdir = Path(case_dir).resolve()
@@ -160,6 +161,10 @@ class ResearcherRole:
             f"Plan details: {first_hyp.next_step or first_hyp.approach or 'Trace sink and produce PoC evidence.'}"
         )
 
+        req_meta: dict[str, Any] = dict(metadata) if isinstance(metadata, Mapping) else {}
+        if self.workspace:
+            req_meta["autonomy_workspace"] = str(self.workspace)
+
         req = WorkerRequest(
             task_id=task_id or f"researcher-{case_id}",
             case_id=case_id,
@@ -173,7 +178,7 @@ class ResearcherRole:
             system_prompt=self.system_prompt,
             max_turns=max_turns,
             timeout_seconds=timeout_seconds,
-            metadata={"autonomy_workspace": str(self.workspace)} if self.workspace else {},
+            metadata=req_meta,
         )
 
         outcome: WorkerOutcome = await self.harness.execute(req, on_event=on_event)

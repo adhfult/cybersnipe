@@ -44,6 +44,18 @@ EXPECTED_TOOLS = {
     "protocol_scan",
     "stateful_scenario",
     "browser_job",
+    "response_signals",
+    "cvss_score",
+    "security_rules",
+    "classify_response",
+    "oauth_redirect_eval",
+    "mass_assignment_eval",
+    "stored_marker_eval",
+    "risky_surface_scan",
+    "workflow_integrity_checklist",
+    "false_positive_memory",
+    "cors_proof",
+    "differential_auth",
     "list_files",
     "move_file",
     "delete_file",
@@ -868,6 +880,69 @@ class FileToolTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertEqual(err, 413)
             self.assertEqual(oversized.read_text(encoding="utf-8"), "x" * (MAX_WRITE_BYTES + 10))
+
+
+class NewEvaluatorToolsTests(unittest.TestCase):
+    def test_local_evaluator_tools_return_structured_results(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = SafeTypedTools(case_dir=tmp, scope=make_scope())
+            cases = [
+                (
+                    "classify_response",
+                    {"status": 200, "url": "https://app.example.test/api/x", "body": '{"id": 1}'},
+                    "classify_response",
+                ),
+                (
+                    "oauth_redirect_eval",
+                    {"redirect_uri": "https://app.example.test/callback"},
+                    "oauth_redirect_eval",
+                ),
+                (
+                    "mass_assignment_eval",
+                    {"field_name": "role", "phase": "privileged", "response_body": '{"role":"admin"}'},
+                    "mass_assignment_eval",
+                ),
+                (
+                    "stored_marker_eval",
+                    {
+                        "surface": "profile",
+                        "marker_seed": "m1",
+                        "template": "Hello {{marker}}",
+                        "mode": "unescaped",
+                    },
+                    "stored_marker_eval",
+                ),
+                (
+                    "risky_surface_scan",
+                    {"text": "endpoint runs subprocess with shell=True"},
+                    "risky_surface_scan",
+                ),
+                (
+                    "workflow_integrity_checklist",
+                    {"workflow_id": "w1", "request_type": "email_change", "action": "create"},
+                    "workflow_integrity_checklist",
+                ),
+                ("false_positive_memory", {"action": "catalog"}, "false_positive_memory"),
+            ]
+            for tool, args, expected_tool in cases:
+                out, _progress, err = asyncio.run(tools.execute(tool, args))
+                payload = json.loads(out)
+                self.assertIsNone(err, tool)
+                self.assertTrue(payload["ok"], (tool, payload))
+                self.assertEqual(payload["tool"], expected_tool)
+
+    def test_live_tools_fail_closed_without_owner_approved_grant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = SafeTypedTools(case_dir=tmp, scope=make_scope())
+            for tool, args in (
+                ("cors_proof", {"url": "https://app.example.test/api/health"}),
+                ("differential_auth", {"tip": {}, "identities": {}}),
+            ):
+                out, _progress, err = asyncio.run(tools.execute(tool, args))
+                payload = json.loads(out)
+                self.assertFalse(payload["ok"], tool)
+                self.assertEqual(err, 403, tool)
+                self.assertEqual(payload["code"], "no_active_grant", tool)
 
 
 if __name__ == "__main__":

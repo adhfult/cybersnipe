@@ -115,6 +115,22 @@ def _validate_methods(value: Any) -> list[str]:
     return allowed
 
 
+def _validate_safe_harbor_headers(value: Any) -> dict[str, str]:
+    if value is None:
+        return {}
+    _require(isinstance(value, dict), 'grant safe harbor headers must be an object')
+    clean: dict[str, str] = {}
+    for name, raw_value in value.items():
+        _require(isinstance(name, str) and isinstance(raw_value, str),
+                 'grant safe harbor headers must map string to string')
+        _require(bool(name) and not any(ch in name for ch in ':\r\n ') and len(name) <= 64,
+                 f'invalid safe harbor header name: {name!r}')
+        _require(not any(ch in raw_value for ch in '\r\n') and len(raw_value) <= 256,
+                 f'invalid safe harbor header value for {name!r}')
+        clean[name] = raw_value
+    return clean
+
+
 def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | None = None) -> dict[str, Any]:
     """The validated grant for ``program``, or raise :class:`GrantError`.
 
@@ -186,7 +202,13 @@ def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | Non
     _require(any(a['bounty_eligible'] for a in assets),
              'at least one eligible asset must be marked bounty_eligible')
 
-    return {
+    headers_raw = (
+        raw.get('safe_harbor_headers')
+        if raw.get('safe_harbor_headers') is not None
+        else raw.get('headers') if raw.get('headers') is not None else raw.get('required_headers')
+    )
+    headers = _validate_safe_harbor_headers(headers_raw)
+    result = {
         'program': granted_program.strip(),
         'owner_approved': True,
         'policy_evidence': evidence.strip(),
@@ -197,6 +219,9 @@ def load_grant(program: str, *, workspace: Path | str = '.', now: datetime | Non
         'rate_limits': raw.get('rate_limits') if isinstance(raw.get('rate_limits'), dict) else {},
         'notes': raw.get('notes') if isinstance(raw.get('notes'), str) else '',
     }
+    if headers:
+        result['safe_harbor_headers'] = headers
+    return result
 
 
 def has_grant(program: str, *, workspace: Path | str = '.', now: datetime | None = None) -> bool:

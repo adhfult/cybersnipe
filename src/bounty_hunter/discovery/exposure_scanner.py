@@ -13,6 +13,11 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Optional
 
 from bounty_hunter.core.models import ProgramDetail, utc_now
+from bounty_hunter.discovery.cors_proof import CorsProofScanner
+from bounty_hunter.discovery.oauth_redirects import (
+    RedirectPolicy,
+    evaluate_oauth_response,
+)
 from bounty_hunter.intel._http import Fetcher, default_fetch
 from bounty_hunter.tools.sdk.base import ToolSafetyError
 
@@ -299,27 +304,130 @@ class ExposureScanner:
                 return None
         return None
 
-    def check_cors(self, url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
+    def _cors_fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        headers: Optional[Mapping[str, str]] = None,
+        body: Optional[bytes | str] = None,
+        timeout: int = 12,
+    ) -> tuple[int, dict[str, str], str]:
+        merged = {**self.safe_harbor_headers, **dict(headers or {})}
+        return self.http_fetcher(
+            url,
+            method=method.upper(),
+            headers=merged,
+            body=body,
+            timeout=timeout,
+        )
+
+    @staticmethod
+    def _approved_origins(url: str, program: ProgramDetail) -> list[str]:
+        origins: list[str] = []
+        try:
+            parsed = urllib.parse.urlsplit(str(url or "").strip())
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                origins.append(f"{parsed.scheme.lower()}://{parsed.netloc.lower()}")
+        except ValueError:
+            pass
+        for asset in getattr(program, "assets", ()) or ():
+            if not getattr(asset, "bounty_eligible", False):
+                continue
+            ident = (asset.origin or asset.identifier or "").strip()
+            if not ident:
+                continue
+            if "://" not in ident:
+                ident = f"https://{ident}"
+            if asset.asset_type.lower() == "wildcard" or ident.lower().startswith("https://*."):
+                continue
+            try:
+                ap = urllib.parse.urlsplit(ident)
+            except ValueError:
+                continue
+            if ap.scheme.lower() not in ("http", "https") or not ap.hostname:
+                continue
+            origin = f"{ap.scheme.lower()}://{ap.netloc.lower()}"
+            if origin not in origins:
+                origins.append(origin)
+        return origins
+
+    def check_cors(
+        self,
+        url: str,
+        *,
+        program: ProgramDetail,
+        include_notes: bool = False,
+    ) -> Optional[dict[str, Any]]:
         self._require_url_in_scope(url, program)
-        status, headers, _body = self._req(url, {"Origin": EVIL_ORIGIN, "Accept": "*/*"})
-        if not status:
+        approved_origins = self._approved_origins(url, program)
+        scanner = CorsProofScanner(
+            http_fetcher=self._cors_fetch,
+            throttle_seconds=self.throttle_seconds,
+        )
+        report = scanner.check(url, approved_origins=approved_origins)
+        verdict = str(report.get("verdict") or "")
+        if verdict != "candidate" and not (include_notes and verdict in ("note", "downgraded")):
             return None
-        low = {k.lower(): v for k, v in headers.items()}
-        acao = low.get("access-control-allow-origin", "").strip()
-        acac = low.get("access-control-allow-credentials", "").strip().lower()
-        if acao in (EVIL_ORIGIN, "*") and acac == "true":
-            return {
-                "kind": "cors-credentials",
-                "url": url,
-                "status": status,
-                "allow_origin": acao,
-                "allow_credentials": acac,
-            }
-        return None
+        return {
+            "kind": report.get("kind", "cors-credentials"),
+            "url": url,
+            "status": int(report.get("status", 0) or 0),
+            "allow_origin": report.get("allow_origin", ""),
+            "allow_credentials": report.get("allow_credentials", ""),
+            "verdict": verdict,
+            "promoted": bool(report.get("promoted")),
+            "severity": report.get("severity", "medium"),
+            "confidence": report.get("confidence", "medium"),
+            "reason": report.get("reason", ""),
+            "proof": report.get("proof", {}),
+            "evidence": report.get("evidence", {}),
+        }
+
+    def _oauth_policy(self, base_url: str, program: ProgramDetail) -> RedirectPolicy:
+        approved_origins = self._approved_origins(base_url, program)
+        try:
+            host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        allow_localhost = host in ("localhost", "127.0.0.1", "::1") or host.endswith(
+            (".local", ".localhost", ".test")
+        )
+        return RedirectPolicy(
+            approved_origins=tuple(approved_origins),
+            allow_localhost=allow_localhost,
+        )
+
+    @staticmethod
+    def _oauth_finding(
+        *,
+        full_url: str,
+        status: int,
+        evaluation: Mapping[str, Any],
+        verdict: str,
+    ) -> dict[str, Any]:
+        promoted = verdict == "candidate"
+        return {
+            "kind": "oauth-redirect-uri",
+            "url": full_url,
+            "status": int(status or 0),
+            "location": evaluation.get("location", ""),
+            "verdict": verdict,
+            "promoted": promoted,
+            "severity": evaluation.get("severity", "high" if promoted else "info"),
+            "confidence": evaluation.get("confidence", "medium"),
+            "reason": evaluation.get("reason", ""),
+            "delivery": evaluation.get("delivery"),
+            "parser_matrix": evaluation.get("parser_matrix"),
+            "parser_disagreement": bool(evaluation.get("parser_disagreement")),
+            "evidence": evaluation.get("evidence", {}),
+        }
 
     def check_oauth(self, base_url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
         base = base_url.rstrip("/")
         self._require_url_in_scope(f"{base}/", program)
+        policy = self._oauth_policy(base, program)
+        best_note: Optional[dict[str, Any]] = None
         for path in AUTH_PATHS:
             full_url = f"{base}{path}"
             if not _url_in_program_scope(full_url, program):
@@ -333,21 +441,36 @@ class ExposureScanner:
                     "state": "probe",
                 }
             )
-            status, headers, body = self._req(f"{full_url}?{query}", {"Accept": "text/html"})
+            request_url = f"{full_url}?{query}"
+            status, headers, body = self._req(request_url, {"Accept": "text/html"})
             if not status:
                 continue
-            low = {k.lower(): v for k, v in headers.items()}
-            location = low.get("location", "")
-            if location.startswith(EVIL_ORIGIN):
-                return {
-                    "kind": "oauth-redirect-uri",
-                    "url": full_url,
-                    "status": status,
-                    "location": location,
-                }
+            evaluation = evaluate_oauth_response(
+                request_url=request_url,
+                status=status,
+                headers=headers,
+                body=body,
+                policy=policy,
+                redirect_uri=f"{EVIL_ORIGIN}/cb",
+            )
+            verdict = str(evaluation.get("verdict") or "")
+            if verdict == "candidate":
+                return self._oauth_finding(
+                    full_url=full_url,
+                    status=status,
+                    evaluation=evaluation,
+                    verdict="candidate",
+                )
+            if verdict == "note" and best_note is None:
+                best_note = self._oauth_finding(
+                    full_url=full_url,
+                    status=status,
+                    evaluation=evaluation,
+                    verdict="note",
+                )
             if status >= 400 and re.search(r"redirect_uri", body, re.I):
                 continue
-        return None
+        return best_note
 
     def check_web_cache_poisoning(self, base_url: str, *, program: ProgramDetail) -> Optional[dict[str, Any]]:
         url = f"{base_url.rstrip('/')}/?bhcb=probe91827"

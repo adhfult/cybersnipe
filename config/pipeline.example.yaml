@@ -18,6 +18,11 @@ pipeline:
   max_review_age_hours: 24
   max_approval_age_hours: 24
   poll_interval_seconds: 5.0
+  # Automatic remediation queue: dry-run only (clone/test/commit) by default.
+  # Pushing and opening a PR still require an explicit owner-approved grant
+  # with allow_push/allow_open_pr flags in addition to this operator opt-in.
+  remediation:
+    auto_apply: false
 
 # Autonomous campaign discovery lanes and per-cycle caps. Safe by default:
 # lanes only research/source-asset scope and never submit reports; live dispatch

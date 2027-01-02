@@ -10,6 +10,7 @@ from bounty_hunter.security import (
     proxy_manager,
     registry_guard,
     remediation,
+    remediation_queue,
     scope_client,
     scope_guard,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "proxy_manager",
     "registry_guard",
     "remediation",
+    "remediation_queue",
     "scope_client",
     "scope_guard",
     "scope_proxy",

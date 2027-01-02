@@ -23,6 +23,7 @@ import threading
 from urllib.parse import urlsplit
 
 DEFAULT_SOCKET = "/run/scope-proxy/proxy.sock"
+BOUNTY_SOCKET_ENV = "BOUNTY_SCOPE_PROXY_SOCKET"
 SOCKET_ENV = "HERMES_SCOPE_PROXY_SOCKET"
 
 
@@ -34,8 +35,14 @@ class ProxyUnavailable(Exception):
     """The proxy socket is missing or unreachable: the sandbox has no egress."""
 
 
-def socket_path() -> str:
-    return os.environ.get(SOCKET_ENV) or DEFAULT_SOCKET
+def socket_path(override: str | os.PathLike[str] | None = None) -> str:
+    if override is not None and str(override).strip():
+        return os.fspath(override)
+    return (
+        os.environ.get(BOUNTY_SOCKET_ENV)
+        or os.environ.get(SOCKET_ENV)
+        or DEFAULT_SOCKET
+    )
 
 
 def _read_head(sock: socket.socket) -> tuple[int, dict[str, str]]:
@@ -60,7 +67,8 @@ def _read_head(sock: socket.socket) -> tuple[int, dict[str, str]]:
 
 
 def get(url: str, *, timeout: float = 30.0,
-        headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+        headers: dict[str, str] | None = None,
+        proxy_socket: str | os.PathLike[str] | None = None) -> tuple[int, dict[str, str], bytes]:
     """One read-only GET through the proxy using an ABSOLUTE-URI request.
 
     This is the form directory mode accepts: the proxy sees the full URL, so it can check the
@@ -76,11 +84,12 @@ def get(url: str, *, timeout: float = 30.0,
         raise ValueError(f"directory reads take no port or fragment: {url!r}")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
+    sock_target = socket_path(proxy_socket)
     try:
-        s.connect(socket_path())
+        s.connect(sock_target)
     except OSError as exc:
         s.close()
-        raise ProxyUnavailable(f"cannot reach the scope proxy at {socket_path()}: {exc}") from exc
+        raise ProxyUnavailable(f"cannot reach the scope proxy at {sock_target}: {exc}") from exc
     try:
         lines = [f"GET {url} HTTP/1.1", f"Host: {u.hostname}",
                  "Connection: close", "User-Agent: hermes-scope-client/1"]
@@ -164,17 +173,24 @@ def _read_head_bytes(head: bytes) -> tuple[int, dict[str, str]]:
     return code, headers
 
 
-def connect_tunnel(host: str, port: int = 443, timeout: float = 30.0) -> socket.socket:
+def connect_tunnel(
+    host: str,
+    port: int = 443,
+    timeout: float = 30.0,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> socket.socket:
     """An authorized raw tunnel to ``host:port``. Raises Denied or ProxyUnavailable."""
     if ":" in host or "/" in host:
         raise ValueError(f"host must be a bare hostname: {host!r}")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
+    sock_target = socket_path(proxy_socket)
     try:
-        s.connect(socket_path())
+        s.connect(sock_target)
     except OSError as exc:
         s.close()
-        raise ProxyUnavailable(f"cannot reach the scope proxy at {socket_path()}: {exc}") from exc
+        raise ProxyUnavailable(f"cannot reach the scope proxy at {sock_target}: {exc}") from exc
     s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode("ascii"))
     code, _headers = _read_head(s)
     if code == 403:
@@ -187,12 +203,13 @@ def connect_tunnel(host: str, port: int = 443, timeout: float = 30.0) -> socket.
 
 
 def fetch(url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
-          body: bytes | None = None, timeout: float = 30.0) -> tuple[int, dict[str, str], bytes]:
+          body: bytes | None = None, timeout: float = 30.0,
+          proxy_socket: str | os.PathLike[str] | None = None) -> tuple[int, dict[str, str], bytes]:
     """One HTTPS request through the proxy. Returns ``(status, headers, body)``."""
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname:
         raise ValueError(f"only absolute https URLs are supported: {url!r}")
-    raw = connect_tunnel(u.hostname, u.port or 443, timeout)
+    raw = connect_tunnel(u.hostname, u.port or 443, timeout, proxy_socket=proxy_socket)
     try:
         ctx = ssl.create_default_context()
         tls = ctx.wrap_socket(raw, server_hostname=u.hostname)
@@ -247,7 +264,11 @@ def _relay(src: socket.socket, dst: socket.socket) -> None:
             pass
 
 
-def _handle_loopback(client: socket.socket) -> None:
+def _handle_loopback(
+    client: socket.socket,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> None:
     """Serve one Chromium-style request: parse its CONNECT/absolute-URI head, then tunnel."""
     client.settimeout(120)
     try:
@@ -267,14 +288,18 @@ def _handle_loopback(client: socket.socket) -> None:
         method, target = parts[0].upper(), parts[1]
         if method == "CONNECT":
             host, _, port = target.rpartition(":")
-            upstream = connect_tunnel(host, int(port) if port.isdigit() else 443)
+            upstream = connect_tunnel(
+                host, int(port) if port.isdigit() else 443, proxy_socket=proxy_socket
+            )
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         else:
             u = urlsplit(target)
             if u.scheme != "https" or not u.hostname:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
-            upstream = connect_tunnel(u.hostname, u.port or 443)
+            upstream = connect_tunnel(
+                u.hostname, u.port or 443, proxy_socket=proxy_socket
+            )
             upstream.sendall(head)
         t = threading.Thread(target=_relay, args=(client, upstream), daemon=True)
         t.start()
@@ -298,7 +323,11 @@ def _handle_loopback(client: socket.socket) -> None:
             pass
 
 
-def run_loopback_relay(port: int = 0) -> int:
+def run_loopback_relay(
+    port: int = 0,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> int:
     """Listen on 127.0.0.1 inside the sandbox and forward everything to the scope proxy.
 
     Chromium's ``--proxy-server`` takes ``host:port``, not a unix path, so a browser needs a
@@ -313,7 +342,12 @@ def run_loopback_relay(port: int = 0) -> int:
     try:
         while True:
             conn, _ = srv.accept()
-            threading.Thread(target=_handle_loopback, args=(conn,), daemon=True).start()
+            threading.Thread(
+                target=_handle_loopback,
+                args=(conn,),
+                kwargs={"proxy_socket": proxy_socket},
+                daemon=True,
+            ).start()
     except KeyboardInterrupt:
         return 0
     finally:
@@ -328,13 +362,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--loopback-relay', action='store_true',
                         help='run a loopback TCP proxy in the sandbox (for Chromium --proxy-server)')
     parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--socket', default=None,
+                        help='explicit scope proxy Unix socket path (overrides env/default)')
     args = parser.parse_args(argv)
     if args.loopback_relay:
-        return run_loopback_relay(args.port)
+        return run_loopback_relay(args.port, proxy_socket=args.socket)
     if not args.url:
         parser.error('a URL is required unless --loopback-relay is given')
     try:
-        status, _headers, body = fetch(args.url, method=args.method)
+        status, _headers, body = fetch(args.url, method=args.method,
+                                       proxy_socket=args.socket)
     except Denied as exc:
         print(f"DENIED: {exc}", flush=True)
         return 2

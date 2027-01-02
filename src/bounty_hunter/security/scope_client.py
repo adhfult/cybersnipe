@@ -30,7 +30,9 @@ class ProxyUnavailable(Exception):
     """The proxy socket is missing or unreachable: the sandbox has no egress."""
 
 
-def socket_path() -> str:
+def socket_path(override: str | os.PathLike[str] | None = None) -> str:
+    if override is not None and str(override).strip():
+        return os.fspath(override)
     return (
         os.environ.get(BOUNTY_SOCKET_ENV)
         or os.environ.get(SOCKET_ENV)
@@ -123,6 +125,7 @@ def get(
     *,
     timeout: float = 30.0,
     headers: dict[str, str] | None = None,
+    proxy_socket: str | os.PathLike[str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """One read-only GET through the proxy using an ABSOLUTE-URI request."""
     u = urlsplit(url)
@@ -139,7 +142,7 @@ def get(
     _append_headers(lines, headers)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
-    sock_target = socket_path()
+    sock_target = socket_path(proxy_socket)
     try:
         s.connect(sock_target)
     except OSError as exc:
@@ -152,13 +155,19 @@ def get(
         s.close()
 
 
-def connect_tunnel(host: str, port: int = 443, timeout: float = 30.0) -> socket.socket:
+def connect_tunnel(
+    host: str,
+    port: int = 443,
+    timeout: float = 30.0,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> socket.socket:
     """Open an authorized CONNECT tunnel to ``host:port``. Raises Denied or ProxyUnavailable."""
     if ":" in host or "/" in host:
         raise ValueError(f"host must be a bare hostname: {host!r}")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
-    sock_target = socket_path()
+    sock_target = socket_path(proxy_socket)
     try:
         s.connect(sock_target)
     except OSError as exc:
@@ -182,6 +191,7 @@ def fetch(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 30.0,
+    proxy_socket: str | os.PathLike[str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """One HTTPS request through a CONNECT tunnel. Returns ``(status, headers, body)``."""
     u = urlsplit(url)
@@ -200,7 +210,7 @@ def fetch(
     if body is not None:
         lines.append(f"Content-Length: {len(body)}")
     request = ("\r\n".join(lines) + "\r\n\r\n").encode("iso-8859-1")
-    raw = connect_tunnel(u.hostname, u.port or 443, timeout)
+    raw = connect_tunnel(u.hostname, u.port or 443, timeout, proxy_socket=proxy_socket)
     try:
         ctx = ssl.create_default_context()
         tls = ctx.wrap_socket(raw, server_hostname=u.hostname)
@@ -240,7 +250,11 @@ def _relay(src: socket.socket, dst: socket.socket) -> None:
             pass
 
 
-def _handle_loopback(client: socket.socket) -> None:
+def _handle_loopback(
+    client: socket.socket,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> None:
     """Serve one browser/SDK request: parse CONNECT or absolute-URI, forward via proxy."""
     client.settimeout(120)
     try:
@@ -264,7 +278,9 @@ def _handle_loopback(client: socket.socket) -> None:
             if not sep or not host or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
-            upstream = connect_tunnel(host, int(port_str))
+            upstream = connect_tunnel(
+                host, int(port_str), proxy_socket=proxy_socket
+            )
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if leftover:
                 upstream.sendall(leftover)
@@ -280,7 +296,7 @@ def _handle_loopback(client: socket.socket) -> None:
                 return
             upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             upstream.settimeout(120)
-            upstream.connect(socket_path())
+            upstream.connect(socket_path(proxy_socket))
             try:
                 upstream.sendall(head)
                 threading.Thread(target=_relay, args=(client, upstream), daemon=True).start()
@@ -307,7 +323,13 @@ def _handle_loopback(client: socket.socket) -> None:
 class LoopbackRelay:
     """In-sandbox loopback TCP relay forwarding to the scope proxy Unix socket."""
 
-    def __init__(self, port: int = 0) -> None:
+    def __init__(
+        self,
+        port: int = 0,
+        *,
+        proxy_socket: str | os.PathLike[str] | None = None,
+    ) -> None:
+        self._proxy_socket = proxy_socket
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", port))
@@ -333,7 +355,12 @@ class LoopbackRelay:
                 continue
             except OSError:
                 break
-            threading.Thread(target=_handle_loopback, args=(conn,), daemon=True).start()
+            threading.Thread(
+                target=_handle_loopback,
+                args=(conn,),
+                kwargs={"proxy_socket": self._proxy_socket},
+                daemon=True,
+            ).start()
 
     def close(self) -> None:
         self._stop.set()
@@ -350,9 +377,13 @@ class LoopbackRelay:
         self.close()
 
 
-def run_loopback_relay(port: int = 0) -> int:
+def run_loopback_relay(
+    port: int = 0,
+    *,
+    proxy_socket: str | os.PathLike[str] | None = None,
+) -> int:
     """Listen on 127.0.0.1 and forward everything to the scope proxy Unix socket."""
-    with LoopbackRelay(port) as relay:
+    with LoopbackRelay(port, proxy_socket=proxy_socket) as relay:
         host, bound_port = relay.address
         print(json.dumps({"loopback_proxy": f"{host}:{bound_port}"}), flush=True)
         try:
@@ -372,13 +403,20 @@ def main(argv: list[str] | None = None) -> int:
         help="run a loopback TCP proxy in the sandbox (for Lightpanda/Chromium/SDKs)",
     )
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument(
+        "--socket",
+        default=None,
+        help="explicit scope proxy Unix socket path (overrides env/default)",
+    )
     args = parser.parse_args(argv)
     if args.loopback_relay:
-        return run_loopback_relay(args.port)
+        return run_loopback_relay(args.port, proxy_socket=args.socket)
     if not args.url:
         parser.error("a URL is required unless --loopback-relay is given")
     try:
-        status, _headers, body = fetch(args.url, method=args.method)
+        status, _headers, body = fetch(
+            args.url, method=args.method, proxy_socket=args.socket
+        )
     except Denied as exc:
         print(f"DENIED: {exc}", flush=True)
         return 2
